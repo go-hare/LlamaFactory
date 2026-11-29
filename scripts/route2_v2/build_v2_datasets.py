@@ -262,33 +262,36 @@ async def _edge_tts_to_16k(
         sf.write(str(wav_p), w, SR)
         return w
 
-    try:
-        import av
-        import edge_tts
+    import av
+    import edge_tts
 
-        comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-        buf = bytearray()
-        async for msg in comm.stream():
-            if msg["type"] == "audio":
-                buf.extend(msg["data"])
-        if not buf:
-            raise RuntimeError("empty edge_tts buffer")
-        container = av.open(io.BytesIO(bytes(buf)))
-        resampler = av.audio.resampler.AudioResampler(format="fltp", layout="mono", rate=SR)
-        chunks = []
-        for frame in container.decode(audio=0):
-            for rf in resampler.resample(frame):
+    for attempt in range(3):
+        try:
+            comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+            buf = bytearray()
+            async for msg in comm.stream():
+                if msg["type"] == "audio":
+                    buf.extend(msg["data"])
+            if not buf:
+                raise RuntimeError("empty edge_tts buffer")
+            container = av.open(io.BytesIO(bytes(buf)))
+            resampler = av.audio.resampler.AudioResampler(format="fltp", layout="mono", rate=SR)
+            chunks = []
+            for frame in container.decode(audio=0):
+                for rf in resampler.resample(frame):
+                    chunks.append(rf.to_ndarray()[0])
+            for rf in resampler.resample(None):
                 chunks.append(rf.to_ndarray()[0])
-        for rf in resampler.resample(None):
-            chunks.append(rf.to_ndarray()[0])
-        container.close()
-        wav = np.concatenate(chunks).astype(np.float32)
-        sf.write(str(wav_p), wav, SR)
-        return wav
-    except Exception:
-        w = _synth_fallback_harmonic(text)
-        sf.write(str(wav_p), w, SR)
-        return w
+            container.close()
+            wav = np.concatenate(chunks).astype(np.float32)
+            sf.write(str(wav_p), wav, SR)
+            return wav
+        except Exception:
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
+    w = _synth_fallback_harmonic(text)
+    sf.write(str(wav_p), w, SR)
+    return w
 
 
 async def _batch_synth_texts(
@@ -390,6 +393,10 @@ def _self_distill_gemma4_answers(
         "严禁使用Markdown符号、星号、编号列表，也不要机械自称人工智能助手。"
     )
 
+    turn_end_id = tok.encode("<turn|>", add_special_tokens=False)[0]
+    eos_ids = [turn_end_id, tok.eos_token_id]
+    pad_str = tok.pad_token or "<pad>"
+
     t0 = time.time()
     for i in range(0, len(missing), batch_size):
         chunk = missing[i : i + batch_size]
@@ -405,10 +412,13 @@ def _self_distill_gemma4_answers(
                 do_sample=True,
                 temperature=0.65,
                 top_p=0.9,
+                eos_token_id=eos_ids,
             )
         inp_len = enc["input_ids"].shape[1]
         for q, seq in zip(chunk, out):
-            raw = tok.decode(seq[inp_len:], skip_special_tokens=True)
+            # Decode WITH special tokens first so sanitize_spoken_text strips <|channel>thought...<channel|> cleanly!
+            raw = tok.decode(seq[inp_len:], skip_special_tokens=False)
+            raw = raw.replace(pad_str, "").replace("<bos>", "")
             clean = sanitize_spoken_text(raw)
             if len(clean) < 4:
                 clean = "好的，我明白你的意思啦，随时可以继续跟我聊哦。"
@@ -417,6 +427,10 @@ def _self_distill_gemma4_answers(
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"   distilled {min(i + batch_size, len(missing))}/{len(missing)} ({time.time() - t0:.1f}s)", flush=True)
+
+    print("🔍 Sample self-distilled Gemma-4-E2B-it spoken answers:", flush=True)
+    for sample_q in missing[:5]:
+        print(f"   Q: {sample_q}\n   A: {cache[sample_q]}", flush=True)
 
     del model
     if device == "cuda":
