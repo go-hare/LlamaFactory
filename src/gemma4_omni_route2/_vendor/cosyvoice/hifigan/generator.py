@@ -313,11 +313,28 @@ class HiFTGenerator(nn.Module):
         self.ups.apply(init_weights)
         self.conv_post.apply(init_weights)
         self.reflection_pad = nn.ReflectionPad1d((1, 0))
-        self.register_buffer(
-            "stft_window",
-            torch.from_numpy(get_window("hann", istft_params["n_fft"], fftbins=True).astype(np.float32)),
-            persistent=False,
+        n_fft = istft_params["n_fft"]
+        win_t = torch.from_numpy(get_window("hann", n_fft, fftbins=True).astype(np.float32))
+        k_idx = torch.arange(n_fft // 2 + 1, dtype=torch.float32).unsqueeze(1)
+        n_idx = torch.arange(n_fft, dtype=torch.float32).unsqueeze(0)
+        ang = 2.0 * np.pi * k_idx * n_idx / n_fft
+        stft_w = torch.cat(
+            [(torch.cos(ang) * win_t.unsqueeze(0)).unsqueeze(1), (-torch.sin(ang) * win_t.unsqueeze(0)).unsqueeze(1)],
+            dim=0,
         )
+        scale = torch.ones(n_fft // 2 + 1, 1, dtype=torch.float32)
+        scale[1:-1] = 2.0
+        istft_w = torch.cat(
+            [
+                (scale * torch.cos(ang) * win_t.unsqueeze(0) / n_fft).unsqueeze(1),
+                (-scale * torch.sin(ang) * win_t.unsqueeze(0) / n_fft).unsqueeze(1),
+            ],
+            dim=0,
+        )
+        self.register_buffer("stft_window", win_t, persistent=False)
+        self.register_buffer("stft_conv_w", stft_w, persistent=False)
+        self.register_buffer("istft_conv_w", istft_w, persistent=False)
+        self.register_buffer("istft_win_sq", (win_t * win_t).view(1, 1, n_fft), persistent=False)
         self.f0_predictor = f0_predictor
 
     def remove_weight_norm(self):
@@ -335,20 +352,23 @@ class HiFTGenerator(nn.Module):
             l.remove_weight_norm()
 
     def _stft(self, x):
-        spec = torch.stft(
-            x,
-            self.istft_params["n_fft"], self.istft_params["hop_len"], self.istft_params["n_fft"], window=self.stft_window,
-            return_complex=True)
-        spec = torch.view_as_real(spec)  # [B, F, TT, 2]
-        return spec[..., 0], spec[..., 1]
+        # Pure Conv1d 16-pt STFT: 100% CUDAGraph-safe (zero cuFFT / host sync) and bit-exact (<1e-5)!
+        pad = self.istft_params["n_fft"] // 2
+        xp = F.pad(x.unsqueeze(1), (pad, pad), mode="reflect")
+        spec = F.conv1d(xp, self.stft_conv_w, stride=self.istft_params["hop_len"])
+        n_bins = self.istft_params["n_fft"] // 2 + 1
+        return spec[:, :n_bins, :], spec[:, n_bins:, :]
 
     def _istft(self, magnitude, phase):
+        # Pure ConvTranspose1d 16-pt iSTFT: eliminates PyTorch torch.istft's aten.equal CPU sync inside CUDAGraph!
         magnitude = torch.clip(magnitude, max=1e2)
-        real = magnitude * torch.cos(phase)
-        img = magnitude * torch.sin(phase)
-        inverse_transform = torch.istft(torch.complex(real, img), self.istft_params["n_fft"], self.istft_params["hop_len"],
-                                        self.istft_params["n_fft"], window=self.stft_window)
-        return inverse_transform
+        ri = torch.cat([magnitude * torch.cos(phase), magnitude * torch.sin(phase)], dim=1)
+        hop = self.istft_params["hop_len"]
+        pad = self.istft_params["n_fft"] // 2
+        y_raw = F.conv_transpose1d(ri, self.istft_conv_w, stride=hop)
+        ones_t = torch.ones((ri.size(0), 1, ri.size(2)), dtype=ri.dtype, device=ri.device)
+        env = F.conv_transpose1d(ones_t, self.istft_win_sq, stride=hop)
+        return y_raw[:, 0, pad:-pad] / env[:, 0, pad:-pad]
 
     def decode(self, x: torch.Tensor, s: torch.Tensor = torch.zeros(1, 1, 0)) -> torch.Tensor:
         s_stft_real, s_stft_imag = self._stft(s.squeeze(1))

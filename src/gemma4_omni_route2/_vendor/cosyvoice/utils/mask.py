@@ -113,15 +113,14 @@ def subsequent_chunk_mask(
          [1, 1, 1, 1],
          [1, 1, 1, 1]]
     """
-    ret = torch.zeros(size, size, device=device, dtype=torch.bool)
-    for i in range(size):
-        if num_left_chunks < 0:
-            start = 0
-        else:
-            start = max((i // chunk_size - num_left_chunks) * chunk_size, 0)
-        ending = min((i // chunk_size + 1) * chunk_size, size)
-        ret[i, start:ending] = True
-    return ret
+    idx = torch.arange(size, device=device)
+    q_chunk = idx.unsqueeze(1) // chunk_size
+    ending = (q_chunk + 1) * chunk_size
+    col = idx.unsqueeze(0)
+    if num_left_chunks < 0:
+        return col < ending
+    start = torch.clamp((q_chunk - num_left_chunks) * chunk_size, min=0)
+    return (col >= start) & (col < ending)
 
 
 def add_optional_chunk_mask(xs: torch.Tensor,

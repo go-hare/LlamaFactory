@@ -267,10 +267,8 @@ class Route2OmniEngine:
             cap_major, cap_minor = torch.cuda.get_device_capability()
             gpu_name = torch.cuda.get_device_name(0)
             print(f"🖥️ GPU: {gpu_name} (sm_{cap_major}{cap_minor})")
-            self.talker_dtype = torch.bfloat16 if cap_major >= 8 else torch.float16
-        else:
-            self.talker_dtype = torch.bfloat16 if self.device == "mps" else torch.float32
         self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
+        self.talker_dtype = self.dtype
         print(f"🚀 [1/3] Loading Stage-1 Thinker ({base_model}) on {self.device}...")
         self.tokenizer = AutoTokenizer.from_pretrained(base_model)
         ensure_gemma4_duplex_special_tokens(self.tokenizer)
