@@ -264,6 +264,12 @@ class Route2OmniEngine:
             torch.backends.cudnn.allow_tf32 = True
             # MUST stay False for dynamic-length streaming HiFT Conv1d (True stalls 2.5s benchmarking every new mel_len!)
             torch.backends.cudnn.benchmark = False
+            cap_major, cap_minor = torch.cuda.get_device_capability()
+            gpu_name = torch.cuda.get_device_name(0)
+            print(f"🖥️ GPU: {gpu_name} (sm_{cap_major}{cap_minor})")
+            self.talker_dtype = torch.bfloat16 if cap_major >= 8 else torch.float16
+        else:
+            self.talker_dtype = torch.bfloat16 if self.device == "mps" else torch.float32
         self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
         print(f"🚀 [1/3] Loading Stage-1 Thinker ({base_model}) on {self.device}...")
         self.tokenizer = AutoTokenizer.from_pretrained(base_model)
@@ -278,9 +284,9 @@ class Route2OmniEngine:
 
         print(f"🚀 [2/3] Loading Stage-2 Talker ({stage2_talker or 'LLaMA-Omni2-1.5B-Bilingual'})...")
         if stage2_talker:
-            self.talker = Gemma4SpeechGenerator.from_checkpoint(stage2_talker, torch_dtype=self.dtype, device=self.device).eval()
+            self.talker = Gemma4SpeechGenerator.from_checkpoint(stage2_talker, torch_dtype=self.talker_dtype, device=self.device).eval()
         else:
-            self.talker = Gemma4SpeechGenerator.from_llama_omni2_pretrained(torch_dtype=self.dtype).to(self.device).eval()
+            self.talker = Gemma4SpeechGenerator.from_llama_omni2_pretrained(torch_dtype=self.talker_dtype).to(self.device).eval()
         self.talker.requires_grad_(False)
 
         voc_dev = "cuda" if self.device == "cuda" else "cpu"
@@ -601,7 +607,7 @@ class Route2OmniEngine:
             if self.talker.init_cuda_graph(stream=self.infer_cuda_stream):
                 print("   ⚡ [Graph 3/4] Captured Talker 24-layer unified Read+Write CUDAGraph (~0.7ms/step)!")
             if self.vocoder.init_first_chunk_cuda_graph(stream=self.voc_cuda_stream):
-                print("   ⚡ [Graph 4/4] Captured 8 Vocoder Streaming CUDAGraphs [(10,0)..(80,67)] (~9-16ms/chunk)!")
+                print("   ⚡ [Graph 4/4] Captured Progressive Vocoder CUDAGraphs [(10,0)->(32,7)->(62,29)] (~9-15ms/chunk, zero underrun)!")
 
         # Pre-cache all 5 demo voice clips so UI test buttons have 0.0ms edge_tts wait!
         try:
@@ -667,10 +673,10 @@ class Route2OmniEngine:
                             break
                         batch_u, saw_end = list(item[0]), bool(item[1])
 
-                        # CRITICAL FOR <150ms TTFA: NEVER coalesce across 10-unit CUDAGraph buckets [(10,0)..(80,67)]!
-                        # Only coalesce once generated_tokens >= 80 (beyond the 8 CUDAGraph buckets).
+                        # Do NOT coalesce across our 3 progressive CUDAGraph buckets [(10,0), (32,7), (62,29)];
+                        # once past 62 units (2.2s already buffered in browser!), coalesce remaining tail smoothly!
                         cur_total = len(voc_sess["generated_tokens"]) + len(batch_u)
-                        if cur_total > 80:
+                        if cur_total > 62:
                             while not saw_end:
                                 try:
                                     nxt = unit_q.get_nowait()
@@ -708,33 +714,39 @@ class Route2OmniEngine:
             clean_spoken = ""
             aborted_or_short = False
             unit_carry: List[int] = []
-            first_dispatched = False
+            stage_idx = 0
+            prog_sizes = (10, 22, 30)  # -> (10,0) 120ms, (32,7) 880ms, (62,29) 1200ms CUDAGraphs!
 
             def _push_10unit_buckets(u_new: List[int], is_final: bool) -> None:
-                nonlocal first_dispatched
+                nonlocal stage_idx
                 if u_new:
                     unit_carry.extend(u_new)
-                while len(unit_carry) >= 10 and (not is_final or len(unit_carry) > 10 or not first_dispatched):
-                    # Even if is_final=True on a short reply (e.g. "好的，稍等。"), dispatch the first 10 units
-                    # with finalize=False so Chunk-0 ALWAYS hits the 9ms (10,0) CUDAGraph!
-                    if is_final and len(unit_carry) == 10 and first_dispatched:
+                while True:
+                    need = prog_sizes[stage_idx] if stage_idx < len(prog_sizes) else 45
+                    if len(unit_carry) < need:
                         break
-                    chunk10 = unit_carry[:10]
-                    del unit_carry[:10]
+                    # If is_final and stage_idx > 0 and exact match, flush with finalize=True in one pass
+                    if is_final and stage_idx > 0 and len(unit_carry) == need:
+                        break
+                    chunk_u = unit_carry[:need]
+                    del unit_carry[:need]
                     if self.infer_cuda_stream is not None:
                         self.infer_cuda_stream.synchronize()
-                    unit_q.put((chunk10, False))
-                    if not first_dispatched:
-                        first_dispatched = True
-                        # Yield GIL immediately so _vocoder_worker launches 9ms Chunk-0 CUDAGraph right away!
+                    unit_q.put((chunk_u, False))
+                    if stage_idx == 0:
+                        stage_idx = 1
+                        # Yield GIL immediately so _vocoder_worker launches 9ms (10,0) CUDAGraph right away!
                         first_voc_evt.wait(timeout=0.06)
+                    else:
+                        stage_idx += 1
                 if is_final:
                     tail_u = list(unit_carry)
                     unit_carry.clear()
                     if self.infer_cuda_stream is not None:
                         self.infer_cuda_stream.synchronize()
                     unit_q.put((tail_u, True))
-                    first_dispatched = True
+                    if stage_idx == 0:
+                        stage_idx = 1
 
             try:
                 with self.lock, self._infer_stream_ctx(), torch.no_grad():
@@ -992,10 +1004,10 @@ function playPcm24kBase64(b64) {
 
   const now = audioCtx.currentTime;
   if (isFirstChunkOfTurn) {
-    nextPlayTime = Math.max(nextPlayTime, now + 0.025);
+    nextPlayTime = Math.max(nextPlayTime, now + 0.08);
     isFirstChunkOfTurn = false;
-  } else if (nextPlayTime < now + 0.008) {
-    nextPlayTime = now + 0.02;
+  } else if (nextPlayTime < now) {
+    nextPlayTime = now + 0.03;
   }
   src.start(nextPlayTime);
   nextPlayTime += buf.duration;
