@@ -127,6 +127,7 @@ class Route2OmniEngine:
         stage1_adapter: str,
         stage2_talker: str,
         prompt_wav: Optional[str] = None,
+        native_duplex: bool = False,
     ):
         self.device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         if self.device == "cuda":
@@ -187,15 +188,31 @@ class Route2OmniEngine:
 
         self.turn_end_id = self.enc("<turn|>")[0]
         self.newline_id = self.enc("\n")[0]
+        self.u1_hold_id = self.enc("<unused1>")[0]
+        self.u5_ignore_id = self.enc("<unused5>")[0]
         self.tc_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_call>")
         self.tc_end_id = self.tokenizer.convert_tokens_to_ids("<tool_call|>")
         self.tr_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
+        self.native_duplex = bool(native_duplex)
         self.harness_cfg: OmniHarnessConfig = OmniHarnessConfig()
         self.tool_registry = ToolRegistry(LIVE_TOOLS_SCHEMA)
         self.skill_registry = SkillRegistry()
         self.context_mgr = ContextManager(self.harness_cfg)
         self.tool_decl = format_gemma4_tool_declarations(self.tool_registry.schemas)
-        self.sys_prompt = build_system_prompt(self.tool_decl, self.skill_registry)
+        if self.native_duplex:
+            self.sys_prompt = (
+                "<|turn>system\n"
+                "你是谷歌Gemma驱动的聪明、温暖、自然口语化的实时全双工语音助手小吉。"
+                "你能够直接理解用户连续语音和全双工状态，并在回复开头输出精确的语义状态槽位："
+                "<unused1>表示用户话还没说完正在停顿思考，需静默继续等待；"
+                "<unused2>表示用户说完普通问题，紧跟2到3句简短自然的中文口语干货回答（严禁使用星号、列表编号或空洞套话）；"
+                "<unused3>表示用户明确要求调用工具，紧跟<|tool_call>call:函数名{...}<tool_call|>；"
+                "<unused5>表示你在播报时用户仅发出回声、噪音或“嗯/好/对”等附和，忽略并继续当前播报；"
+                "<unused6>表示你在播报时用户发起了实质性打断，立刻切换并紧跟简短口语回应或工具调用。"
+                f"{self.tool_decl}<turn|>\n"
+            )
+        else:
+            self.sys_prompt = build_system_prompt(self.tool_decl, self.skill_registry)
         self.demo_wav_cache: Dict[str, np.ndarray] = {}
         self.lock = threading.Lock()
         self.seq_len = 0
@@ -657,6 +674,20 @@ class Route2OmniEngine:
                         next_id = int(logits_last.argmax().item())
 
                     self.model_turn_open = True
+
+                    # Native V2 full-duplex silent fast-exit (<unused1> hesitation hold / <unused5> echo or backchannel ignore)
+                    if self.native_duplex and trigger_mode == "user_audio" and next_id in (self.u1_hold_id, self.u5_ignore_id):
+                        st_tok = "<unused1>" if next_id == self.u1_hold_id else "<unused5>"
+                        close_ids = [next_id, self.turn_end_id, self.newline_id]
+                        c_inp = torch.tensor([close_ids], dtype=torch.long, device=self.device)
+                        _ = self._prefill_thinker_unlocked(c_inp)
+                        self.model_turn_open = False
+                        if self.infer_cuda_stream is not None:
+                            self.infer_cuda_stream.synchronize()
+                        unit_q.put(None)
+                        event_q.put(("state_only", st_tok))
+                        aborted_or_short = True
+                        return
 
                     talker_sess = TalkerStreamSession()
                     gen_ids: List[int] = []
@@ -1279,6 +1310,7 @@ def main() -> None:
     parser.add_argument("--stage1_adapter", "--stage1-adapter", dest="stage1_adapter", type=str, default="")
     parser.add_argument("--stage2_talker", "--stage2-talker", dest="stage2_talker", type=str, default="")
     parser.add_argument("--prompt_wav", "--prompt-wav", dest="prompt_wav", type=str, default=None)
+    parser.add_argument("--native_duplex", "--native-duplex", dest="native_duplex", action="store_true")
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7860)
     args = parser.parse_args()
@@ -1288,6 +1320,7 @@ def main() -> None:
         stage1_adapter=args.stage1_adapter,
         stage2_talker=args.stage2_talker,
         prompt_wav=args.prompt_wav,
+        native_duplex=args.native_duplex,
     )
     app = create_app(engine)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

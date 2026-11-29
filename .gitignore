@@ -183,6 +183,7 @@ generated_predictions.jsonl
 predictions_score.json
 data/gemma4_route2_stage1/
 data/gemma4_route2_stage2/
+data/gemma4_route2_v2/
 data/_route2_hf_staging/
 runs_rrsi/
 third_party/google_rrsi/runs/
