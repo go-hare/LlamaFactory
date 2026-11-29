@@ -32,7 +32,7 @@ class ConditionalCFM(BASECFM):
         # Just change the architecture of the estimator here
         self.estimator = estimator
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None, prompt_len=0, flow_cache=torch.zeros(1, 80, 0, 2)):
         """Forward diffusion
 
@@ -205,7 +205,7 @@ class CausalConditionalCFM(ConditionalCFM):
         super().__init__(in_channels, cfm_params, n_spks, spk_emb_dim, estimator)
         self.register_buffer("rand_noise", torch.randn([1, 80, 50 * 300]), persistent=False)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None):
         z = self.rand_noise[:, :, :mu.size(2)].to(dtype=mu.dtype)
         if self.fp16 is True:

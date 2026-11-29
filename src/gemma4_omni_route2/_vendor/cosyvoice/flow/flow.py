@@ -101,7 +101,7 @@ class MaskedDiffWithXvec(torch.nn.Module):
         )
         return {'loss': loss}
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def inference(self,
                   token,
                   token_len,
@@ -186,7 +186,7 @@ class CausalMaskedDiffWithXvec(torch.nn.Module):
         self.token_mel_ratio = token_mel_ratio
         self.pre_lookahead_len = pre_lookahead_len
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def inference(self,
                   token,
                   token_len,

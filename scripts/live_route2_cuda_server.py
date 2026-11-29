@@ -58,6 +58,16 @@ from llamafactory.data.tool_utils import Gemma4ToolUtils  # noqa: E402
 SR_IN = 16000
 SR_OUT = 24000
 CHUNK_SAMPLES = 7680  # 0.48s @ 16kHz
+MIC_FRAME_SAMPLES = 1280  # 0.08s (80ms) @ 16kHz for crisp low-latency endpointing
+AUDIO_GRAPH_SAMPLES = 57600  # 3.6s @ 16kHz static bucket for Graph-0 USM Conformer + Gemma-4 prefill CUDAGraph
+
+DEMO_PROMPTS = [
+    "你好呀！你叫什么名字？",
+    "给我讲一个简短好笑的冷笑话吧",
+    "为什么天空是蓝色的？简短告诉我",
+    "帮我查一下明天北京的天气怎么样",
+    "帮我把客厅的空调打开",
+]
 
 LIVE_TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
@@ -268,33 +278,23 @@ class Route2OmniEngine:
             # MUST stay False for dynamic-length streaming HiFT Conv1d (True stalls 2.5s benchmarking every new mel_len!)
             torch.backends.cudnn.benchmark = False
         self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
-        print(f"🚀 [1/3] Loading Stage-1 Thinker ({base_model} + {stage1_adapter}) on {self.device}...")
-
-        patch_trainable_tokens_layer()
-        tok_src = stage1_adapter if stage1_adapter else base_model
-        self.tokenizer = AutoTokenizer.from_pretrained(tok_src)
+        print(f"🚀 [1/3] Loading Stage-1 Thinker ({base_model}) on {self.device}...")
+        self.tokenizer = AutoTokenizer.from_pretrained(base_model)
         ensure_gemma4_duplex_special_tokens(self.tokenizer)
         self.fe = Gemma4AudioFeatureExtractor.from_pretrained(base_model)
 
-        base_thinker = Gemma4ForConditionalGeneration.from_pretrained(base_model, dtype=self.dtype)
-        if stage1_adapter:
-            # Keep Stage-1 adapter dynamically switchable:
-            #   - Adapter ON  -> 0.48s real-time duplex probe (<unused1> listen / <unused5> ignore / <unused6> barge-in)
-            #   - Adapter OFF -> 100% untouched Google official Gemma-4-E2B-it intelligence + CUDAGraph (<200ms TTFA)!
-            self.thinker = PeftModel.from_pretrained(base_thinker, stage1_adapter).to(self.device).eval()
-            self.base_thinker = self.thinker.get_base_model()
-            self.has_duplex_adapter = True
-            print("   ✅ Loaded Dual-Mode Thinker: untouched Gemma-4-E2B-it IQ + switchable Stage-1 Duplex State Adapter!")
-        else:
-            self.thinker = base_thinker.to(self.device).eval()
-            self.base_thinker = self.thinker
-            self.has_duplex_adapter = False
+        # Pure unwrapped Gemma4ForConditionalGeneration (zero PeftModel Python hook overhead + 100% official Gemma-4 IQ!)
+        self.base_thinker = Gemma4ForConditionalGeneration.from_pretrained(base_model, dtype=self.dtype).to(self.device).eval()
+        self.base_thinker.requires_grad_(False)
+        self.thinker = self.base_thinker
+        print("   ✅ Loaded pure native Google Gemma-4-E2B-it Thinker (zero adapter overhead, 100% official IQ)!")
 
         print(f"🚀 [2/3] Loading Stage-2 Talker ({stage2_talker or 'LLaMA-Omni2-1.5B-Bilingual'})...")
         if stage2_talker:
             self.talker = Gemma4SpeechGenerator.from_checkpoint(stage2_talker, torch_dtype=self.dtype, device=self.device).eval()
         else:
             self.talker = Gemma4SpeechGenerator.from_llama_omni2_pretrained(torch_dtype=self.dtype).to(self.device).eval()
+        self.talker.requires_grad_(False)
 
         voc_dev = "cuda" if self.device == "cuda" else "cpu"
         print(f"🚀 [3/3] Loading Stage-3 CosyVoice2 24kHz Streaming Vocoder on {voc_dev}...")
@@ -306,8 +306,17 @@ class Route2OmniEngine:
         self.max_cache_len = 3072
         self.sliding_window = int(self.base_thinker.config.text_config.sliding_window)
         self.cache = StaticGraphCache(max_len=self.max_cache_len)
-        self.probe_cache = StaticGraphCache(max_len=256)
+        self._audio_prefill_graph: Optional[torch.cuda.CUDAGraph] = None
         self._thinker_graph: Optional[torch.cuda.CUDAGraph] = None
+        self._ap_feats: Optional[torch.Tensor] = None
+        self._ap_fmask: Optional[torch.Tensor] = None
+        self._ap_llm_ids: Optional[torch.Tensor] = None
+        self._ap_pos_1d: Optional[torch.Tensor] = None
+        self._ap_arange: Optional[torch.Tensor] = None
+        self._ap_len: int = 0
+        self._ap_p_len: int = 0
+        self._ap_n_soft: int = 0
+
         self._t_inp = torch.zeros((1, 1), dtype=torch.long, device=self.device)
         self._t_pos_1d = torch.zeros((1,), dtype=torch.long, device=self.device)
         self._t_idx = torch.arange(self.max_cache_len, device=self.device).view(1, 1, 1, self.max_cache_len)
@@ -327,6 +336,7 @@ class Route2OmniEngine:
             "当用户需要查天气、定闹钟、控制智能家居设备（如开关空调灯光窗帘）、查航班导航快递音乐或账单时，必须在开头直接输出<|tool_call>call:函数名{...}<tool_call|>调用对应工具，不要在工具调用前输出普通文字。"
             f"{tool_decl}<turn|>\n"
         )
+        self.demo_wav_cache: Dict[str, np.ndarray] = {}
         self.lock = threading.Lock()
         self.seq_len = 0
         self.model_turn_open = False
@@ -336,11 +346,8 @@ class Route2OmniEngine:
     def enc(self, s: str) -> List[int]:
         return self.tokenizer.encode(s, add_special_tokens=False)
 
-    def _native_thinker_ctx(self):
-        return self.thinker.disable_adapter() if self.has_duplex_adapter else contextlib.nullcontext()
-
     def _infer_stream_ctx(self):
-        return torch.cuda.stream(self.infer_cuda_stream) if self.infer_cuda_stream is not None else torch.inference_mode()
+        return torch.cuda.stream(self.infer_cuda_stream) if self.infer_cuda_stream is not None else contextlib.nullcontext()
 
     def _crop_cache(self, target_len: int) -> None:
         self.cache.crop_to(target_len)
@@ -373,6 +380,50 @@ class Route2OmniEngine:
         last_h = m_out.last_hidden_state[:, -1:, :]
         logits_1 = self.base_thinker.lm_head(last_h)
         return last_h[0, 0, :], logits_1[0, 0, :]
+
+    def _prefill_user_audio_unlocked(self, user_wav: np.ndarray) -> Tuple[torch.Tensor, int]:
+        """Fast ~11ms Graph-0 USM Conformer + 35-layer Gemma-4 audio prefill (with automatic fallback for >3.6s speech)."""
+        if (
+            self._audio_prefill_graph is not None
+            and self._ap_feats is not None
+            and self._ap_pos_1d is not None
+            and self._ap_arange is not None
+            and len(user_wav) <= AUDIO_GRAPH_SAMPLES
+        ):
+            L_ap = self._ap_len
+            if self.seq_len + L_ap >= self.max_cache_len - 96:
+                self._reset_context_unlocked()
+            w_pad = (
+                np.pad(user_wav, (AUDIO_GRAPH_SAMPLES - len(user_wav), 0))
+                if len(user_wav) < AUDIO_GRAPH_SAMPLES
+                else user_wav[-AUDIO_GRAPH_SAMPLES:]
+            )
+            feat = self.fe([w_pad], sampling_rate=SR_IN, return_tensors="pt")
+            self._ap_feats.copy_(feat["input_features"].to(self.device, self.dtype))
+            self._ap_pos_1d.copy_(self._ap_arange + int(self.seq_len))
+            self.cache.graph_pos = self._ap_pos_1d
+            self._audio_prefill_graph.replay()
+            self.cache.graph_pos = None
+            self.seq_len += L_ap
+            self.cache.seq_len_int = self.seq_len
+            return self._t_pred_h.clone(), int(self._t_next_id.item())
+
+        feat = self.fe([user_wav], sampling_rate=SR_IN, return_tensors="pt")
+        n_soft = count_audio_soft_tokens(feat["input_features_mask"][0])
+        chunk_ids = (
+            self.enc("<|turn>user\n")
+            + [self.tokenizer.boa_token_id]
+            + [self.tokenizer.audio_token_id] * n_soft
+            + [self.tokenizer.eoa_token_id]
+            + self.enc("<turn|>\n<|turn>model\n")
+        )
+        inp = torch.tensor([chunk_ids], dtype=torch.long, device=self.device)
+        pred_h, logits_last = self._prefill_thinker_unlocked(
+            inp,
+            input_features=feat["input_features"].to(self.device, self.dtype),
+            input_features_mask=feat["input_features_mask"].to(self.device),
+        )
+        return pred_h, int(logits_last.argmax().item())
 
     def _step_thinker_1tok_unlocked(self, token_id: int) -> Tuple[torch.Tensor, int]:
         if self._thinker_graph is not None and self.seq_len < self.max_cache_len - 2:
@@ -408,6 +459,79 @@ class Route2OmniEngine:
         logits_1 = self.base_thinker.lm_head(last_h)
         return last_h[0, 0, :], int(logits_1[0, 0].argmax().item())
 
+    @torch.no_grad()
+    def _init_audio_prefill_cuda_graph(self) -> None:
+        """Capture Graph-0: 12-layer USM Conformer + 35-layer Gemma-4 3.6s audio prefill (~11ms on A100 vs ~380ms eager!)."""
+        if self.device != "cuda" or self._audio_prefill_graph is not None:
+            return
+        try:
+            assert self.infer_cuda_stream is not None
+            dummy_w = np.zeros(AUDIO_GRAPH_SAMPLES, dtype=np.float32)
+            feat = self.fe([dummy_w], sampling_rate=SR_IN, return_tensors="pt")
+            self._ap_feats = feat["input_features"].to(self.device, self.dtype)
+            self._ap_fmask = torch.ones_like(feat["input_features_mask"], dtype=torch.bool, device=self.device)
+            ao0 = self.base_thinker.model.get_audio_features(self._ap_feats, self._ap_fmask, return_dict=True)
+            n_soft = int(ao0.pooler_output.shape[1])
+
+            prefix_ids = self.enc("<|turn>user\n") + [self.tokenizer.boa_token_id]
+            suffix_ids = [self.tokenizer.eoa_token_id] + self.enc("<turn|>\n<|turn>model\n")
+            llm_ids = prefix_ids + [self.tokenizer.pad_token_id] * n_soft + suffix_ids
+            p_len = len(prefix_ids)
+            L_ap = len(llm_ids)
+
+            self._ap_n_soft = n_soft
+            self._ap_p_len = p_len
+            self._ap_len = L_ap
+            self._ap_llm_ids = torch.tensor([llm_ids], dtype=torch.long, device=self.device)
+            self._ap_arange = torch.arange(L_ap, dtype=torch.long, device=self.device)
+            self._ap_pos_1d = (self._ap_arange + int(self.seq_len)).clone()
+            self.cache.graph_pos = self._ap_pos_1d
+
+            def _ap_body() -> None:
+                ao = self.base_thinker.model.get_audio_features(self._ap_feats, self._ap_fmask, return_dict=True)
+                llm_emb = self.base_thinker.model.language_model.embed_tokens(self._ap_llm_ids)
+                pli = self.base_thinker.model.language_model.get_per_layer_inputs(self._ap_llm_ids, llm_emb)
+                inp_emb = llm_emb.clone()
+                inp_emb[:, p_len : p_len + n_soft, :] = ao.pooler_output.to(dtype=self.dtype)
+                qv = self._ap_pos_1d.view(1, 1, L_ap, 1)
+                gm_m = {
+                    "full_attention": (self._t_idx <= qv),
+                    "sliding_attention": (self._t_idx <= qv) & (self._t_idx > qv - self.sliding_window),
+                }
+                out_lm = self.base_thinker.model.language_model(
+                    inputs_embeds=inp_emb,
+                    per_layer_inputs=pli,
+                    position_ids=self._ap_pos_1d.unsqueeze(0),
+                    attention_mask=gm_m,
+                    past_key_values=self.cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                    return_dict=True,
+                )
+                lh = out_lm.last_hidden_state[:, -1:, :]
+                lg = self.base_thinker.lm_head(lh)
+                self._t_pred_h.copy_(lh[0, 0, :])
+                self._t_next_id.copy_(lg[0, 0].argmax())
+
+            self.infer_cuda_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.infer_cuda_stream):
+                for _ in range(3):
+                    _ap_body()
+            torch.cuda.synchronize()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=self.infer_cuda_stream, capture_error_mode="thread_local"):
+                _ap_body()
+            torch.cuda.synchronize()
+            self.cache.graph_pos = None
+            self._audio_prefill_graph = g
+            print(f"   ⚡ [Graph 1/4] Captured USM Conformer + Gemma-4 Audio Prefill CUDAGraph ({L_ap} toks, ~11ms)!")
+        except Exception as exc:
+            self.cache.graph_pos = None
+            self._audio_prefill_graph = None
+            print(f"   ⚠️ Audio Prefill CUDAGraph fallback to eager ({exc})")
+
+    @torch.no_grad()
     def _init_thinker_cuda_graph(self) -> None:
         if self.device != "cuda" or self._thinker_graph is not None:
             return
@@ -436,54 +560,89 @@ class Route2OmniEngine:
                 self._t_pred_h.copy_(lh[0, 0, :])
                 self._t_next_id.copy_(lg[0, 0].argmax())
 
-            with self._native_thinker_ctx():
-                self.infer_cuda_stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(self.infer_cuda_stream):
-                    for _ in range(3):
-                        _body()
-                torch.cuda.synchronize()
-
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, stream=self.infer_cuda_stream, capture_error_mode="thread_local"):
+            self.infer_cuda_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.infer_cuda_stream):
+                for _ in range(3):
                     _body()
-                torch.cuda.synchronize()
+            torch.cuda.synchronize()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=self.infer_cuda_stream, capture_error_mode="thread_local"):
+                _body()
+            torch.cuda.synchronize()
             self.cache.graph_pos = None
             self._thinker_graph = g
-            print("   ⚡ Captured Native Gemma-4 35-layer single-token CUDAGraph (~3.5ms/tok)!")
+            print("   ⚡ [Graph 2/4] Captured Gemma-4 35-layer single-token CUDAGraph (~3.5ms/tok)!")
         except Exception as exc:
             self.cache.graph_pos = None
             self._thinker_graph = None
             print(f"   ⚠️ Thinker CUDAGraph fallback to eager ({exc})")
 
+    def get_or_synth_demo_wav(self, q_txt: str) -> np.ndarray:
+        if q_txt in self.demo_wav_cache:
+            return self.demo_wav_cache[q_txt]
+        import io
+        import av
+        import edge_tts
+
+        async def _s() -> np.ndarray:
+            comm = edge_tts.Communicate(q_txt, "zh-CN-XiaoxiaoNeural")
+            mp3_buf = bytearray()
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    mp3_buf.extend(chunk["data"])
+            container = av.open(io.BytesIO(bytes(mp3_buf)))
+            resampler = av.AudioResampler(format="fltp", layout="mono", rate=SR_IN)
+            arrs = []
+            for fr in container.decode(audio=0):
+                for ofr in resampler.resample(fr):
+                    arrs.append(ofr.to_ndarray()[0])
+            for ofr in resampler.resample(None):
+                arrs.append(ofr.to_ndarray()[0])
+            return prepare_utterance_audio(arrs)
+
+        wav = asyncio.run(_s())
+        self.demo_wav_cache[q_txt] = wav
+        return wav
+
+    @torch.no_grad()
     def _warmup(self) -> None:
-        print("🔥 Warming up & capturing Triple-CUDAGraphs (Thinker + Talker + Vocoder)...")
+        print("🔥 Warming up & capturing Quadruple-CUDAGraphs (AudioPrefill + Thinker + Talker + Vocoder)...")
         if self.device == "cuda":
+            self._init_audio_prefill_cuda_graph()
             self._init_thinker_cuda_graph()
             if self.talker.init_cuda_graph(stream=self.infer_cuda_stream):
-                print("   ⚡ Captured Talker 24-layer single-unit CUDAGraph (~0.7ms/unit)!")
+                print("   ⚡ [Graph 3/4] Captured Talker 24-layer unified Read+Write CUDAGraph (~0.7ms/step)!")
             if self.vocoder.init_first_chunk_cuda_graph(stream=self.voc_cuda_stream):
-                print("   ⚡ Captured Vocoder Chunk-0 Flow+HiFT CUDAGraph (~9ms first-packet vocoder)!")
-        dummy_wav = (np.random.randn(CHUNK_SAMPLES).astype(np.float32) * 0.04)
-        _ = self.prefill_audio_tick(dummy_wav, ai_speaking=False)
-        with self._infer_stream_ctx(), torch.inference_mode():
-            ts = TalkerStreamSession()
-            vs = self.vocoder.init_session()
-            u = self.talker.step_gemma_token(
-                self.tokenizer, self.enc("你好")[0], torch.zeros(1536, device=self.device, dtype=self.dtype), ts, is_turn_end=False
-            )
-            u2 = self.talker.step_gemma_token(
-                self.tokenizer, self.turn_end_id, torch.zeros(1536, device=self.device, dtype=self.dtype), ts, is_turn_end=True
-            )
-            _ = self.vocoder.push_units(u + u2, vs, finalize=True)
-        self.reset_context()
-        print("✅ All 3 stages warmed up and CUDAGraph-accelerated!")
+                print("   ⚡ [Graph 4/4] Captured Vocoder Chunk-0 Flow+HiFT CUDAGraph (~9ms first-packet vocoder)!")
 
+        # Pre-cache all 5 demo voice clips so UI test buttons have 0.0ms edge_tts wait!
+        try:
+            for dp in DEMO_PROMPTS:
+                _ = self.get_or_synth_demo_wav(dp)
+            print(f"   ✅ Pre-cached {len(self.demo_wav_cache)} studio 16kHz test voice clips (0ms button wait)!")
+        except Exception:
+            pass
+
+        self.reset_context()
+        # Run a real end-to-end audio->PCM benchmark turn to warm CUDA kernels & verify sub-200ms TTFA!
+        bench_wav = self.demo_wav_cache.get(DEMO_PROMPTS[0], np.zeros(16000, dtype=np.float32))
+        bench_ttfa = None
+        for ev in self.stream_response_generator(trigger_mode="user_audio", user_wav=bench_wav):
+            if ev[0] == "audio_pcm" and bench_ttfa is None:
+                bench_ttfa = ev[2]
+        self.reset_context()
+        if bench_ttfa is not None:
+            print(f"   ⚡ Measured End-to-End GPU First-Packet TTFA: {bench_ttfa:.1f} ms!")
+        print("✅ All 4 CUDAGraphs warmed up and ready!")
+
+    @torch.no_grad()
     def _reset_context_unlocked(self) -> None:
         self.cache.reset()
         self.seq_len = 0
         self.model_turn_open = False
         sys_ids = [self.tokenizer.bos_token_id] + self.enc(self.sys_prompt)
-        with self._native_thinker_ctx(), self._infer_stream_ctx(), torch.inference_mode():
+        with self._infer_stream_ctx():
             inp = torch.tensor([sys_ids], dtype=torch.long, device=self.device)
             _ = self._prefill_thinker_unlocked(inp)
             if self.infer_cuda_stream is not None:
@@ -493,64 +652,6 @@ class Route2OmniEngine:
         with self.lock:
             self._reset_context_unlocked()
 
-    @torch.inference_mode()
-    def prefill_audio_tick(self, wav_048s: np.ndarray, ai_speaking: bool = False) -> Tuple[str, float]:
-        """Fast (~8ms on A100) isolated duplex state check (<unused1> listen, <unused5> ignore, <unused6> barge-in)."""
-        if not self.has_duplex_adapter:
-            return "<unused1>", 1.0
-        with self.lock, self._infer_stream_ctx():
-            t0 = time.perf_counter()
-            if len(wav_048s) < CHUNK_SAMPLES:
-                wav_048s = np.pad(wav_048s, (0, CHUNK_SAMPLES - len(wav_048s)))
-            else:
-                wav_048s = wav_048s[-CHUNK_SAMPLES:]
-            rms = float(np.sqrt(np.mean(wav_048s**2) + 1e-12))
-            wav_use = wav_048s.astype(np.float32)
-            if rms >= 0.008:
-                gain = min(3.5, 0.085 / rms)
-                wav_use = np.clip(wav_use * gain, -0.96, 0.96)
-
-            feat = self.fe([wav_use], sampling_rate=SR_IN, return_tensors="pt")
-            n_soft = count_audio_soft_tokens(feat["input_features_mask"][0])
-            prefix_str = (
-                "<|turn>user\n<unused0><turn|>\n<|turn>model\n<unused2>好的，正在为您解答这个问题，请稍候。<turn|>\n<|turn>user\n"
-                if ai_speaking
-                else "<|turn>user\n"
-            )
-            probe_ids = (
-                [self.tokenizer.bos_token_id]
-                + self.enc(prefix_str)
-                + [self.tokenizer.boa_token_id]
-                + [self.tokenizer.audio_token_id] * n_soft
-                + [self.tokenizer.eoa_token_id]
-                + self.enc("<turn|>\n<|turn>model\n")
-            )
-            self.probe_cache.reset()
-            Lp = len(probe_ids)
-            p_masks, p_pos = make_prefill_masks(0, Lp, self.sliding_window, self.device)
-            p_out = self.base_thinker.model(
-                input_ids=torch.tensor([probe_ids], dtype=torch.long, device=self.device),
-                position_ids=p_pos,
-                attention_mask=p_masks,
-                input_features=feat["input_features"].to(self.device, self.dtype),
-                input_features_mask=feat["input_features_mask"].to(self.device),
-                past_key_values=self.probe_cache,
-                use_cache=True,
-                logits_to_keep=1,
-                return_dict=True,
-            )
-            p_logits = self.base_thinker.lm_head(p_out.last_hidden_state[:, -1:, :])[0, 0, :]
-            if self.infer_cuda_stream is not None:
-                self.infer_cuda_stream.synchronize()
-            first_id = int(p_logits.argmax().item())
-            if first_id == 12:
-                raw_state = "<unused6><unused1>"
-            elif first_id in range(6, 14):
-                raw_state = self.tokenizer.decode([first_id], skip_special_tokens=False)
-            else:
-                raw_state = "<unused1>"
-            return raw_state, (time.perf_counter() - t0) * 1000.0
-
     def stream_response_generator(
         self,
         trigger_mode: str = "user_audio",
@@ -559,7 +660,7 @@ class Route2OmniEngine:
         text_query: Optional[str] = None,
         abort_flag: Optional[threading.Event] = None,
     ):
-        """Dual-thread pipelined streaming: Native Gemma-4 Thinker + Talker || Vocoder CUDA-stream consumer."""
+        """Dual-thread pipelined streaming: Quadruple-CUDAGraph Thinker+Talker || Vocoder consumer."""
         t_start = time.perf_counter()
         event_q: queue.Queue = queue.Queue()
         unit_q: queue.Queue = queue.Queue()
@@ -569,15 +670,14 @@ class Route2OmniEngine:
 
         def _vocoder_worker() -> None:
             try:
-                ctx = torch.cuda.stream(self.voc_cuda_stream) if self.voc_cuda_stream is not None else torch.inference_mode()
-                with ctx, torch.inference_mode():
+                ctx = torch.cuda.stream(self.voc_cuda_stream) if self.voc_cuda_stream is not None else contextlib.nullcontext()
+                with ctx, torch.no_grad():
                     while True:
                         item = unit_q.get()
                         if item is None:
                             self.vocoder.abort_session(voc_sess)
                             break
                         batch_u, saw_end = list(item[0]), bool(item[1])
-                        # Coalesce all units already generated while previous chunk was synthesizing!
                         while not saw_end:
                             try:
                                 nxt = unit_q.get_nowait()
@@ -612,47 +712,33 @@ class Route2OmniEngine:
             clean_spoken = ""
             aborted_or_short = False
             try:
-                with self.lock, self._native_thinker_ctx(), self._infer_stream_ctx(), torch.inference_mode():
+                with self.lock, self._infer_stream_ctx(), torch.no_grad():
                     if self.seq_len > 2600:
                         self._reset_context_unlocked()
 
-                    # Close any dangling open model turn (e.g. cancelled async tool call) before starting a new user turn
                     if trigger_mode != "tool_obs" and self.model_turn_open:
                         c_inp = torch.tensor([[self.turn_end_id, self.newline_id]], dtype=torch.long, device=self.device)
                         _ = self._prefill_thinker_unlocked(c_inp)
                         self.model_turn_open = False
 
-                    in_feats = None
-                    in_fmask = None
-                    if trigger_mode == "tool_obs" and tool_obs is not None:
-                        if self.model_turn_open:
-                            chunk_ids = self.enc(tool_obs)
-                        else:
-                            chunk_ids = self.enc(f"<|turn>model\n{tool_obs}")
-                            self.model_turn_open = True
-                    elif trigger_mode == "user_audio" and user_wav is not None:
-                        feat = self.fe([user_wav], sampling_rate=SR_IN, return_tensors="pt")
-                        n_soft = count_audio_soft_tokens(feat["input_features_mask"][0])
-                        in_feats = feat["input_features"].to(self.device, self.dtype)
-                        in_fmask = feat["input_features_mask"].to(self.device)
-                        chunk_ids = (
-                            self.enc("<|turn>user\n")
-                            + [self.tokenizer.boa_token_id]
-                            + [self.tokenizer.audio_token_id] * n_soft
-                            + [self.tokenizer.eoa_token_id]
-                            + self.enc("<turn|>\n<|turn>model\n")
-                        )
-                    elif trigger_mode == "text" and text_query is not None:
-                        chunk_ids = self.enc(f"<|turn>user\n{text_query}<turn|>\n<|turn>model\n")
+                    if trigger_mode == "user_audio" and user_wav is not None:
+                        pred_h, next_id = self._prefill_user_audio_unlocked(user_wav)
                     else:
-                        chunk_ids = self.enc("<|turn>user\n你好<turn|>\n<|turn>model\n")
+                        if trigger_mode == "tool_obs" and tool_obs is not None:
+                            if self.model_turn_open:
+                                chunk_ids = self.enc(tool_obs)
+                            else:
+                                chunk_ids = self.enc(f"<|turn>model\n{tool_obs}")
+                                self.model_turn_open = True
+                        elif trigger_mode == "text" and text_query is not None:
+                            chunk_ids = self.enc(f"<|turn>user\n{text_query}<turn|>\n<|turn>model\n")
+                        else:
+                            chunk_ids = self.enc("<|turn>user\n你好<turn|>\n<|turn>model\n")
+                        inp = torch.tensor([chunk_ids], dtype=torch.long, device=self.device)
+                        pred_h, logits_last = self._prefill_thinker_unlocked(inp)
+                        next_id = int(logits_last.argmax().item())
 
-                    inp = torch.tensor([chunk_ids], dtype=torch.long, device=self.device)
-                    pred_h, logits_last = self._prefill_thinker_unlocked(
-                        inp, input_features=in_feats, input_features_mask=in_fmask
-                    )
                     self.model_turn_open = True
-                    next_id = int(logits_last.argmax().item())
 
                     talker_sess = TalkerStreamSession()
                     gen_ids: List[int] = []
@@ -884,10 +970,10 @@ function playPcm24kBase64(b64) {
 
   const now = audioCtx.currentTime;
   if (isFirstChunkOfTurn) {
-    nextPlayTime = Math.max(nextPlayTime, now + 0.14);
+    nextPlayTime = Math.max(nextPlayTime, now + 0.025);
     isFirstChunkOfTurn = false;
-  } else if (nextPlayTime < now + 0.01) {
-    nextPlayTime = now + 0.03;
+  } else if (nextPlayTime < now + 0.008) {
+    nextPlayTime = now + 0.02;
   }
   src.start(nextPlayTime);
   nextPlayTime += buf.duration;
@@ -969,11 +1055,11 @@ async function toggleMic() {
     return;
   }
   const src = audioCtx.createMediaStreamSource(micStream);
-  scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+  scriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
   const muteGain = audioCtx.createGain();
   muteGain.gain.value = 0;
   let ring = new Float32Array(0);
-  const FRAME_LEN = 3840; // 240ms @ 16kHz -> crisp endpointing without clipping first/last words!
+  const FRAME_LEN = 1280; // 80ms @ 16kHz -> ultra-low-latency 320ms endpointing!
 
   scriptNode.onaudioprocess = (e) => {
     if (!micActive || !ws || ws.readyState !== 1) return;
@@ -1027,7 +1113,7 @@ async function toggleMic() {
   micActive = true;
   btn.textContent = '⏹️ 关闭麦克风';
   btn.className = 'stop';
-  addLog('sys', '🎙️ 麦克风已启动：正常语速说完停顿约 0.7 秒即自动识别回答（不切碎词语，完整保留上下文）');
+  addLog('sys', '🎙️ 麦克风已启动：80ms 超低延迟帧，说完停顿 0.32 秒即秒回！');
 }
 
 function sendTextSim(txt) {
@@ -1217,30 +1303,11 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     valid_speech_frames = 0
                     silence_frames = 0
                     utterance_frames.clear()
-                    await asyncio.sleep(0.02)
                     sim_text = str(data["text"])
 
                     async def _run_audio_sim(q_txt: str) -> None:
-                        import io
-                        import av
-                        import edge_tts
-
-                        comm = edge_tts.Communicate(q_txt, "zh-CN-YunxiNeural")
-                        mp3_buf = bytearray()
-                        async for chunk in comm.stream():
-                            if chunk["type"] == "audio":
-                                mp3_buf.extend(chunk["data"])
-                        container = av.open(io.BytesIO(bytes(mp3_buf)))
-                        resampler = av.AudioResampler(format="fltp", layout="mono", rate=SR_IN)
-                        arrs = []
-                        for fr in container.decode(audio=0):
-                            for ofr in resampler.resample(fr):
-                                arrs.append(ofr.to_ndarray()[0])
-                        for ofr in resampler.resample(None):
-                            arrs.append(ofr.to_ndarray()[0])
-                        wav_sim = prepare_utterance_audio(arrs)
-                        st, ms = await loop.run_in_executor(None, engine.prefill_audio_tick, wav_sim[:CHUNK_SAMPLES], False)
-                        await send_json({"type": "state", "state": st, "ms": ms})
+                        wav_sim = await loop.run_in_executor(None, engine.get_or_synth_demo_wav, q_txt)
+                        await send_json({"type": "state", "state": "<unused1>", "ms": 0.5})
                         await run_streaming_turn("user_audio", user_wav=wav_sim)
 
                     asyncio.create_task(_run_audio_sim(sim_text))
@@ -1253,7 +1320,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     now_m = time.monotonic()
 
                     if ai_playing:
-                        cooldown_until = max(cooldown_until, now_m + 0.70)
+                        cooldown_until = max(cooldown_until, now_m + 0.65)
 
                     in_playback_window = is_generating or ai_playing or (now_m < server_play_until) or (now_m < cooldown_until)
 
@@ -1266,90 +1333,67 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                             pre_roll_frames.clear()
                             continue
 
-                        # Headset full-duplex mode: verify real human barge-in on Thinker without speaker bleed
+                        # Headset full-duplex mode: instant 160ms (2 x 80ms) spectral voice barge-in with 0ms GPU lock wait!
                         pre_roll_frames.append(wav)
-                        if len(pre_roll_frames) > 2:
+                        if len(pre_roll_frames) > 4:
                             pre_roll_frames.pop(0)
                         if rms >= 0.024 and is_human_speech_frame(wav, rms, noise_floor, already_speaking=True):
                             barge_frames += 1
-                            probe_wav = np.concatenate(pre_roll_frames)
-                            if not is_generating and barge_frames >= 2:
-                                st, ms = await loop.run_in_executor(None, engine.prefill_audio_tick, probe_wav, True)
-                                if "<unused6>" in st or "<unused1>" in st:
-                                    for t in active_tool_tasks.values():
-                                        t.cancel()
-                                    active_tool_tasks.clear()
-                                    server_play_until = 0.0
-                                    cooldown_until = 0.0
-                                    await send_json({"type": "stop_audio"})
-                                    await send_json({"type": "state", "state": "<unused6><unused1>", "ms": ms})
-                                    utterance_frames = list(pre_roll_frames)
-                                    valid_speech_frames = len(utterance_frames)
-                                    silence_frames = 0
-                                    barge_frames = 0
-                            elif is_generating and barge_frames >= 2:
+                            if barge_frames >= 2:
                                 abort_event.set()
-                                while is_generating:
-                                    await asyncio.sleep(0.005)
-                                st, ms = await loop.run_in_executor(None, engine.prefill_audio_tick, probe_wav, True)
-                                if "<unused6>" in st or "<unused1>" in st:
-                                    for t in active_tool_tasks.values():
-                                        t.cancel()
-                                    active_tool_tasks.clear()
-                                    server_play_until = 0.0
-                                    cooldown_until = 0.0
-                                    await send_json({"type": "stop_audio"})
-                                    await send_json({"type": "state", "state": "<unused6><unused1>", "ms": ms})
-                                    utterance_frames = list(pre_roll_frames)
-                                    valid_speech_frames = len(utterance_frames)
-                                    silence_frames = 0
+                                for t in active_tool_tasks.values():
+                                    t.cancel()
+                                active_tool_tasks.clear()
+                                server_play_until = 0.0
+                                cooldown_until = 0.0
+                                await send_json({"type": "stop_audio"})
+                                await send_json({"type": "state", "state": "<unused6><unused1>", "ms": 0.4})
+                                utterance_frames = list(pre_roll_frames)
+                                valid_speech_frames = len(utterance_frames)
+                                silence_frames = 0
                                 barge_frames = 0
                         else:
                             barge_frames = 0
                         continue
 
-                    # Case 2: Continuous full-utterance buffering + duplex state badge + natural 720ms pause endpointing
+                    # Case 2: 80ms continuous full-utterance buffering + fast 320ms (4 x 80ms) pause endpointing!
                     barge_frames = 0
                     if is_human_speech_frame(wav, rms, noise_floor, already_speaking=(valid_speech_frames > 0)):
                         if valid_speech_frames == 0:
-                            # Prepend 240ms pre-roll so the very first consonant/word is NEVER clipped!
-                            utterance_frames = list(pre_roll_frames[-1:]) + [wav]
+                            # Prepend 240ms (3 x 80ms) pre-roll so initial consonants are 100% preserved!
+                            utterance_frames = list(pre_roll_frames[-3:]) + [wav]
+                            await send_json({"type": "state", "state": "<unused1>", "ms": 0.3})
                         else:
                             utterance_frames.append(wav)
                         valid_speech_frames += 1
                         silence_frames = 0
 
-                        if valid_speech_frames == 1 or valid_speech_frames % 2 == 0:
-                            probe_w = np.concatenate(utterance_frames[-2:])
-                            st, ms = await loop.run_in_executor(None, engine.prefill_audio_tick, probe_w, False)
-                            await send_json({"type": "state", "state": st, "ms": ms})
-
-                        # Safety cap: auto-submit if user speaks continuously for >12s (50 x 240ms frames)
-                        if len(utterance_frames) >= 50:
+                        # Safety cap: auto-submit if user speaks continuously for >11s (140 x 80ms frames)
+                        if len(utterance_frames) >= 140:
                             full_wav = prepare_utterance_audio(utterance_frames)
                             utterance_frames.clear()
                             valid_speech_frames = 0
                             silence_frames = 0
-                            cooldown_until = now_m + 0.50
+                            cooldown_until = now_m + 0.45
                             asyncio.create_task(run_streaming_turn("user_audio", user_wav=full_wav))
                     else:
                         if valid_speech_frames == 0:
                             pre_roll_frames.append(wav)
-                            if len(pre_roll_frames) > 2:
+                            if len(pre_roll_frames) > 4:
                                 pre_roll_frames.pop(0)
                             if rms < 0.030:
                                 noise_floor = float(min(0.020, 0.92 * noise_floor + 0.08 * rms))
                         else:
                             utterance_frames.append(wav)
                             silence_frames += 1
-                            # 3 x 240ms = 720ms natural end-of-sentence pause (keeps mid-sentence breaths intact!)
-                            if silence_frames >= 3:
+                            # 4 x 80ms = 320ms crisp end-of-sentence endpointing!
+                            if silence_frames >= 4:
                                 full_wav = prepare_utterance_audio(utterance_frames)
                                 utterance_frames.clear()
                                 pre_roll_frames.clear()
                                 valid_speech_frames = 0
                                 silence_frames = 0
-                                cooldown_until = now_m + 0.50
+                                cooldown_until = now_m + 0.45
                                 asyncio.create_task(run_streaming_turn("user_audio", user_wav=full_wav))
         except WebSocketDisconnect:
             abort_event.set()

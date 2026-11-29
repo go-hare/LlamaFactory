@@ -77,7 +77,7 @@ class StaticGraphCache(Cache):
                 (bsz, n_heads, self.max_len, head_d), dtype=value_states.dtype, device=value_states.device
             )
         kb, vb = self.k_bufs[layer_idx], self.v_bufs[layer_idx]
-        if self.graph_pos is not None and seq_l == 1:
+        if self.graph_pos is not None:
             kb.index_copy_(2, self.graph_pos, key_states)
             vb.index_copy_(2, self.graph_pos, value_states)
             return kb, vb
@@ -174,30 +174,32 @@ class Gemma4SpeechGenerator(nn.Module):
         self.prosody_gate_cap: Optional[float] = None
         self._cuda_graph: Optional[torch.cuda.CUDAGraph] = None
         self._graph_cache: Optional[StaticGraphCache] = None
-        self._g_tok_id: Optional[torch.Tensor] = None
+        self._g_in_emb: Optional[torch.Tensor] = None
         self._g_pos_1d: Optional[torch.Tensor] = None
         self._g_idx: Optional[torch.Tensor] = None
         self._g_unit_logits: Optional[torch.Tensor] = None
         self._g_eos_logit: Optional[torch.Tensor] = None
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def init_cuda_graph(self, stream: Optional[torch.cuda.Stream] = None) -> bool:
-        """Capture 24-layer Qwen2 single-unit decode into a single CUDAGraph (~0.7ms/unit on A100 vs ~42ms eager)."""
+        """Capture unified 24-layer Qwen2 single-embedding step into CUDAGraph (~0.7ms/step for BOTH Read & Write!)."""
+        self.requires_grad_(False)
         p0 = next(self.model.parameters())
         device = p0.device
         dtype = p0.dtype
         if device.type != "cuda" or self._cuda_graph is not None:
             return self._cuda_graph is not None
         try:
+            hdim = int(self.model.config.hidden_size)
             self._graph_cache = StaticGraphCache(max_len=MAX_TALKER_CACHE_LEN)
-            self._g_tok_id = torch.full((1, 1), self.unit_offset, dtype=torch.long, device=device)
+            self._g_in_emb = torch.zeros((1, 1, hdim), dtype=dtype, device=device)
             self._g_pos_1d = torch.zeros((1,), dtype=torch.long, device=device)
             self._g_idx = torch.arange(MAX_TALKER_CACHE_LEN, device=device).view(1, 1, 1, MAX_TALKER_CACHE_LEN)
             self._g_unit_logits = torch.zeros((UNIT_VOCAB_SIZE,), dtype=torch.float32, device=device)
             self._g_eos_logit = torch.zeros((1,), dtype=torch.float32, device=device)
 
             # Pre-allocate all 24 KV layer buffers before capture
-            dummy_emb = torch.zeros((1, 2, self.model.config.hidden_size), dtype=dtype, device=device)
+            dummy_emb = torch.zeros((1, 2, hdim), dtype=dtype, device=device)
             m0, p2 = make_prefill_masks(0, 2, None, device)
             _ = self.model.model(
                 inputs_embeds=dummy_emb,
@@ -212,11 +214,10 @@ class Gemma4SpeechGenerator(nn.Module):
             self._graph_cache.graph_pos = self._g_pos_1d
 
             def _graph_body() -> None:
-                emb = self.model.get_input_embeddings()(self._g_tok_id).to(dtype=dtype)
                 pv = self._g_pos_1d.view(1, 1, 1, 1)
                 masks = {"full_attention": (self._g_idx <= pv)}
                 h = self.model.model(
-                    inputs_embeds=emb,
+                    inputs_embeds=self._g_in_emb,
                     position_ids=self._g_pos_1d.unsqueeze(0),
                     attention_mask=masks,
                     past_key_values=self._graph_cache,
@@ -250,29 +251,24 @@ class Gemma4SpeechGenerator(nn.Module):
     def _prefill_step_logits(
         self, new_embeds: torch.Tensor, session: TalkerStreamSession
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prefill new_embeds [L, 896] and return (unit_logits [6561], eos_logit scalar)."""
+        """Step new_embeds [L, 896] via unified CUDAGraph (~0.7ms * L, zero eager Python dispatch!)."""
         u_start = self.unit_offset
         u_end = self.unit_offset + UNIT_VOCAB_SIZE
-        if self._cuda_graph is not None and self._graph_cache is not None:
+        if self._cuda_graph is not None and self._graph_cache is not None and self._g_in_emb is not None:
             if not session.graph_turn_started:
                 self._graph_cache.reset()
                 session.graph_turn_started = True
-            L = new_embeds.shape[0]
+            L = int(new_embeds.shape[0])
             if self._graph_cache.seq_len_int + L >= MAX_TALKER_CACHE_LEN - 4:
                 self._graph_cache.reset()
+            self._graph_cache.graph_pos = self._g_pos_1d
+            for i in range(L):
+                self._g_in_emb.copy_(new_embeds[i : i + 1].unsqueeze(0))
+                self._g_pos_1d.fill_(self._graph_cache.seq_len_int)
+                self._cuda_graph.replay()
+                self._graph_cache.seq_len_int += 1
             self._graph_cache.graph_pos = None
-            masks, pos_2d = make_prefill_masks(self._graph_cache.seq_len_int, L, None, new_embeds.device)
-            h = self.model.model(
-                inputs_embeds=new_embeds.unsqueeze(0),
-                position_ids=pos_2d,
-                attention_mask=masks,
-                past_key_values=self._graph_cache,
-                use_cache=True,
-                return_dict=True,
-            ).last_hidden_state
-            self._graph_cache.seq_len_int += L
-            lg = self.model.lm_head(h[:, -1:, :])[0, 0, :].float()
-            return lg[u_start:u_end], lg[self.eos_token_id]
+            return self._g_unit_logits, self._g_eos_logit[0]
 
         out = self.model(
             inputs_embeds=new_embeds.unsqueeze(0),
@@ -287,19 +283,24 @@ class Gemma4SpeechGenerator(nn.Module):
     def _decode_1tok_logits(
         self, tok_1x1: torch.Tensor, dtype: torch.dtype, session: TalkerStreamSession
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run 1 autoregressive unit step via CUDAGraph (if active) or eager KV cache."""
+        """Run 1 autoregressive unit step via CUDAGraph (~0.7ms) or eager KV cache."""
         u_start = self.unit_offset
         u_end = self.unit_offset + UNIT_VOCAB_SIZE
-        if self._cuda_graph is not None and self._graph_cache is not None and self._graph_cache.seq_len_int < MAX_TALKER_CACHE_LEN - 1:
+        embed_fn = self.model.get_input_embeddings()
+        if (
+            self._cuda_graph is not None
+            and self._graph_cache is not None
+            and self._g_in_emb is not None
+            and self._graph_cache.seq_len_int < MAX_TALKER_CACHE_LEN - 1
+        ):
             self._graph_cache.graph_pos = self._g_pos_1d
-            self._g_tok_id.copy_(tok_1x1)
+            self._g_in_emb.copy_(embed_fn(tok_1x1).to(dtype=dtype))
             self._g_pos_1d.fill_(self._graph_cache.seq_len_int)
             self._cuda_graph.replay()
             self._graph_cache.graph_pos = None
             self._graph_cache.seq_len_int += 1
             return self._g_unit_logits, self._g_eos_logit[0]
 
-        embed_fn = self.model.get_input_embeddings()
         step_out = self.model(
             inputs_embeds=embed_fn(tok_1x1).to(dtype=dtype),
             past_key_values=session.kv_cache,
@@ -612,7 +613,7 @@ class Gemma4SpeechGenerator(nn.Module):
         )
         return out.loss, torch.stack(gate_vals).mean()
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _decode_unit_chunk(
         self,
         new_embeds: torch.Tensor,
@@ -705,7 +706,7 @@ class Gemma4SpeechGenerator(nn.Module):
 
         return emitted_units
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def step_gemma_token(
         self,
         gemma_tokenizer,
@@ -792,7 +793,7 @@ class Gemma4SpeechGenerator(nn.Module):
 
         return self._decode_unit_chunk(fused, session, is_finished=True, temperature=temperature)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def iter_turn_end_chunks(
         self,
         gemma_pred_hidden: torch.Tensor,

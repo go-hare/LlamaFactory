@@ -295,6 +295,7 @@ class Cosy2StreamingVocoder:
             strict=True,
         )
         self.flow.to(self.device).eval()
+        self.flow.requires_grad_(False)
         self.flow.decoder.fp16 = False
 
         raw_hift = torch.load(os.path.join(model_dir, "hift.pt"), map_location=self.device, weights_only=True)
@@ -304,6 +305,7 @@ class Cosy2StreamingVocoder:
             if hasattr(mod, "weight_g") and hasattr(mod, "weight_v"):
                 torch.nn.utils.remove_weight_norm(mod)
         self.hift.to(self.device).eval()
+        self.hift.requires_grad_(False)
 
         self.flow.encoder.static_chunk_size = 2 * self.flow.input_frame_rate
         self.flow.decoder.estimator.static_chunk_size = (
@@ -398,7 +400,7 @@ class Cosy2StreamingVocoder:
         session["generated_tokens"] = []
         session["token_offset"] = 0
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _token2wav(
         self,
         token: torch.Tensor,
@@ -451,7 +453,7 @@ class Cosy2StreamingVocoder:
                 self.hift_cache_dict.pop(sid, None)
         return tts_speech
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def init_first_chunk_cuda_graph(self, stream: Optional[torch.cuda.Stream] = None) -> bool:
         """Capture 10-unit Chunk-0 Flow(4-step ODE) + HiFT into a single CUDAGraph (~9ms on A100 vs ~240ms eager!)."""
         if self.device.type != "cuda" or self._first_chunk_graph is not None:
@@ -516,7 +518,7 @@ class Cosy2StreamingVocoder:
             self._first_chunk_graph = None
             return False
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def push_units(
         self,
         new_units: list[int],
@@ -583,7 +585,7 @@ class Cosy2StreamingVocoder:
             session["token_offset"] = total_len
         return wav.squeeze(0).detach().cpu().numpy().astype(np.float32)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def synthesize_full(self, units: list[int], speaker_ctx: Optional[dict[str, torch.Tensor]] = None) -> np.ndarray:
         """One-shot synthesis of a full 25Hz unit list into 24kHz float32 PCM."""
         sess = self.init_session(speaker_ctx=speaker_ctx)
