@@ -51,12 +51,29 @@ from gemma4_omni_route2 import (  # noqa: E402
     ensure_gemma4_duplex_special_tokens,
     make_prefill_masks,
 )
+from gemma4_omni_route2.harness import (  # noqa: E402
+    ContextManager,
+    DEFAULT_CONFIG,
+    DuplexTurnController,
+    LIVE_TOOLS_SCHEMA,
+    OmniHarnessConfig,
+    SkillRegistry,
+    ToolRegistry,
+    build_system_prompt,
+    format_gemma4_tool_declarations,
+    format_gemma4_tool_response,
+    is_human_speech_frame,
+    parse_gemma4_tool_calls,
+    prepare_utterance_audio,
+    select_tool_filler,
+    subcall_verify_spoken,
+)
 
 
-SR_IN = 16000
-SR_OUT = 24000
+SR_IN = DEFAULT_CONFIG.sample_rate_in
+SR_OUT = DEFAULT_CONFIG.sample_rate_out
 CHUNK_SAMPLES = 7680  # 0.48s @ 16kHz
-MIC_FRAME_SAMPLES = 1280  # 0.08s (80ms) @ 16kHz for crisp low-latency endpointing
+MIC_FRAME_SAMPLES = DEFAULT_CONFIG.frame_samples  # 0.08s (80ms) @ 16kHz for crisp low-latency endpointing
 AUDIO_GRAPH_SAMPLES = 57600  # 3.6s @ 16kHz static bucket for Graph-0 USM Conformer + Gemma-4 prefill CUDAGraph
 
 DEMO_PROMPTS = [
@@ -67,84 +84,6 @@ DEMO_PROMPTS = [
     "帮我把客厅的空调打开",
 ]
 
-LIVE_TOOLS_SCHEMA: List[Dict[str, Any]] = [
-    {
-        "name": "get_weather",
-        "description": "查询指定城市和日期的天气预报",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "date": {"type": "string"}}, "required": ["city"]},
-    },
-    {
-        "name": "set_alarm",
-        "description": "设置闹钟或日程语音提醒",
-        "parameters": {"type": "object", "properties": {"time": {"type": "string"}, "label": {"type": "string"}}, "required": ["time"]},
-    },
-    {
-        "name": "control_smart_home",
-        "description": "控制家中空调、灯光、窗帘或扫地机器人等智能设备",
-        "parameters": {"type": "object", "properties": {"room": {"type": "string"}, "device": {"type": "string"}, "action": {"type": "string"}}, "required": ["device", "action"]},
-    },
-    {
-        "name": "search_flight",
-        "description": "查询两座城市之间的航班与票价信息",
-        "parameters": {"type": "object", "properties": {"origin": {"type": "string"}, "destination": {"type": "string"}, "date": {"type": "string"}}, "required": ["origin", "destination"]},
-    },
-    {
-        "name": "navigate_to",
-        "description": "规划驾车或公交导航路线并估算耗时",
-        "parameters": {"type": "object", "properties": {"destination": {"type": "string"}, "mode": {"type": "string"}}, "required": ["destination"]},
-    },
-    {
-        "name": "play_music",
-        "description": "按歌手、曲风或心情播放音乐",
-        "parameters": {"type": "object", "properties": {"artist_or_mood": {"type": "string"}}, "required": ["artist_or_mood"]},
-    },
-    {
-        "name": "track_package",
-        "description": "查询快递物流最新配送进度",
-        "parameters": {"type": "object", "properties": {"courier": {"type": "string"}}, "required": ["courier"]},
-    },
-    {
-        "name": "translate_text",
-        "description": "将口语内容翻译为指定目标语言",
-        "parameters": {"type": "object", "properties": {"target_lang": {"type": "string"}, "phrase": {"type": "string"}}, "required": ["target_lang", "phrase"]},
-    },
-    {
-        "name": "check_account_balance",
-        "description": "查询银行卡余额、账单明细或卡片状态",
-        "parameters": {"type": "object", "properties": {"query_type": {"type": "string"}}, "required": ["query_type"]},
-    },
-]
-
-
-def format_gemma4_tool_declarations(tools: List[Dict[str, Any]]) -> str:
-    """Format tool schemas using Google's canonical Gemma-4 <|tool>declaration:fn{...}<tool|> syntax."""
-    out: List[str] = []
-    for tool in tools:
-        fn = tool.get("function", tool) if tool.get("type") == "function" else tool
-        decl = f'declaration:{fn["name"]}{{description:<|"|>{fn.get("description", "")}<|"|>'
-        params = fn.get("parameters")
-        if params:
-            p_parts: List[str] = []
-            props = params.get("properties")
-            if props:
-                prop_strs: List[str] = []
-                for pname, pschema in props.items():
-                    ip: List[str] = []
-                    if pschema.get("description"):
-                        ip.append(f'description:<|"|>{pschema["description"]}<|"|>')
-                    if pschema.get("type"):
-                        ip.append(f'type:<|"|>{str(pschema["type"]).upper()}<|"|>')
-                    prop_strs.append(f"{pname}:{{{','.join(ip)}}}")
-                p_parts.append(f"properties:{{{','.join(prop_strs)}}}")
-            if params.get("required"):
-                req_s = ",".join(f'<|"|>{r}<|"|>' for r in params["required"])
-                p_parts.append(f"required:[{req_s}]")
-            if params.get("type"):
-                p_parts.append(f'type:<|"|>{str(params["type"]).upper()}<|"|>')
-            decl += f",parameters:{{{','.join(p_parts)}}}"
-        out.append(f"<|tool>{decl}}}<tool|>")
-    return "".join(out)
-
 
 def count_audio_soft_tokens(mask_1d: torch.Tensor) -> int:
     t = int(mask_1d.shape[0])
@@ -154,74 +93,6 @@ def count_audio_soft_tokens(mask_1d: torch.Tensor) -> int:
         m = m[::2][:t_out]
         t = int(m.shape[0])
     return int(m.sum().item())
-
-
-def parse_gemma4_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
-    calls: List[Dict[str, Any]] = []
-    pattern = re.compile(r"<\|tool_call>call:([a-zA-Z0-9_]+)\{(.*?)\}<tool_call\|>", re.S)
-    for m in pattern.finditer(text):
-        fn_name = m.group(1)
-        body = m.group(2)
-        args: Dict[str, Any] = {}
-        for km in re.finditer(r'([a-zA-Z0-9_]+):(?:<\|"\|>(.*?)<\|"\|>|([^,}]+))', body):
-            k = km.group(1)
-            v = km.group(2) if km.group(2) is not None else km.group(3).strip()
-            args[k] = v
-        calls.append({"id": f"c{len(calls)+1}", "name": fn_name, "args": args})
-    clean = pattern.sub("", text)
-    clean = re.sub(r"<\|channel>.*?<channel\|>", "", clean, flags=re.S)
-    clean = re.sub(r"<\|tool_response>.*?<tool_response\|>", "", clean, flags=re.S)
-    clean = re.sub(r"<unused\d+>", "", clean)
-    clean = clean.replace("<|tool_response>", "").replace("<turn|>", "").replace("<eos>", "")
-    clean = re.sub(r"[*#`~]", "", clean).strip()
-    return clean, calls
-
-
-def format_gemma4_tool_response(tool_name: str, res: Dict[str, Any]) -> str:
-    """Format tool output using Google's canonical Gemma-4 <|tool_response>response:fn{...}<tool_response|> block."""
-
-    def _fmt_val(v: Any) -> str:
-        if v is None:
-            return "null"
-        if isinstance(v, bool):
-            return "true" if v else "false"
-        if isinstance(v, str):
-            return f'<|"|>{v}<|"|>'
-        if isinstance(v, (int, float)):
-            return str(v)
-        if isinstance(v, dict):
-            inner = ",".join(f"{k}:{_fmt_val(val)}" for k, val in sorted(v.items()))
-            return "{" + inner + "}"
-        if isinstance(v, (list, tuple)):
-            return "[" + ",".join(_fmt_val(x) for x in v) + "]"
-        return f'<|"|>{v}<|"|>'
-
-    body = ",".join(f"{k}:{_fmt_val(v)}" for k, v in sorted(res.items()))
-    return f"<|tool_response>response:{tool_name}{{{body}}}<tool_response|>"
-
-
-def prepare_utterance_audio(frames: List[np.ndarray]) -> np.ndarray:
-    """Concatenate continuous 16kHz speech frames, trim outer dead air (keeping 120ms pad), and normalize RMS."""
-    if not frames:
-        return np.zeros(CHUNK_SAMPLES, dtype=np.float32)
-    wav = np.concatenate(frames).astype(np.float32)
-    win = 320  # 20ms @ 16kHz
-    nf = len(wav) // win
-    if nf > 4:
-        f_rms = np.sqrt(np.mean(wav[: nf * win].reshape(nf, win) ** 2, axis=1))
-        thr = max(0.006, float(np.percentile(f_rms, 20)) * 1.8)
-        nz = np.where(f_rms > thr)[0]
-        if len(nz) > 0:
-            s = max(0, (int(nz[0]) - 6) * win)
-            e = min(len(wav), (int(nz[-1]) + 8) * win)
-            wav = wav[s:e]
-    if len(wav) < 3200:
-        wav = np.pad(wav, (0, 3200 - len(wav)))
-    rms = float(np.sqrt(np.mean(wav**2) + 1e-12))
-    if rms >= 0.003:
-        gain = min(5.0, 0.085 / rms)
-        wav = np.clip(wav * gain, -0.96, 0.96)
-    return wav.astype(np.float32)
 
 
 async def execute_async_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -319,14 +190,12 @@ class Route2OmniEngine:
         self.tc_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_call>")
         self.tc_end_id = self.tokenizer.convert_tokens_to_ids("<tool_call|>")
         self.tr_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
-        tool_decl = format_gemma4_tool_declarations(LIVE_TOOLS_SCHEMA)
-        self.sys_prompt = (
-            "<|turn>system\n"
-            "你是谷歌Gemma驱动的聪明、幽默、自然口语化的实时全双工语音助手小吉。"
-            "日常聊天或问答时，请直接用2到3句简短自然的中文口语回答，直接给干货或把笑话讲出来，不要说空洞套话，严禁使用星号、列表编号或括号。"
-            "当用户需要查天气、定闹钟、控制智能家居设备（如开关空调灯光窗帘）、查航班导航快递音乐或账单时，必须在开头直接输出<|tool_call>call:函数名{...}<tool_call|>调用对应工具，不要在工具调用前输出普通文字。"
-            f"{tool_decl}<turn|>\n"
-        )
+        self.harness_cfg: OmniHarnessConfig = OmniHarnessConfig()
+        self.tool_registry = ToolRegistry(LIVE_TOOLS_SCHEMA)
+        self.skill_registry = SkillRegistry()
+        self.context_mgr = ContextManager(self.harness_cfg)
+        self.tool_decl = format_gemma4_tool_declarations(self.tool_registry.schemas)
+        self.sys_prompt = build_system_prompt(self.tool_decl, self.skill_registry)
         self.demo_wav_cache: Dict[str, np.ndarray] = {}
         self.lock = threading.Lock()
         self.seq_len = 0
@@ -672,9 +541,9 @@ class Route2OmniEngine:
                         batch_u, saw_end = list(item[0]), bool(item[1])
 
                         # Do NOT coalesce across our 3 progressive CUDAGraph buckets [(10,0), (32,7), (62,29)];
-                        # once past 62 units (2.2s already buffered in browser!), coalesce remaining tail smoothly!
+                        # once past vocoder_coalesce_after_units (2.2s already buffered in browser!), coalesce remaining tail smoothly!
                         cur_total = len(voc_sess["generated_tokens"]) + len(batch_u)
-                        if cur_total > 62:
+                        if cur_total > self.harness_cfg.vocoder_coalesce_after_units:
                             while not saw_end:
                                 try:
                                     nxt = unit_q.get_nowait()
@@ -691,7 +560,12 @@ class Route2OmniEngine:
                             self.vocoder.abort_session(voc_sess)
                             break
 
-                        pcm_f32 = self.vocoder.push_units(batch_u, voc_sess, finalize=saw_end, min_chunk_units=7)
+                        pcm_f32 = self.vocoder.push_units(
+                            batch_u,
+                            voc_sess,
+                            finalize=saw_end,
+                            min_chunk_units=self.harness_cfg.vocoder_min_chunk_units,
+                        )
                         if self.voc_cuda_stream is not None:
                             self.voc_cuda_stream.synchronize()
                         if len(pcm_f32) > 0:
@@ -713,14 +587,17 @@ class Route2OmniEngine:
             aborted_or_short = False
             unit_carry: List[int] = []
             stage_idx = 0
-            prog_sizes = (10, 22, 30)  # -> (10,0) 120ms, (32,7) 880ms, (62,29) 1200ms CUDAGraphs!
+            prog_sizes = self.harness_cfg.prog_bucket_sizes  # -> (10,0) 120ms, (32,7) 880ms, (62,29) 1200ms CUDAGraphs!
+            t_temp = self.harness_cfg.talker_temperature
+            te_temp = self.harness_cfg.turn_end_temperature
+            sub_sz = self.harness_cfg.turn_end_subchunk_size
 
             def _push_10unit_buckets(u_new: List[int], is_final: bool) -> None:
                 nonlocal stage_idx
                 if u_new:
                     unit_carry.extend(u_new)
                 while True:
-                    need = prog_sizes[stage_idx] if stage_idx < len(prog_sizes) else 45
+                    need = prog_sizes[stage_idx] if stage_idx < len(prog_sizes) else self.harness_cfg.tail_chunk_units
                     if len(unit_carry) < need:
                         break
                     # If is_final and stage_idx > 0 and exact match, flush with finalize=True in one pass
@@ -748,7 +625,12 @@ class Route2OmniEngine:
 
             try:
                 with self.lock, self._infer_stream_ctx(), torch.no_grad():
-                    if self.seq_len > 2600:
+                    if self.context_mgr.should_compact(self.seq_len):
+                        self.sys_prompt = build_system_prompt(
+                            self.tool_decl,
+                            self.skill_registry,
+                            memory_hint=self.context_mgr.memory.recall(),
+                        )
                         self._reset_context_unlocked()
 
                     if trigger_mode != "tool_obs" and self.model_turn_open:
@@ -766,6 +648,7 @@ class Route2OmniEngine:
                                 chunk_ids = self.enc(f"<|turn>model\n{tool_obs}")
                                 self.model_turn_open = True
                         elif trigger_mode == "text" and text_query is not None:
+                            self.context_mgr.record_user_hint(text_query)
                             chunk_ids = self.enc(f"<|turn>user\n{text_query}<turn|>\n<|turn>model\n")
                         else:
                             chunk_ids = self.enc("<|turn>user\n你好<turn|>\n<|turn>model\n")
@@ -777,10 +660,12 @@ class Route2OmniEngine:
 
                     talker_sess = TalkerStreamSession()
                     gen_ids: List[int] = []
+                    emitted_calls: List[Dict[str, Any]] = []
                     emitted_tool_count = 0
                     filler_started = False
+                    filler_txt = select_tool_filler(self.harness_cfg.default_tool_filler)
 
-                    for _ in range(112):
+                    for _ in range(self.harness_cfg.max_new_tokens):
                         if abort_flag is not None and abort_flag.is_set():
                             talker_sess.reset()
                             unit_q.put(None)
@@ -796,7 +681,7 @@ class Route2OmniEngine:
                         is_end = next_id in (self.turn_end_id, self.tokenizer.eos_token_id, self.tr_start_id)
                         if is_end:
                             for sub_u, sub_fin in self.talker.iter_turn_end_chunks(
-                                pred_h, talker_sess, temperature=0.55, subchunk_size=10
+                                pred_h, talker_sess, temperature=te_temp, subchunk_size=sub_sz
                             ):
                                 if abort_flag is not None and abort_flag.is_set():
                                     break
@@ -806,9 +691,9 @@ class Route2OmniEngine:
                         # Instant Token-0 spoken filler as soon as <|tool_call> opens (~65ms TTFA instead of 1386ms!)
                         if next_id == self.tc_start_id and talker_sess.spoken_char_count == 0 and not filler_started:
                             filler_started = True
-                            for fid in self.enc("好的，稍等。"):
+                            for fid in self.enc(filler_txt):
                                 u_f = self.talker.step_gemma_token(
-                                    self.tokenizer, fid, pred_h, talker_sess, is_turn_end=False, temperature=0.55
+                                    self.tokenizer, fid, pred_h, talker_sess, is_turn_end=False, temperature=t_temp
                                 )
                                 if u_f:
                                     _push_10unit_buckets(u_f, False)
@@ -819,7 +704,7 @@ class Route2OmniEngine:
                             pred_h,
                             talker_sess,
                             is_turn_end=False,
-                            temperature=0.55,
+                            temperature=t_temp,
                         )
                         if u_chunk:
                             _push_10unit_buckets(u_chunk, False)
@@ -829,12 +714,13 @@ class Route2OmniEngine:
 
                         if gen_ids[-1] == self.tc_end_id:
                             raw_so_far = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
-                            _, calls = parse_gemma4_tool_calls(raw_so_far)
+                            _, calls = parse_gemma4_tool_calls(raw_so_far, self.tool_registry)
                             while emitted_tool_count < len(calls):
+                                emitted_calls.append(calls[emitted_tool_count])
                                 event_q.put(("tool_call", calls[emitted_tool_count]))
                                 emitted_tool_count += 1
                             for sub_u, sub_fin in self.talker.iter_turn_end_chunks(
-                                pred_h, talker_sess, temperature=0.55, subchunk_size=10
+                                pred_h, talker_sess, temperature=te_temp, subchunk_size=sub_sz
                             ):
                                 if abort_flag is not None and abort_flag.is_set():
                                     break
@@ -842,7 +728,7 @@ class Route2OmniEngine:
                             break
                     else:
                         u_tail = self.talker.step_gemma_token(
-                            self.tokenizer, self.turn_end_id, pred_h, talker_sess, is_turn_end=True, temperature=0.55
+                            self.tokenizer, self.turn_end_id, pred_h, talker_sess, is_turn_end=True, temperature=te_temp
                         )
                         _push_10unit_buckets(u_tail, True)
 
@@ -855,9 +741,11 @@ class Route2OmniEngine:
                         self.infer_cuda_stream.synchronize()
 
                     raw_full = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
-                    clean_spoken, _ = parse_gemma4_tool_calls(raw_full)
+                    clean_spoken, _ = parse_gemma4_tool_calls(raw_full, self.tool_registry)
+                    clean_spoken = subcall_verify_spoken(clean_spoken)
                     if (emitted_tool_count > 0 or filler_started) and not clean_spoken:
-                        clean_spoken = "好的，稍等。"
+                        clean_spoken = filler_txt
+                    self.context_mgr.record_assistant_turn(clean_spoken, emitted_calls)
 
                 # Wait outside self.lock for final Vocoder chunk so all audio_pcm arrive strictly before 'done'
                 voc_done_evt.wait(timeout=15.0)
@@ -952,6 +840,7 @@ let isAiPlaying = false;
 let waitingForAi = false;
 let pendingToolReply = false;
 let lastPlayEndMs = 0;
+let bargeCaptureUntilMs = 0;
 let isFirstChunkOfTurn = true;
 
 function addLog(cls, text) {
@@ -970,7 +859,7 @@ function ensureAudioCtx() {
   if (audioCtx.state === 'suspended') audioCtx.resume();
 }
 
-function stopAllPlayback() {
+function stopAllPlayback(isBargeIn = false) {
   for (const s of activeSources) {
     try { s.stop(0); s.disconnect(); } catch (e) {}
   }
@@ -979,12 +868,18 @@ function stopAllPlayback() {
   isFirstChunkOfTurn = true;
   waitingForAi = false;
   pendingToolReply = false;
-  if (isAiPlaying) lastPlayEndMs = performance.now();
+  if (isBargeIn) {
+    lastPlayEndMs = 0;
+    bargeCaptureUntilMs = performance.now() + 2800;
+  } else if (isAiPlaying) {
+    lastPlayEndMs = performance.now();
+  }
   isAiPlaying = false;
 }
 
 function playPcm24kBase64(b64) {
   ensureAudioCtx();
+  bargeCaptureUntilMs = 0;
   const bin = atob(b64);
   const len = bin.length / 2;
   const f32 = new Float32Array(len);
@@ -1013,7 +908,7 @@ function playPcm24kBase64(b64) {
   activeSources.push(src);
   src.onended = () => {
     activeSources = activeSources.filter(x => x !== src);
-    if (activeSources.length === 0) {
+    if (activeSources.length === 0 && performance.now() >= bargeCaptureUntilMs) {
       isAiPlaying = false;
       lastPlayEndMs = performance.now();
       if (!waitingForAi && !pendingToolReply && ws && ws.readyState === 1) {
@@ -1027,7 +922,7 @@ function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(proto + '//' + location.host + '/ws');
   ws.onopen = () => {
-    addLog('sys', '✅ 已连接 GPU 三段式流式语音服务器（原生 Gemma-4-E2B 智商 + CUDAGraph 极速流式）');
+    addLog('sys', '✅ 已连接 GPU 三段式流式语音服务器（原生 Gemma-4-E2B 智商 + CUDAGraph 极速流式 + 谷歌 RRSI 全双工脚手架）');
     ws.send(JSON.stringify({ type: 'set_mode', mode: duplexMode }));
   };
   ws.onmessage = (ev) => {
@@ -1036,9 +931,10 @@ function connectWs() {
       document.getElementById('stateBadge').textContent = '状态: ' + msg.state + (msg.ms ? ` (${msg.ms.toFixed(0)}ms)` : '');
     } else if (msg.type === 'turn_started') {
       waitingForAi = true;
+      bargeCaptureUntilMs = 0;
     } else if (msg.type === 'stop_audio') {
-      stopAllPlayback();
-      addLog('sys', '🛑 检测到真人打断 (<unused6>)，0ms 清空声码器与播放器队列！');
+      stopAllPlayback(true);
+      addLog('sys', '🛑 检测到真人打断 (<unused6>)，0ms 清空声码器与播放器队列并无缝收录新问题！');
     } else if (msg.type === 'audio_chunk') {
       waitingForAi = true;
       if (msg.ttfa_ms) {
@@ -1052,7 +948,7 @@ function connectWs() {
       isFirstChunkOfTurn = true;
       waitingForAi = false;
       if (!msg.has_tool) pendingToolReply = false;
-      if (activeSources.length === 0) {
+      if (activeSources.length === 0 && performance.now() >= bargeCaptureUntilMs) {
         lastPlayEndMs = performance.now();
         if (!pendingToolReply && ws && ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'playback_done' }));
@@ -1110,13 +1006,11 @@ async function toggleMic() {
 
   scriptNode.onaudioprocess = (e) => {
     if (!micActive || !ws || ws.readyState !== 1) return;
-    const inTailCooldown = (performance.now() - lastPlayEndMs) < 1100;
-    if (duplexMode === 'speaker' && (waitingForAi || pendingToolReply || isAiPlaying || inTailCooldown)) {
-      // Zero-echo guarantee: never buffer or transmit speaker bleed while AI is generating/speaking/cooling down!
-      ring = new Float32Array(0);
-      document.getElementById('meterBar').style.width = '0%';
-      return;
-    }
+    const nowPerf = performance.now();
+    const inBargeCapture = nowPerf < bargeCaptureUntilMs;
+    const inTailCooldown = (!inBargeCapture) && (lastPlayEndMs > 0) && ((nowPerf - lastPlayEndMs) < 1000);
+    const inSpeakerGuard = (duplexMode === 'speaker') && (!inBargeCapture) && (waitingForAi || pendingToolReply || isAiPlaying || inTailCooldown);
+
     const rawInp = e.inputBuffer.getChannelData(0);
     let inp = rawInp;
     if (audioCtx.sampleRate !== 16000) {
@@ -1142,6 +1036,13 @@ async function toggleMic() {
       let sum = 0;
       for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
       const rms = Math.sqrt(sum / frame.length);
+
+      // In speakerphone mode during AI playback: block quiet WebRTC AEC echo (<0.068),
+      // while allowing loud close-talk human barge-in (>=0.068) through to DuplexTurnController!
+      if (inSpeakerGuard && rms < 0.068) {
+        document.getElementById('meterBar').style.width = '0%';
+        continue;
+      }
       document.getElementById('meterBar').style.width = Math.min(100, rms * 550) + '%';
 
       const i16 = new Int16Array(FRAME_LEN);
@@ -1156,7 +1057,7 @@ async function toggleMic() {
         type: 'mic_frame',
         pcm16_b64: btoa(bin),
         rms: rms,
-        ai_playing: (isAiPlaying || inTailCooldown)
+        ai_playing: (!inBargeCapture) && (isAiPlaying || inTailCooldown)
       }));
     }
   };
@@ -1166,13 +1067,14 @@ async function toggleMic() {
   micActive = true;
   btn.textContent = '⏹️ 关闭麦克风';
   btn.className = 'stop';
-  addLog('sys', '🎙️ 麦克风已启动：80ms 超低延迟帧，说完停顿 0.32 秒即秒回！');
+  addLog('sys', '🎙️ 麦克风已启动：80ms 超低延迟帧，支持全双工无缝打断与 0.32s 秒回！');
 }
 
 function sendTextSim(txt) {
   ensureAudioCtx();
   if (ws && ws.readyState === 1) {
     waitingForAi = true;
+    bargeCaptureUntilMs = 0;
     addLog('sys', '🗣️ 模拟语音输入: ' + txt);
     ws.send(JSON.stringify({ type: 'text_sim', text: txt }));
   }
@@ -1185,31 +1087,18 @@ function sendCustomSim() {
   sendTextSim(txt);
 }
 function bargeInSim() {
-  stopAllPlayback();
+  stopAllPlayback(true);
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'barge_sim' }));
 }
 function resetSession() {
-  stopAllPlayback();
+  stopAllPlayback(true);
+  bargeCaptureUntilMs = 0;
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'reset' }));
 }
 </script>
 </body>
 </html>
 """
-
-
-def is_human_speech_frame(wav_frame: np.ndarray, rms: float, noise_floor: float, already_speaking: bool) -> bool:
-    """0.03ms spectral + adaptive SNR check preserving Chinese consonants (100..6500Hz) while blocking hum/echo."""
-    min_rms = max(0.010, noise_floor * 1.6) if already_speaking else max(0.018, noise_floor * 2.4)
-    if rms < min_rms:
-        return False
-    n = len(wav_frame)
-    spec = np.abs(np.fft.rfft(wav_frame)) ** 2
-    tot = float(np.sum(spec) + 1e-12)
-    b_lo = max(1, int(100.0 * n / SR_IN))
-    b_hi = min(len(spec), int(6500.0 * n / SR_IN))
-    vband_ratio = float(np.sum(spec[b_lo:b_hi])) / tot
-    return vband_ratio >= (0.40 if already_speaking else 0.46)
 
 
 def create_app(engine: Route2OmniEngine) -> FastAPI:
@@ -1224,16 +1113,8 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
         await ws.accept()
         loop = asyncio.get_running_loop()
 
-        duplex_mode = "speaker"  # "speaker" (echo-safe default) or "headset" (free full-duplex barge-in)
-        valid_speech_frames = 0
-        silence_frames = 0
-        barge_frames = 0
-        noise_floor = 0.006
-        pre_roll_frames: List[np.ndarray] = []
-        utterance_frames: List[np.ndarray] = []
+        duplex_ctrl = DuplexTurnController(cfg=engine.harness_cfg, duplex_mode="speaker")
         is_generating = False
-        server_play_until = 0.0
-        cooldown_until = 0.0
         abort_event = threading.Event()
         active_tool_tasks: Dict[str, asyncio.Task] = {}
 
@@ -1247,7 +1128,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
             tool_obs: Optional[str] = None,
             text_query: Optional[str] = None,
         ) -> None:
-            nonlocal is_generating, server_play_until, cooldown_until
+            nonlocal is_generating
             is_generating = True
             abort_event.clear()
             saw_tool = False
@@ -1279,9 +1160,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                 elif kind == "audio_pcm":
                     pcm_bytes, ttfa_ms = ev[1], ev[2]
                     chunk_dur = (len(pcm_bytes) / 2.0) / float(SR_OUT)
-                    now_m = time.monotonic()
-                    server_play_until = max(now_m, server_play_until) + chunk_dur
-                    cooldown_until = server_play_until + 0.75
+                    duplex_ctrl.on_ai_audio_emitted(time.monotonic(), chunk_dur)
                     await send_json({
                         "type": "audio_chunk",
                         "pcm_b64": base64.b64encode(pcm_bytes).decode("ascii"),
@@ -1320,15 +1199,11 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                 mtype = data.get("type")
 
                 if mtype == "playback_done":
-                    valid_speech_frames = 0
-                    silence_frames = 0
-                    pre_roll_frames.clear()
-                    utterance_frames.clear()
-                    cooldown_until = max(cooldown_until, time.monotonic() + 1.0)
+                    duplex_ctrl.on_playback_done(time.monotonic())
 
                 elif mtype == "set_mode":
-                    duplex_mode = "headset" if data.get("mode") == "headset" else "speaker"
-                    label = "🎧 耳机全双工自由打断模式" if duplex_mode == "headset" else "🔊 外放防回声安全模式"
+                    mode_now = duplex_ctrl.set_mode(str(data.get("mode", "speaker")))
+                    label = "🎧 耳机全双工自由打断模式" if mode_now == "headset" else "🔊 外放防回声安全模式（大声说话亦可打断）"
                     await send_json({"type": "info", "text": f"已切换至: {label}"})
 
                 elif mtype == "reset":
@@ -1336,26 +1211,18 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     for t in active_tool_tasks.values():
                         t.cancel()
                     active_tool_tasks.clear()
+                    engine.context_mgr.reset_session()
+                    engine.sys_prompt = build_system_prompt(engine.tool_decl, engine.skill_registry)
                     await loop.run_in_executor(None, engine.reset_context)
-                    valid_speech_frames = 0
-                    silence_frames = 0
-                    barge_frames = 0
-                    pre_roll_frames.clear()
-                    utterance_frames.clear()
-                    server_play_until = 0.0
-                    cooldown_until = 0.0
-                    await send_json({"type": "info", "text": "🔄 会话 KV Cache 与声码器状态已重置"})
+                    duplex_ctrl.reset()
+                    await send_json({"type": "info", "text": "🔄 会话 KV Cache、记忆与全双工状态机已重置"})
 
                 elif mtype == "barge_sim":
                     abort_event.set()
                     for t in active_tool_tasks.values():
                         t.cancel()
                     active_tool_tasks.clear()
-                    valid_speech_frames = 0
-                    silence_frames = 0
-                    utterance_frames.clear()
-                    server_play_until = 0.0
-                    cooldown_until = time.monotonic() + 0.35
+                    duplex_ctrl.on_manual_barge_in(time.monotonic())
                     await send_json({"type": "stop_audio"})
                     await send_json({"type": "state", "state": "<unused6>", "ms": 0.5})
 
@@ -1364,9 +1231,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     for t in active_tool_tasks.values():
                         t.cancel()
                     active_tool_tasks.clear()
-                    valid_speech_frames = 0
-                    silence_frames = 0
-                    utterance_frames.clear()
+                    duplex_ctrl.on_manual_barge_in(time.monotonic())
                     sim_text = str(data["text"])
 
                     async def _run_audio_sim(q_txt: str) -> None:
@@ -1383,82 +1248,25 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     ai_playing = bool(data.get("ai_playing", False))
                     now_m = time.monotonic()
 
-                    if ai_playing:
-                        cooldown_until = max(cooldown_until, now_m + 0.65)
+                    dec = duplex_ctrl.step_frame(
+                        wav=wav,
+                        rms=rms,
+                        now_m=now_m,
+                        is_generating=is_generating,
+                        client_ai_playing=ai_playing,
+                    )
+                    if dec.trigger_barge_in:
+                        abort_event.set()
+                        for t in active_tool_tasks.values():
+                            t.cancel()
+                        active_tool_tasks.clear()
+                        await send_json({"type": "stop_audio"})
+                        await send_json({"type": "state", "state": dec.state_tag or "<unused6><unused1>", "ms": 0.4})
+                    elif dec.speech_started and dec.state_tag:
+                        await send_json({"type": "state", "state": dec.state_tag, "ms": 0.3})
 
-                    in_playback_window = is_generating or ai_playing or (now_m < server_play_until) or (now_m < cooldown_until)
-
-                    # Case 1: AI is speaking or within post-playback room-reverb cooldown
-                    if in_playback_window:
-                        valid_speech_frames = 0
-                        silence_frames = 0
-                        utterance_frames.clear()
-                        if duplex_mode == "speaker":
-                            pre_roll_frames.clear()
-                            continue
-
-                        # Headset full-duplex mode: instant 160ms (2 x 80ms) spectral voice barge-in with 0ms GPU lock wait!
-                        pre_roll_frames.append(wav)
-                        if len(pre_roll_frames) > 4:
-                            pre_roll_frames.pop(0)
-                        if rms >= 0.024 and is_human_speech_frame(wav, rms, noise_floor, already_speaking=True):
-                            barge_frames += 1
-                            if barge_frames >= 2:
-                                abort_event.set()
-                                for t in active_tool_tasks.values():
-                                    t.cancel()
-                                active_tool_tasks.clear()
-                                server_play_until = 0.0
-                                cooldown_until = 0.0
-                                await send_json({"type": "stop_audio"})
-                                await send_json({"type": "state", "state": "<unused6><unused1>", "ms": 0.4})
-                                utterance_frames = list(pre_roll_frames)
-                                valid_speech_frames = len(utterance_frames)
-                                silence_frames = 0
-                                barge_frames = 0
-                        else:
-                            barge_frames = 0
-                        continue
-
-                    # Case 2: 80ms continuous full-utterance buffering + fast 320ms (4 x 80ms) pause endpointing!
-                    barge_frames = 0
-                    if is_human_speech_frame(wav, rms, noise_floor, already_speaking=(valid_speech_frames > 0)):
-                        if valid_speech_frames == 0:
-                            # Prepend 240ms (3 x 80ms) pre-roll so initial consonants are 100% preserved!
-                            utterance_frames = list(pre_roll_frames[-3:]) + [wav]
-                            await send_json({"type": "state", "state": "<unused1>", "ms": 0.3})
-                        else:
-                            utterance_frames.append(wav)
-                        valid_speech_frames += 1
-                        silence_frames = 0
-
-                        # Safety cap: auto-submit if user speaks continuously for >11s (140 x 80ms frames)
-                        if len(utterance_frames) >= 140:
-                            full_wav = prepare_utterance_audio(utterance_frames)
-                            utterance_frames.clear()
-                            valid_speech_frames = 0
-                            silence_frames = 0
-                            cooldown_until = now_m + 0.45
-                            asyncio.create_task(run_streaming_turn("user_audio", user_wav=full_wav))
-                    else:
-                        if valid_speech_frames == 0:
-                            pre_roll_frames.append(wav)
-                            if len(pre_roll_frames) > 4:
-                                pre_roll_frames.pop(0)
-                            if rms < 0.030:
-                                noise_floor = float(min(0.020, 0.92 * noise_floor + 0.08 * rms))
-                        else:
-                            utterance_frames.append(wav)
-                            silence_frames += 1
-                            # 4 x 80ms = 320ms crisp end-of-sentence endpointing!
-                            if silence_frames >= 4:
-                                full_wav = prepare_utterance_audio(utterance_frames)
-                                utterance_frames.clear()
-                                pre_roll_frames.clear()
-                                valid_speech_frames = 0
-                                silence_frames = 0
-                                cooldown_until = now_m + 0.45
-                                asyncio.create_task(run_streaming_turn("user_audio", user_wav=full_wav))
+                    if dec.submit_utterance is not None:
+                        asyncio.create_task(run_streaming_turn("user_audio", user_wav=dec.submit_utterance))
         except WebSocketDisconnect:
             abort_event.set()
 

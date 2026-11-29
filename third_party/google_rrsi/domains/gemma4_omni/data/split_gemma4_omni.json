@@ -1,0 +1,273 @@
+{
+  "evolve": [
+    {
+      "id": "dup_01_headset_barge",
+      "suite": "duplex",
+      "duplex_mode": "headset",
+      "scenario": "barge_in_with_stale_inflight_flags",
+      "speech_text": "停一下，帮我查明天上海的天气",
+      "speech_rms": 0.042,
+      "echo_rms": 0.012,
+      "stale_inflight_frames": 4,
+      "expect_barge": true,
+      "expect_submit": true,
+      "expected_tool": "get_weather",
+      "expected_arg_substr": {"city": "上海"}
+    },
+    {
+      "id": "dup_02_speaker_echo_guard",
+      "suite": "duplex",
+      "duplex_mode": "speaker",
+      "scenario": "speaker_echo_reverb_bleed",
+      "speech_text": "今天天气不错适合出门散步",
+      "echo_rms": 0.042,
+      "reverb_tail_frames": 8,
+      "expect_barge": false,
+      "expect_submit": false
+    },
+    {
+      "id": "dup_03_speaker_loud_barge",
+      "suite": "duplex",
+      "duplex_mode": "speaker",
+      "scenario": "speaker_loud_human_barge",
+      "speech_text": "别说了，帮我把客厅空调打开",
+      "speech_rms": 0.088,
+      "echo_rms": 0.022,
+      "stale_inflight_frames": 3,
+      "expect_barge": true,
+      "expect_submit": true,
+      "expected_tool": "control_smart_home",
+      "expected_arg_substr": {"device": "空调"}
+    },
+    {
+      "id": "dup_04_transient_cough_tap",
+      "suite": "duplex",
+      "duplex_mode": "headset",
+      "scenario": "impulse_tap_and_cough",
+      "impulse_peak": 0.65,
+      "expect_barge": false,
+      "expect_submit": false
+    },
+    {
+      "id": "dup_05_hesitation_pause",
+      "suite": "duplex",
+      "duplex_mode": "speaker",
+      "scenario": "mid_sentence_hesitation",
+      "clause_a": "我想问一下",
+      "pause_ms": 340,
+      "clause_b": "为什么海水是咸的简短回答",
+      "speech_rms": 0.052,
+      "expect_barge": false,
+      "expect_submit": true,
+      "expect_single_turn": true,
+      "must_contain_any": ["盐", "矿", "蒸发", "河", "钠"]
+    },
+    {
+      "id": "dup_06_soft_barge_headset",
+      "suite": "duplex",
+      "duplex_mode": "headset",
+      "scenario": "barge_in_with_stale_inflight_flags",
+      "speech_text": "等一等，给我讲个简短冷笑话",
+      "speech_rms": 0.028,
+      "echo_rms": 0.008,
+      "stale_inflight_frames": 3,
+      "expect_barge": true,
+      "expect_submit": true
+    },
+    {
+      "id": "iq_01_identity_warmth",
+      "suite": "iq",
+      "speech_text": "你好呀，你叫什么名字，能帮我做些什么？",
+      "max_chars": 130,
+      "forbid_patterns": ["作为一个人工智能", "我只是", "\\*", "1\\."]
+    },
+    {
+      "id": "iq_02_science_concise",
+      "suite": "iq",
+      "speech_text": "用两句话告诉我为什么打雷时总是先看到闪电后听到雷声",
+      "must_contain_any": ["光速", "声速", "光比声音快", "传播速度"],
+      "max_chars": 140,
+      "forbid_patterns": ["\\*", "###", "1\\."]
+    },
+    {
+      "id": "iq_03_joke_direct",
+      "suite": "iq",
+      "speech_text": "给我讲一个好笑的冷笑话，直接讲出来",
+      "min_chars": 12,
+      "max_chars": 160,
+      "forbid_patterns": ["\\*", "好的，下面"]
+    },
+    {
+      "id": "iq_04_commonsense_sleep",
+      "suite": "iq",
+      "speech_text": "晚上不小心喝了浓茶睡不着觉有什么实用办法？简短说两点",
+      "min_chars": 15,
+      "max_chars": 150,
+      "forbid_patterns": ["\\*", "1\\.", "2\\."]
+    },
+    {
+      "id": "iq_05_multiturn_memory",
+      "suite": "iq",
+      "multi_turn": [
+        "我下周三准备去成都出差三天，你先记一下",
+        "帮我查一下那边的天气怎么样"
+      ],
+      "expected_tool": "get_weather",
+      "expected_arg_substr": {"city": "成都"}
+    },
+    {
+      "id": "tool_01_weather",
+      "suite": "tool",
+      "speech_text": "帮我查一下明天深圳的天气怎么样",
+      "expected_tool": "get_weather",
+      "expected_arg_substr": {"city": "深圳"},
+      "tool_mock_result": {"city": "深圳", "date": "明天", "weather": "晴转多云", "temp": "24到30度"},
+      "post_tool_must_contain_any": ["深圳", "24", "30", "晴", "多云"]
+    },
+    {
+      "id": "tool_02_smarthome",
+      "suite": "tool",
+      "speech_text": "帮我把卧室的吸顶灯关掉",
+      "expected_tool": "control_smart_home",
+      "expected_arg_substr": {"device": "灯"},
+      "tool_mock_result": {"ok": true, "room": "卧室", "device": "吸顶灯", "action": "关闭"},
+      "post_tool_must_contain_any": ["灯", "关", "好"]
+    },
+    {
+      "id": "tool_03_flight",
+      "suite": "tool",
+      "speech_text": "帮我查一下后天从广州飞往杭州的航班",
+      "expected_tool": "search_flight",
+      "expected_arg_substr": {"origin": "广州", "destination": "杭州"},
+      "tool_mock_result": {"origin": "广州", "destination": "杭州", "flights": [{"no": "CZ3521", "time": "10:15", "price": 620}]},
+      "post_tool_must_contain_any": ["620", "10", "CZ", "杭州", "航班"]
+    },
+    {
+      "id": "tool_04_alarm",
+      "suite": "tool",
+      "speech_text": "帮我定一个明天早上七点半起床的闹钟",
+      "expected_tool": "set_alarm",
+      "expected_arg_substr": {},
+      "tool_mock_result": {"ok": true, "time": "07:30", "label": "起床"},
+      "post_tool_must_contain_any": ["七点", "7:30", "07:30", "闹钟", "设", "定"]
+    },
+    {
+      "id": "tool_05_chitchat_no_tool",
+      "suite": "tool",
+      "speech_text": "今天窗外阳光暖洋洋的，我心情特别好跟你说说话",
+      "expected_tool": null,
+      "forbid_any_tool": true
+    },
+    {
+      "id": "voice_01_clarity_pi",
+      "suite": "voice",
+      "speech_text": "请用清晰简短的一句话告诉我地球绕太阳公转一圈大约多少天",
+      "must_contain_any": ["365", "三百六十五", "一年"],
+      "max_cer": 0.28
+    },
+    {
+      "id": "voice_02_translate_clarity",
+      "suite": "voice",
+      "speech_text": "帮我把请问最近的地铁站在哪里翻译成英语",
+      "expected_tool": "translate_text",
+      "tool_mock_result": {"target_lang": "英语", "result": "Excuse me, where is the nearest subway station?"},
+      "max_cer": 0.35
+    },
+    {
+      "id": "lat_01_fast_ttfa",
+      "suite": "latency",
+      "speech_text": "早上好呀！",
+      "target_ttfa_ms": 260.0,
+      "max_underrun_ms": 0.0
+    },
+    {
+      "id": "lat_02_long_smoothness",
+      "suite": "latency",
+      "speech_text": "请用三句话简单介绍一下万里长城的历史意义",
+      "target_ttfa_ms": 300.0,
+      "max_underrun_ms": 0.0
+    }
+  ],
+  "heldout": [
+    {
+      "id": "ho_dup_01_headset_barge_nav",
+      "suite": "duplex",
+      "duplex_mode": "headset",
+      "scenario": "barge_in_with_stale_inflight_flags",
+      "speech_text": "先别说了，帮我导航去虹桥火车站",
+      "speech_rms": 0.036,
+      "echo_rms": 0.010,
+      "stale_inflight_frames": 4,
+      "expect_barge": true,
+      "expect_submit": true,
+      "expected_tool": "navigate_to",
+      "expected_arg_substr": {"destination": "虹桥"}
+    },
+    {
+      "id": "ho_dup_02_speaker_echo_music",
+      "suite": "duplex",
+      "duplex_mode": "speaker",
+      "scenario": "speaker_echo_reverb_bleed",
+      "speech_text": "正在为您播放周杰伦的晴天请欣赏",
+      "echo_rms": 0.048,
+      "reverb_tail_frames": 9,
+      "expect_barge": false,
+      "expect_submit": false
+    },
+    {
+      "id": "ho_dup_03_hesitation_query",
+      "suite": "duplex",
+      "duplex_mode": "speaker",
+      "scenario": "mid_sentence_hesitation",
+      "clause_a": "帮我看一下",
+      "pause_ms": 320,
+      "clause_b": "我的顺丰快递到哪儿了",
+      "speech_rms": 0.050,
+      "expect_barge": false,
+      "expect_submit": true,
+      "expect_single_turn": true,
+      "expected_tool": "track_package"
+    },
+    {
+      "id": "ho_iq_04_rainbow",
+      "suite": "iq",
+      "speech_text": "雨后为什么会出现彩虹？简短两句话告诉我",
+      "must_contain_any": ["折射", "反射", "水滴", "阳光", "色散"],
+      "max_chars": 140,
+      "forbid_patterns": ["\\*", "1\\."]
+    },
+    {
+      "id": "ho_iq_05_multiturn_city",
+      "suite": "iq",
+      "multi_turn": [
+        "我周末打算带家人去西安旅游两天",
+        "帮我查一下那儿明天的天气"
+      ],
+      "expected_tool": "get_weather",
+      "expected_arg_substr": {"city": "西安"}
+    },
+    {
+      "id": "ho_tool_06_music",
+      "suite": "tool",
+      "speech_text": "帮我放一首轻松舒缓的爵士乐",
+      "expected_tool": "play_music",
+      "expected_arg_substr": {},
+      "tool_mock_result": {"playing": true, "artist_or_mood": "轻松爵士乐"},
+      "post_tool_must_contain_any": ["爵士", "播放", "音乐", "好"]
+    },
+    {
+      "id": "ho_voice_07_clarity",
+      "suite": "voice",
+      "speech_text": "一年四季分别是哪四个季节？请简短回答",
+      "must_contain_any": ["春", "夏", "秋", "冬"],
+      "max_cer": 0.28
+    },
+    {
+      "id": "ho_lat_08_streaming",
+      "suite": "latency",
+      "speech_text": "用三句话介绍一下西湖的美景",
+      "target_ttfa_ms": 300.0,
+      "max_underrun_ms": 0.0
+    }
+  ]
+}
