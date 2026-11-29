@@ -34,9 +34,8 @@ import torch.nn.functional as F
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
-from peft import PeftModel
 from starlette.websockets import WebSocketState
-from transformers import AutoTokenizer, DynamicCache
+from transformers import AutoTokenizer
 from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 
@@ -52,7 +51,6 @@ from gemma4_omni_route2 import (  # noqa: E402
     ensure_gemma4_duplex_special_tokens,
     make_prefill_masks,
 )
-from llamafactory.data.tool_utils import Gemma4ToolUtils  # noqa: E402
 
 
 SR_IN = 16000
@@ -118,45 +116,34 @@ LIVE_TOOLS_SCHEMA: List[Dict[str, Any]] = [
 ]
 
 
-def patch_trainable_tokens_layer() -> None:
-    try:
-        from peft.tuners.trainable_tokens.layer import TrainableTokensLayer
-    except ImportError:
-        return
-    if getattr(TrainableTokensLayer, "_gemma4_patched", False):
-        return
-    _orig_fa = TrainableTokensLayer.forward_adapters
-
-    def _patched_fa(self, x: torch.Tensor, active_adapters, *a, **kw) -> torch.Tensor:
-        if self.disable_adapters or not active_adapters or self.merged:
-            return _orig_fa(self, x, active_adapters, *a, **kw)
-        base_W = self.base_layer.weight.detach()
-        if not torch.is_floating_point(x):
-            res = F.embedding(x, base_W, padding_idx=getattr(self.base_layer, "padding_idx", None))
-            for an in active_adapters:
-                idx = torch.tensor(self.token_indices[an], dtype=torch.long, device=x.device)
-                deltas = self.trainable_tokens_delta[an].to(device=res.device, dtype=res.dtype)
-                res = res + torch.matmul(
-                    (x.unsqueeze(-1) == idx).to(res.dtype),
-                    deltas - base_W.index_select(0, idx).to(res.dtype),
-                )
-            scale = (
-                self._get_embed_scale()
-                if hasattr(self, "_get_embed_scale")
-                else getattr(self.base_layer, "embed_scale", None)
-            )
-            if scale is not None:
-                res = res * (scale.to(res.dtype) if isinstance(scale, torch.Tensor) else float(scale))
-            return res
-        res = F.linear(x, base_W, bias=getattr(self.base_layer, "bias", None))
-        for an in active_adapters:
-            idx = torch.tensor(self.token_indices[an], dtype=torch.long, device=x.device)
-            deltas = self.trainable_tokens_delta[an].to(device=x.device, dtype=x.dtype)
-            res = res.index_add(-1, idx, F.linear(x, deltas - base_W.index_select(0, idx).to(x.dtype)))
-        return res
-
-    TrainableTokensLayer.forward_adapters = _patched_fa
-    TrainableTokensLayer._gemma4_patched = True
+def format_gemma4_tool_declarations(tools: List[Dict[str, Any]]) -> str:
+    """Format tool schemas using Google's canonical Gemma-4 <|tool>declaration:fn{...}<tool|> syntax."""
+    out: List[str] = []
+    for tool in tools:
+        fn = tool.get("function", tool) if tool.get("type") == "function" else tool
+        decl = f'declaration:{fn["name"]}{{description:<|"|>{fn.get("description", "")}<|"|>'
+        params = fn.get("parameters")
+        if params:
+            p_parts: List[str] = []
+            props = params.get("properties")
+            if props:
+                prop_strs: List[str] = []
+                for pname, pschema in props.items():
+                    ip: List[str] = []
+                    if pschema.get("description"):
+                        ip.append(f'description:<|"|>{pschema["description"]}<|"|>')
+                    if pschema.get("type"):
+                        ip.append(f'type:<|"|>{str(pschema["type"]).upper()}<|"|>')
+                    prop_strs.append(f"{pname}:{{{','.join(ip)}}}")
+                p_parts.append(f"properties:{{{','.join(prop_strs)}}}")
+            if params.get("required"):
+                req_s = ",".join(f'<|"|>{r}<|"|>' for r in params["required"])
+                p_parts.append(f"required:[{req_s}]")
+            if params.get("type"):
+                p_parts.append(f'type:<|"|>{str(params["type"]).upper()}<|"|>')
+            decl += f",parameters:{{{','.join(p_parts)}}}"
+        out.append(f"<|tool>{decl}}}<tool|>")
+    return "".join(out)
 
 
 def count_audio_soft_tokens(mask_1d: torch.Tensor) -> int:
@@ -327,8 +314,7 @@ class Route2OmniEngine:
         self.newline_id = self.enc("\n")[0]
         self.tc_end_id = self.tokenizer.convert_tokens_to_ids("<tool_call|>")
         self.tr_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
-        raw_decls = Gemma4ToolUtils.tool_formatter(LIVE_TOOLS_SCHEMA).splitlines()
-        tool_decl = "".join(f"<|tool>{d}<tool|>" for d in raw_decls if d.strip())
+        tool_decl = format_gemma4_tool_declarations(LIVE_TOOLS_SCHEMA)
         self.sys_prompt = (
             "<|turn>system\n"
             "你是谷歌Gemma驱动的聪明、幽默、自然口语化的实时全双工语音助手小吉。"
