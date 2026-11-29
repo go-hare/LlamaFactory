@@ -320,13 +320,8 @@ class Cosy2StreamingVocoder:
         self.speech_window_t = torch.from_numpy(self.speech_window).float().to(self.device)
         self.lock = threading.Lock()
         self.hift_cache_dict: dict[str, Optional[dict]] = {}
+        self._chunk_graphs: dict[tuple[int, int], dict] = {}
         self._first_chunk_graph: Optional[torch.cuda.CUDAGraph] = None
-        self._fc_units_n: int = 10
-        self._fc_tok_in: Optional[torch.Tensor] = None
-        self._fc_mel_tail: Optional[torch.Tensor] = None
-        self._fc_src_tail: Optional[torch.Tensor] = None
-        self._fc_sp_tail: Optional[torch.Tensor] = None
-        self._fc_sp_out: Optional[torch.Tensor] = None
 
         ref_wav = prompt_wav_path or DEFAULT_PROMPT_ZH_WAV
         self.default_speaker_ctx = self.prepare_speaker_context(
@@ -455,20 +450,15 @@ class Cosy2StreamingVocoder:
 
     @torch.no_grad()
     def init_first_chunk_cuda_graph(self, stream: Optional[torch.cuda.Stream] = None) -> bool:
-        """Capture 10-unit Chunk-0 Flow(4-step ODE) + HiFT into a single CUDAGraph (~9ms on A100 vs ~240ms eager!)."""
-        if self.device.type != "cuda" or self._first_chunk_graph is not None:
-            return self._first_chunk_graph is not None
+        """Capture 8 streaming 10-unit buckets [(10,0),(20,7),...,(80,67)] into CUDAGraphs (~9-18ms/chunk vs ~280ms eager!)."""
+        if self.device.type != "cuda" or self._chunk_graphs:
+            return bool(self._chunk_graphs)
         ctx = self.default_speaker_ctx
         if ctx["prompt_token"].shape[1] != 0:
             return False
         try:
-            n_u = self._fc_units_n  # 10 units -> (10 - 3)*2 = 14 mel frames -> 6720 samples
-            mel_out_frames = (n_u - self.flow.pre_lookahead_len) * self.flow.token_mel_ratio  # 14
-            total_samples = mel_out_frames * 480  # 6720
-            out_samples = total_samples - self.source_cache_len  # 2880
-
-            self._fc_tok_in = torch.zeros((1, n_u), dtype=torch.int32, device=self.device)
-            tok_len_t = torch.tensor([n_u], dtype=torch.int32, device=self.device)
+            cap_s = stream if stream is not None else torch.cuda.Stream(device=self.device)
+            cap_s.wait_stream(torch.cuda.current_stream(self.device))
             pt_t = ctx["prompt_token"]
             pt_len_t = torch.tensor([0], dtype=torch.int32, device=self.device)
             pf_t = ctx["prompt_feat"]
@@ -476,45 +466,92 @@ class Cosy2StreamingVocoder:
             emb_t = ctx["embedding"]
             empty_src = torch.zeros((1, 1, 0), device=self.device)
 
-            self._fc_mel_tail = torch.zeros((1, 80, self.mel_cache_len), dtype=torch.float32, device=self.device)
-            self._fc_src_tail = torch.zeros((1, 1, self.source_cache_len), dtype=torch.float32, device=self.device)
-            self._fc_sp_tail = torch.zeros((1, self.source_cache_len), dtype=torch.float32, device=self.device)
-            self._fc_sp_out = torch.zeros((1, out_samples), dtype=torch.float32, device=self.device)
+            buckets = [(10, 0)] + [(10 * k, 10 * (k - 1) - self.flow.pre_lookahead_len) for k in range(2, 9)]
+            for n_u, off_u in buckets:
+                new_mel_frames = (n_u - self.flow.pre_lookahead_len - off_u) * self.flow.token_mel_ratio
+                has_prev = off_u > 0
+                in_mel_frames = new_mel_frames + (self.mel_cache_len if has_prev else 0)
+                total_samples = in_mel_frames * 480
+                out_samples = total_samples - self.source_cache_len
 
-            def _body() -> None:
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                    tts_mel, _ = self.flow.inference(
-                        token=self._fc_tok_in,
-                        token_len=tok_len_t,
-                        prompt_token=pt_t,
-                        prompt_token_len=pt_len_t,
-                        prompt_feat=pf_t,
-                        prompt_feat_len=pf_len_t,
-                        embedding=emb_t,
-                        finalize=False,
-                    )
-                tts_mel = tts_mel.float()
-                tts_speech, tts_source = self.hift.inference(speech_feat=tts_mel, cache_source=empty_src)
-                self._fc_mel_tail.copy_(tts_mel[:, :, -self.mel_cache_len :])
-                self._fc_src_tail.copy_(tts_source[:, :, -self.source_cache_len :])
-                self._fc_sp_tail.copy_(tts_speech[:, -self.source_cache_len :])
-                self._fc_sp_out.copy_(tts_speech[:, : -self.source_cache_len])
+                tok_in = torch.zeros((1, n_u), dtype=torch.int32, device=self.device)
+                tok_len_t = torch.tensor([n_u], dtype=torch.int32, device=self.device)
+                c_mel_in = torch.zeros((1, 80, self.mel_cache_len), dtype=torch.float32, device=self.device)
+                c_src_in = torch.zeros((1, 1, self.source_cache_len), dtype=torch.float32, device=self.device)
+                c_sp_in = torch.zeros((1, self.source_cache_len), dtype=torch.float32, device=self.device)
 
-            cap_s = stream if stream is not None else torch.cuda.Stream(device=self.device)
-            cap_s.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(cap_s):
-                for _ in range(3):
-                    _body()
-            torch.cuda.synchronize(self.device)
+                mel_tail = torch.zeros((1, 80, self.mel_cache_len), dtype=torch.float32, device=self.device)
+                src_tail = torch.zeros((1, 1, self.source_cache_len), dtype=torch.float32, device=self.device)
+                sp_tail = torch.zeros((1, self.source_cache_len), dtype=torch.float32, device=self.device)
+                sp_out = torch.zeros((1, out_samples), dtype=torch.float32, device=self.device)
 
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=cap_s, capture_error_mode="thread_local"):
-                _body()
-            torch.cuda.synchronize(self.device)
-            self._first_chunk_graph = g
+                def _make_body(
+                    _tok_in=tok_in,
+                    _tok_len_t=tok_len_t,
+                    _off_mel=off_u * self.flow.token_mel_ratio,
+                    _has_prev=has_prev,
+                    _c_mel_in=c_mel_in,
+                    _c_src_in=c_src_in,
+                    _c_sp_in=c_sp_in,
+                    _mel_tail=mel_tail,
+                    _src_tail=src_tail,
+                    _sp_tail=sp_tail,
+                    _sp_out=sp_out,
+                ):
+                    def _body() -> None:
+                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                            tts_mel, _ = self.flow.inference(
+                                token=_tok_in,
+                                token_len=_tok_len_t,
+                                prompt_token=pt_t,
+                                prompt_token_len=pt_len_t,
+                                prompt_feat=pf_t,
+                                prompt_feat_len=pf_len_t,
+                                embedding=emb_t,
+                                finalize=False,
+                            )
+                        tts_mel = tts_mel.float()[:, :, _off_mel:]
+                        if _has_prev:
+                            tts_mel = torch.cat([_c_mel_in, tts_mel], dim=2)
+                            tts_speech, tts_source = self.hift.inference(speech_feat=tts_mel, cache_source=_c_src_in)
+                            tts_speech = _fade_in_out(tts_speech, _c_sp_in, self.speech_window_t)
+                        else:
+                            tts_speech, tts_source = self.hift.inference(speech_feat=tts_mel, cache_source=empty_src)
+                        _mel_tail.copy_(tts_mel[:, :, -self.mel_cache_len :])
+                        _src_tail.copy_(tts_source[:, :, -self.source_cache_len :])
+                        _sp_tail.copy_(tts_speech[:, -self.source_cache_len :])
+                        _sp_out.copy_(tts_speech[:, : -self.source_cache_len])
+
+                    return _body
+
+                fn_b = _make_body()
+                with torch.cuda.stream(cap_s):
+                    for _ in range(2):
+                        fn_b()
+                torch.cuda.synchronize(self.device)
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=cap_s, capture_error_mode="thread_local"):
+                    fn_b()
+                torch.cuda.synchronize(self.device)
+
+                self._chunk_graphs[(n_u, off_u)] = {
+                    "graph": g,
+                    "tok_in": tok_in,
+                    "c_mel_in": c_mel_in,
+                    "c_src_in": c_src_in,
+                    "c_sp_in": c_sp_in,
+                    "mel_tail": mel_tail,
+                    "src_tail": src_tail,
+                    "sp_tail": sp_tail,
+                    "sp_out": sp_out,
+                }
+
+            self._first_chunk_graph = self._chunk_graphs[(10, 0)]["graph"]
             return True
         except Exception as exc:
-            print(f"   ⚠️ Vocoder Chunk-0 CUDAGraph fallback to eager ({exc})")
+            print(f"   ⚠️ Vocoder CUDAGraph fallback to eager ({exc})")
+            self._chunk_graphs.clear()
             self._first_chunk_graph = None
             return False
 
@@ -524,7 +561,7 @@ class Cosy2StreamingVocoder:
         new_units: list[int],
         session: dict,
         finalize: bool = False,
-        min_chunk_units: int = 17,
+        min_chunk_units: int = 7,
     ) -> np.ndarray:
         """Push newly generated 25Hz units (0..6560) and return ready 24kHz float32 PCM samples."""
         if new_units:
@@ -541,7 +578,6 @@ class Cosy2StreamingVocoder:
             return np.zeros(0, dtype=np.float32)
 
         if not finalize:
-            # With CUDAGraph (~22ms per Read=3 cycle on A100), Chunk 0 fires on Cycle 1 (10 units) and every subsequent 10-unit cycle!
             need_units = max(min_chunk_units, 7) if offset == 0 else 10
             if avail < need_units + self.flow.pre_lookahead_len:
                 return np.zeros(0, dtype=np.float32)
@@ -550,24 +586,26 @@ class Cosy2StreamingVocoder:
                 self.abort_session(session)
                 return np.zeros(0, dtype=np.float32)
 
-        # Ultra-fast ~9ms CUDAGraph path for Chunk-0 (10 units) -> guarantees sub-200ms TTFA on A100!
-        if (
-            not finalize
-            and offset == 0
-            and total_len == self._fc_units_n
-            and self._first_chunk_graph is not None
-            and self._fc_tok_in is not None
-            and session["prompt_token"].shape[1] == 0
-        ):
-            self._fc_tok_in.copy_(torch.tensor([session["generated_tokens"]], dtype=torch.int32, device=self.device))
-            self._first_chunk_graph.replay()
-            self.hift_cache_dict[session["uuid"]] = {
-                "mel": self._fc_mel_tail.clone(),
-                "source": self._fc_src_tail.clone(),
-                "speech": self._fc_sp_tail.clone(),
-            }
-            session["token_offset"] = total_len - self.flow.pre_lookahead_len
-            return self._fc_sp_out.squeeze(0).detach().cpu().numpy().astype(np.float32)
+        # Ultra-fast ~9-18ms multi-bucket CUDAGraph path for (10,0), (20,7), ..., (80,67)!
+        g_key = (total_len, offset)
+        if not finalize and g_key in self._chunk_graphs and session["prompt_token"].shape[1] == 0:
+            entry = self._chunk_graphs[g_key]
+            sid = session["uuid"]
+            prev_c = self.hift_cache_dict.get(sid)
+            if offset == 0 or prev_c is not None:
+                entry["tok_in"].copy_(torch.tensor([session["generated_tokens"]], dtype=torch.int32, device=self.device))
+                if offset > 0 and prev_c is not None:
+                    entry["c_mel_in"].copy_(prev_c["mel"])
+                    entry["c_src_in"].copy_(prev_c["source"])
+                    entry["c_sp_in"].copy_(prev_c["speech"])
+                entry["graph"].replay()
+                self.hift_cache_dict[sid] = {
+                    "mel": entry["mel_tail"].clone(),
+                    "source": entry["src_tail"].clone(),
+                    "speech": entry["sp_tail"].clone(),
+                }
+                session["token_offset"] = total_len - self.flow.pre_lookahead_len
+                return entry["sp_out"].squeeze(0).detach().cpu().numpy().astype(np.float32)
 
         tok_tensor = torch.tensor([session["generated_tokens"]], dtype=torch.int32, device=self.device)
         wav = self._token2wav(

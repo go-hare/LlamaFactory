@@ -832,7 +832,7 @@ class Gemma4SpeechGenerator(nn.Module):
         buf_units: list[int] = []
         steps_done = 0
         while steps_done < max_steps and not session.finished:
-            batch_n = min(4, max_steps - steps_done)
+            batch_n = min(5, max_steps - steps_done)
             gpu_choices: list[torch.Tensor] = []
             penalize_u: list[int] = []
             if len(session.recent_unit_ids) >= 8 and len(set(session.recent_unit_ids[-8:])) == 1:
@@ -871,8 +871,8 @@ class Gemma4SpeechGenerator(nn.Module):
             if session.finished or steps_done >= max_steps:
                 yield buf_units, True
                 return
-            if len(buf_units) >= subchunk_size:
-                yield buf_units, False
-                buf_units = []
+            while len(buf_units) >= subchunk_size:
+                yield buf_units[:subchunk_size], False
+                buf_units = buf_units[subchunk_size:]
 
         yield buf_units, True

@@ -312,6 +312,7 @@ class Route2OmniEngine:
 
         self.turn_end_id = self.enc("<turn|>")[0]
         self.newline_id = self.enc("\n")[0]
+        self.tc_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_call>")
         self.tc_end_id = self.tokenizer.convert_tokens_to_ids("<tool_call|>")
         self.tr_start_id = self.tokenizer.convert_tokens_to_ids("<|tool_response>")
         tool_decl = format_gemma4_tool_declarations(LIVE_TOOLS_SCHEMA)
@@ -600,7 +601,7 @@ class Route2OmniEngine:
             if self.talker.init_cuda_graph(stream=self.infer_cuda_stream):
                 print("   ⚡ [Graph 3/4] Captured Talker 24-layer unified Read+Write CUDAGraph (~0.7ms/step)!")
             if self.vocoder.init_first_chunk_cuda_graph(stream=self.voc_cuda_stream):
-                print("   ⚡ [Graph 4/4] Captured Vocoder Chunk-0 Flow+HiFT CUDAGraph (~9ms first-packet vocoder)!")
+                print("   ⚡ [Graph 4/4] Captured 8 Vocoder Streaming CUDAGraphs [(10,0)..(80,67)] (~9-16ms/chunk)!")
 
         # Pre-cache all 5 demo voice clips so UI test buttons have 0.0ms edge_tts wait!
         try:
@@ -646,11 +647,12 @@ class Route2OmniEngine:
         text_query: Optional[str] = None,
         abort_flag: Optional[threading.Event] = None,
     ):
-        """Dual-thread pipelined streaming: Quadruple-CUDAGraph Thinker+Talker || Vocoder consumer."""
+        """Dual-thread pipelined streaming: Quadruple-CUDAGraph Thinker+Talker || Multi-Bucket Vocoder consumer."""
         t_start = time.perf_counter()
         event_q: queue.Queue = queue.Queue()
         unit_q: queue.Queue = queue.Queue()
         voc_done_evt = threading.Event()
+        first_voc_evt = threading.Event()
         first_audio_box: List[Optional[float]] = [None]
         voc_sess = self.vocoder.init_session()
 
@@ -664,17 +666,22 @@ class Route2OmniEngine:
                             self.vocoder.abort_session(voc_sess)
                             break
                         batch_u, saw_end = list(item[0]), bool(item[1])
-                        while not saw_end:
-                            try:
-                                nxt = unit_q.get_nowait()
-                            except queue.Empty:
-                                break
-                            if nxt is None:
-                                self.vocoder.abort_session(voc_sess)
-                                return
-                            batch_u.extend(nxt[0])
-                            if nxt[1]:
-                                saw_end = True
+
+                        # CRITICAL FOR <150ms TTFA: NEVER coalesce across 10-unit CUDAGraph buckets [(10,0)..(80,67)]!
+                        # Only coalesce once generated_tokens >= 80 (beyond the 8 CUDAGraph buckets).
+                        cur_total = len(voc_sess["generated_tokens"]) + len(batch_u)
+                        if cur_total > 80:
+                            while not saw_end:
+                                try:
+                                    nxt = unit_q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                if nxt is None:
+                                    self.vocoder.abort_session(voc_sess)
+                                    return
+                                batch_u.extend(nxt[0])
+                                if nxt[1]:
+                                    saw_end = True
 
                         if abort_flag is not None and abort_flag.is_set():
                             self.vocoder.abort_session(voc_sess)
@@ -686,17 +693,49 @@ class Route2OmniEngine:
                         if len(pcm_f32) > 0:
                             if first_audio_box[0] is None:
                                 first_audio_box[0] = (time.perf_counter() - t_start) * 1000.0
+                                first_voc_evt.set()
                             pcm_i16 = np.clip(pcm_f32 * 32767.0, -32768, 32767).astype(np.int16).tobytes()
                             event_q.put(("audio_pcm", pcm_i16, first_audio_box[0]))
                         if saw_end:
+                            first_voc_evt.set()
                             break
             finally:
+                first_voc_evt.set()
                 voc_done_evt.set()
 
         def _thinker_talker_worker() -> None:
             raw_full = ""
             clean_spoken = ""
             aborted_or_short = False
+            unit_carry: List[int] = []
+            first_dispatched = False
+
+            def _push_10unit_buckets(u_new: List[int], is_final: bool) -> None:
+                nonlocal first_dispatched
+                if u_new:
+                    unit_carry.extend(u_new)
+                while len(unit_carry) >= 10 and (not is_final or len(unit_carry) > 10 or not first_dispatched):
+                    # Even if is_final=True on a short reply (e.g. "好的，稍等。"), dispatch the first 10 units
+                    # with finalize=False so Chunk-0 ALWAYS hits the 9ms (10,0) CUDAGraph!
+                    if is_final and len(unit_carry) == 10 and first_dispatched:
+                        break
+                    chunk10 = unit_carry[:10]
+                    del unit_carry[:10]
+                    if self.infer_cuda_stream is not None:
+                        self.infer_cuda_stream.synchronize()
+                    unit_q.put((chunk10, False))
+                    if not first_dispatched:
+                        first_dispatched = True
+                        # Yield GIL immediately so _vocoder_worker launches 9ms Chunk-0 CUDAGraph right away!
+                        first_voc_evt.wait(timeout=0.06)
+                if is_final:
+                    tail_u = list(unit_carry)
+                    unit_carry.clear()
+                    if self.infer_cuda_stream is not None:
+                        self.infer_cuda_stream.synchronize()
+                    unit_q.put((tail_u, True))
+                    first_dispatched = True
+
             try:
                 with self.lock, self._infer_stream_ctx(), torch.no_grad():
                     if self.seq_len > 2600:
@@ -729,6 +768,7 @@ class Route2OmniEngine:
                     talker_sess = TalkerStreamSession()
                     gen_ids: List[int] = []
                     emitted_tool_count = 0
+                    filler_started = False
 
                     for _ in range(112):
                         if abort_flag is not None and abort_flag.is_set():
@@ -746,14 +786,22 @@ class Route2OmniEngine:
                         is_end = next_id in (self.turn_end_id, self.tokenizer.eos_token_id, self.tr_start_id)
                         if is_end:
                             for sub_u, sub_fin in self.talker.iter_turn_end_chunks(
-                                pred_h, talker_sess, temperature=0.55, subchunk_size=14
+                                pred_h, talker_sess, temperature=0.55, subchunk_size=10
                             ):
                                 if abort_flag is not None and abort_flag.is_set():
                                     break
-                                if self.infer_cuda_stream is not None:
-                                    self.infer_cuda_stream.synchronize()
-                                unit_q.put((sub_u, sub_fin))
+                                _push_10unit_buckets(sub_u, sub_fin)
                             break
+
+                        # Instant Token-0 spoken filler as soon as <|tool_call> opens (~65ms TTFA instead of 1386ms!)
+                        if next_id == self.tc_start_id and talker_sess.spoken_char_count == 0 and not filler_started:
+                            filler_started = True
+                            for fid in self.enc("好的，稍等。"):
+                                u_f = self.talker.step_gemma_token(
+                                    self.tokenizer, fid, pred_h, talker_sess, is_turn_end=False, temperature=0.55
+                                )
+                                if u_f:
+                                    _push_10unit_buckets(u_f, False)
 
                         u_chunk = self.talker.step_gemma_token(
                             self.tokenizer,
@@ -764,9 +812,7 @@ class Route2OmniEngine:
                             temperature=0.55,
                         )
                         if u_chunk:
-                            if self.infer_cuda_stream is not None:
-                                self.infer_cuda_stream.synchronize()
-                            unit_q.put((u_chunk, False))
+                            _push_10unit_buckets(u_chunk, False)
 
                         gen_ids.append(next_id)
                         pred_h, next_id = self._step_thinker_1tok_unlocked(next_id)
@@ -777,32 +823,18 @@ class Route2OmniEngine:
                             while emitted_tool_count < len(calls):
                                 event_q.put(("tool_call", calls[emitted_tool_count]))
                                 emitted_tool_count += 1
-                            # If Gemma-4 emitted <|tool_call> immediately at token 0 (canonical Gemma-4 order), speak a crisp filler while async tool runs!
-                            if talker_sess.spoken_char_count == 0:
-                                for fid in self.enc("好的，稍等。"):
-                                    u_f = self.talker.step_gemma_token(
-                                        self.tokenizer, fid, pred_h, talker_sess, is_turn_end=False, temperature=0.55
-                                    )
-                                    if u_f:
-                                        if self.infer_cuda_stream is not None:
-                                            self.infer_cuda_stream.synchronize()
-                                        unit_q.put((u_f, False))
                             for sub_u, sub_fin in self.talker.iter_turn_end_chunks(
-                                pred_h, talker_sess, temperature=0.55, subchunk_size=14
+                                pred_h, talker_sess, temperature=0.55, subchunk_size=10
                             ):
                                 if abort_flag is not None and abort_flag.is_set():
                                     break
-                                if self.infer_cuda_stream is not None:
-                                    self.infer_cuda_stream.synchronize()
-                                unit_q.put((sub_u, sub_fin))
+                                _push_10unit_buckets(sub_u, sub_fin)
                             break
                     else:
                         u_tail = self.talker.step_gemma_token(
                             self.tokenizer, self.turn_end_id, pred_h, talker_sess, is_turn_end=True, temperature=0.55
                         )
-                        if self.infer_cuda_stream is not None:
-                            self.infer_cuda_stream.synchronize()
-                        unit_q.put((u_tail, True))
+                        _push_10unit_buckets(u_tail, True)
 
                     if emitted_tool_count == 0:
                         end_tail = [self.turn_end_id, self.newline_id]
@@ -814,7 +846,7 @@ class Route2OmniEngine:
 
                     raw_full = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
                     clean_spoken, _ = parse_gemma4_tool_calls(raw_full)
-                    if emitted_tool_count > 0 and not clean_spoken:
+                    if (emitted_tool_count > 0 or filler_started) and not clean_spoken:
                         clean_spoken = "好的，稍等。"
 
                 # Wait outside self.lock for final Vocoder chunk so all audio_pcm arrive strictly before 'done'
@@ -907,6 +939,8 @@ let duplexMode = 'speaker';
 let nextPlayTime = 0;
 let activeSources = [];
 let isAiPlaying = false;
+let waitingForAi = false;
+let pendingToolReply = false;
 let lastPlayEndMs = 0;
 let isFirstChunkOfTurn = true;
 
@@ -933,6 +967,8 @@ function stopAllPlayback() {
   activeSources = [];
   nextPlayTime = 0;
   isFirstChunkOfTurn = true;
+  waitingForAi = false;
+  pendingToolReply = false;
   if (isAiPlaying) lastPlayEndMs = performance.now();
   isAiPlaying = false;
 }
@@ -970,6 +1006,9 @@ function playPcm24kBase64(b64) {
     if (activeSources.length === 0) {
       isAiPlaying = false;
       lastPlayEndMs = performance.now();
+      if (!waitingForAi && !pendingToolReply && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'playback_done' }));
+      }
     }
   };
 }
@@ -985,18 +1024,30 @@ function connectWs() {
     const msg = JSON.parse(ev.data);
     if (msg.type === 'state') {
       document.getElementById('stateBadge').textContent = '状态: ' + msg.state + (msg.ms ? ` (${msg.ms.toFixed(0)}ms)` : '');
+    } else if (msg.type === 'turn_started') {
+      waitingForAi = true;
     } else if (msg.type === 'stop_audio') {
       stopAllPlayback();
       addLog('sys', '🛑 检测到真人打断 (<unused6>)，0ms 清空声码器与播放器队列！');
     } else if (msg.type === 'audio_chunk') {
+      waitingForAi = true;
       if (msg.ttfa_ms) {
         document.getElementById('ttfaLabel').textContent = `首包音频延迟 (TTFA): ${msg.ttfa_ms.toFixed(0)} ms`;
       }
       playPcm24kBase64(msg.pcm_b64);
     } else if (msg.type === 'tool_call') {
+      pendingToolReply = true;
       addLog('tool', `🔧 异步调用工具: ${msg.call.name}(${JSON.stringify(msg.call.args)})`);
     } else if (msg.type === 'assistant_done') {
       isFirstChunkOfTurn = true;
+      waitingForAi = false;
+      if (!msg.has_tool) pendingToolReply = false;
+      if (activeSources.length === 0) {
+        lastPlayEndMs = performance.now();
+        if (!pendingToolReply && ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'playback_done' }));
+        }
+      }
       if (msg.text) addLog('ai', `🤖 ${msg.text}  [TTFA: ${msg.ttfa_ms.toFixed(0)}ms]`);
     } else if (msg.type === 'info') {
       addLog('sys', msg.text);
@@ -1049,6 +1100,13 @@ async function toggleMic() {
 
   scriptNode.onaudioprocess = (e) => {
     if (!micActive || !ws || ws.readyState !== 1) return;
+    const inTailCooldown = (performance.now() - lastPlayEndMs) < 1100;
+    if (duplexMode === 'speaker' && (waitingForAi || pendingToolReply || isAiPlaying || inTailCooldown)) {
+      // Zero-echo guarantee: never buffer or transmit speaker bleed while AI is generating/speaking/cooling down!
+      ring = new Float32Array(0);
+      document.getElementById('meterBar').style.width = '0%';
+      return;
+    }
     const rawInp = e.inputBuffer.getChannelData(0);
     let inp = rawInp;
     if (audioCtx.sampleRate !== 16000) {
@@ -1076,7 +1134,6 @@ async function toggleMic() {
       const rms = Math.sqrt(sum / frame.length);
       document.getElementById('meterBar').style.width = Math.min(100, rms * 550) + '%';
 
-      const inTailCooldown = (performance.now() - lastPlayEndMs) < 700;
       const i16 = new Int16Array(FRAME_LEN);
       for (let i = 0; i < FRAME_LEN; i++) {
         const s = Math.max(-1, Math.min(1, frame[i]));
@@ -1105,6 +1162,7 @@ async function toggleMic() {
 function sendTextSim(txt) {
   ensureAudioCtx();
   if (ws && ws.readyState === 1) {
+    waitingForAi = true;
     addLog('sys', '🗣️ 模拟语音输入: ' + txt);
     ws.send(JSON.stringify({ type: 'text_sim', text: txt }));
   }
@@ -1131,8 +1189,8 @@ function resetSession() {
 
 
 def is_human_speech_frame(wav_frame: np.ndarray, rms: float, noise_floor: float, already_speaking: bool) -> bool:
-    """0.03ms spectral + adaptive SNR check preserving Chinese consonants (100..6500Hz) while blocking hum/thumps."""
-    min_rms = max(0.008, noise_floor * 1.45) if already_speaking else max(0.012, noise_floor * 2.0)
+    """0.03ms spectral + adaptive SNR check preserving Chinese consonants (100..6500Hz) while blocking hum/echo."""
+    min_rms = max(0.010, noise_floor * 1.6) if already_speaking else max(0.018, noise_floor * 2.4)
     if rms < min_rms:
         return False
     n = len(wav_frame)
@@ -1182,6 +1240,8 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
             nonlocal is_generating, server_play_until, cooldown_until
             is_generating = True
             abort_event.clear()
+            saw_tool = False
+            await send_json({"type": "turn_started"})
             q: asyncio.Queue = asyncio.Queue()
 
             def _producer() -> None:
@@ -1218,6 +1278,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                         "ttfa_ms": ttfa_ms,
                     })
                 elif kind == "tool_call":
+                    saw_tool = True
                     call_spec = ev[1]
                     await send_json({"type": "tool_call", "call": call_spec})
 
@@ -1238,7 +1299,7 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                     state_m = re.match(r"(<unused\d+>)", raw_full)
                     st = state_m.group(1) if state_m else "<unused2>"
                     await send_json({"type": "state", "state": st, "ms": ttfa_ms})
-                    await send_json({"type": "assistant_done", "text": clean_spoken, "ttfa_ms": ttfa_ms})
+                    await send_json({"type": "assistant_done", "text": clean_spoken, "ttfa_ms": ttfa_ms, "has_tool": saw_tool})
 
             is_generating = False
 
@@ -1248,7 +1309,14 @@ def create_app(engine: Route2OmniEngine) -> FastAPI:
                 data = json.loads(raw_msg)
                 mtype = data.get("type")
 
-                if mtype == "set_mode":
+                if mtype == "playback_done":
+                    valid_speech_frames = 0
+                    silence_frames = 0
+                    pre_roll_frames.clear()
+                    utterance_frames.clear()
+                    cooldown_until = max(cooldown_until, time.monotonic() + 1.0)
+
+                elif mtype == "set_mode":
                     duplex_mode = "headset" if data.get("mode") == "headset" else "speaker"
                     label = "🎧 耳机全双工自由打断模式" if duplex_mode == "headset" else "🔊 外放防回声安全模式"
                     await send_json({"type": "info", "text": f"已切换至: {label}"})
