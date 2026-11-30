@@ -195,24 +195,70 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
         ),
     }
 
+    need_disc = (pt_name != HARNESS_TOOL_NAME) and (pt_name not in hot_tools)
+    disc_step = {
+        "role": "assistant",
+        "spoken": "好，我先查下对应工具。",
+        "action": {"op": "call", "call_id": "d1", "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": "核心中文能力词"}},
+    }
+    call_step = {
+        "role": "assistant",
+        "spoken": "好的，马上帮您查一下。",
+        "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": {}},
+        "mock_result": {},
+    }
+
+    if arch == "cancel_pending":
+        ex_turns = (
+            [{"role": "user", "text": "..."}]
+            + ([disc_step] if need_disc else [])
+            + [call_step, {"role": "user", "text": "算了不用查了，取消吧", "event": "cancel"}, {"role": "assistant", "spoken": "好的，已经帮您取消了。", "action": None}]
+        )
+    elif arch == "interrupt_result_reading":
+        ex_turns = (
+            [{"role": "user", "text": "..."}]
+            + ([disc_step] if need_disc else [])
+            + [
+                call_step,
+                {"role": "assistant", "spoken": "查到了，详细情况是……（35-55字两句）", "action": None, "interruptible": True},
+                {"role": "user", "text": "行了停一下，我想问另一个问题", "event": "barge_in"},
+                {"role": "assistant", "spoken": "好的没问题，您说。", "action": None},
+            ]
+        )
+    elif arch == "mid_request_revision":
+        ex_turns = (
+            [{"role": "user", "text": "先说旧参数", "event": "hesitation"}, {"role": "user", "text": "哦不对改成新参数", "event": "revision"}]
+            + ([disc_step] if need_disc else [])
+            + [call_step, {"role": "assistant", "spoken": "按新参数查到了……", "action": None}]
+        )
+    elif arch == "missing_argument_clarify":
+        ex_turns = (
+            [
+                {"role": "user", "text": "漏掉必填参数的提问"},
+                {"role": "assistant", "spoken": "请问您要查具体的……？", "action": None},
+                {"role": "user", "text": "补充必填参数"},
+            ]
+            + ([disc_step] if need_disc else [])
+            + [call_step, {"role": "assistant", "spoken": "帮您查到了……", "action": None}]
+        )
+    elif arch == "excluded_or_no_tool" or (arch == "personal_auth_boundary" and not p_auth):
+        ex_turns = [{"role": "user", "text": "..."}, {"role": "assistant", "spoken": "...", "action": None}]
+    else:
+        ex_turns = (
+            [{"role": "user", "text": "..."}]
+            + ([disc_step] if need_disc else [])
+            + [call_step, {"role": "assistant", "spoken": "帮您查到了……", "action": None}]
+        )
+
     schema_example = {
         "archetype": arch,
         "primary_tool": pt_name,
         "hot_tools": hot_tools,
         "personal_authorized": p_auth,
         "session_date": s_date,
-        "abandoned_value": "(仅mid_request_revision填写，其余留空字符串)",
-        "revised_value": "(仅mid_request_revision填写，其余留空字符串)",
-        "turns": [
-            {"role": "user", "text": "..."},
-            {
-                "role": "assistant",
-                "spoken": "...",
-                "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": {}},
-                "mock_result": {},
-            },
-            {"role": "assistant", "spoken": "...", "action": None},
-        ],
+        "abandoned_value": "" if arch != "mid_request_revision" else "旧参数值",
+        "revised_value": "" if arch != "mid_request_revision" else "新参数值",
+        "turns": ex_turns,
     }
 
     prompt = (

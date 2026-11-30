@@ -31,6 +31,7 @@ from .protocol import (
     parse_backend_envelopes,
     resolve_duopra_token_ids,
     run_private_boundary_self_test,
+    sanitize_spoken_text,
     strict_json_loads,
 )
 from .tools import (
@@ -86,6 +87,7 @@ __all__ = [
     "parse_backend_envelopes",
     "resolve_duopra_token_ids",
     "run_private_boundary_self_test",
+    "sanitize_spoken_text",
     "strict_json_loads",
     "tokenize_capability_terms",
     "validate_schema",

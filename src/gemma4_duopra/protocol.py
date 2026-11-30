@@ -104,6 +104,23 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def sanitize_spoken_text(text: str) -> str:
+    """Strip non-spoken control/thought tags and Markdown symbols before speech synthesis."""
+    clean = re.sub(r"<\|channel>.*?<channel\|>", "", text or "", flags=re.S)
+    clean = re.sub(r"<think>.*?</think>", "", clean, flags=re.S)
+    clean = re.sub(r"<\|tool_call>.*?<tool_call\|>", "", clean, flags=re.S)
+    clean = re.sub(r"<\|tool_response>.*?<tool_response\|>", "", clean, flags=re.S)
+    clean = re.sub(r"<backend>.*?</backend>", "", clean, flags=re.S)
+    clean = re.sub(r"<delegate>.*?</delegate>", "", clean, flags=re.S)
+    clean = re.sub(r"<unused\d+>", "", clean)
+    for tok in ("<|tool_response>", "<tool_response|>", "<|tool_call>", "<tool_call|>", "<turn|>", "<eos>"):
+        clean = clean.replace(tok, "")
+    clean = re.sub(r"[*#`~_>]", "", clean)
+    clean = re.sub(r"^\s*[-•]\s+", "", clean, flags=re.M)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
+
+
 def strict_json_loads(raw: str) -> Any:
     """Parse JSON strictly rejecting duplicate keys and NaN/Infinity."""
 

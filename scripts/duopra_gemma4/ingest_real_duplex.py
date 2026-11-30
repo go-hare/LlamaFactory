@@ -52,8 +52,8 @@ from gemma4_duopra import (  # noqa: E402
     DuopraCatalog,
     build_duopra_system_prompt,
     default_registry_path,
+    sanitize_spoken_text,
 )
-from gemma4_omni_route2.harness import sanitize_spoken_text  # noqa: E402
 
 U_END = DUOPRA_TOKENS["unit_end"]
 T_LISTEN = DUOPRA_TOKENS["listen"]

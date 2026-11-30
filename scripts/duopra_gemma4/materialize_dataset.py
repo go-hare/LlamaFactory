@@ -65,8 +65,8 @@ from gemma4_duopra import (  # noqa: E402
     build_duopra_system_prompt,
     canonical_json,
     default_registry_path,
+    sanitize_spoken_text,
 )
-from gemma4_omni_route2.harness import sanitize_spoken_text  # noqa: E402
 from dataset_validator import validate_materialized_session  # noqa: E402
 
 U_END = DUOPRA_TOKENS["unit_end"]
