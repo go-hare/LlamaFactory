@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import hashlib
 import io
@@ -238,11 +239,13 @@ class MultiSpeakerTTSRenderer:
         bank: AcousticBank,
         *,
         concurrency: int = 16,
+        f5_nfe_step: int = 16,
     ) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.bank = bank
         self.concurrency = concurrency
+        self.f5_nfe_step = max(8, int(f5_nfe_step))
         self.f5_model: Any = None
 
         resolved = backend
@@ -309,17 +312,21 @@ class MultiSpeakerTTSRenderer:
         if self.backend == "f5tts":
             from scipy.signal import resample_poly
 
+            t_f5 = time.time()
             for i, sp in enumerate(missing):
                 txt, vid, spd_s = sp
                 ref_idx = int(vid.split(":", 1)[1]) % len(self.bank.speaker_refs)
                 ref = self.bank.speaker_refs[ref_idx]
                 try:
-                    wav_np, sr_out, _ = self.f5_model.infer(
-                        ref_file=ref["wav_abs"],
-                        ref_text=ref["text"],
-                        gen_text=txt,
-                        speed=float(spd_s),
-                    )
+                    # Suppress noisy per-utterance F5-TTS stdout/tqdm spam in notebook logs
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        wav_np, sr_out, _ = self.f5_model.infer(
+                            ref_file=ref["wav_abs"],
+                            ref_text=ref["text"],
+                            gen_text=txt,
+                            nfe_step=self.f5_nfe_step,
+                            speed=float(spd_s),
+                        )
                     arr = np.asarray(wav_np, dtype=np.float32)
                     if arr.ndim > 1:
                         arr = arr.mean(axis=-1)
@@ -331,8 +338,10 @@ class MultiSpeakerTTSRenderer:
                     arr = _synth_mock_speech(txt, vid)
                 sf.write(str(self._cache_path(*sp)), arr, SR_16K)
                 out[sp] = arr
-                if (i + 1) % 200 == 0 or i + 1 == len(missing):
-                    print(f"   F5-TTS rendered {i+1}/{len(missing)}...", flush=True)
+                if (i + 1) % 100 == 0 or i + 1 == len(missing):
+                    rate_s = (i + 1) / max(0.1, time.time() - t_f5)
+                    eta_m = (len(missing) - i - 1) / max(0.01, rate_s) / 60.0
+                    print(f"   F5-TTS (nfe={self.f5_nfe_step}) rendered {i+1}/{len(missing)} ({rate_s:.2f} utt/s, ETA {eta_m:.1f}m)...", flush=True)
             return out
 
         # Edge-TTS async batch
@@ -746,6 +755,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default="data/duopra_gemma4/final")
     ap.add_argument("--tts-backend", choices=["auto", "f5tts", "edge", "mock"], default="auto")
     ap.add_argument("--tts-concurrency", type=int, default=16)
+    ap.add_argument("--f5-nfe-step", type=int, default=16, help="F5-TTS ODE steps (16 is ~2x faster than 32 with crisp speech)")
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15, help="Hard cap on raw human 2ch SmoothConv fraction")
     ap.add_argument("--valid-id-fraction", type=float, default=0.04)
     ap.add_argument("--seed", type=int, default=42)
@@ -765,6 +775,7 @@ def main() -> None:
         out_dir / "_tts_cache",
         bank,
         concurrency=args.tts_concurrency,
+        f5_nfe_step=args.f5_nfe_step,
     )
 
     print(

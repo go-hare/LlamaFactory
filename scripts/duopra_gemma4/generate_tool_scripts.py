@@ -99,7 +99,8 @@ SCRIPT_SYSTEM_PROMPT = """你是一位极其严谨的中文全双工语音对话
 4. 严禁提前编造结果：在发出工具调用的同一轮 `spoken` 里只能说简短安抚句（如“好的，我马上帮你查一下。”），绝不能提前说出 `mock_result` 中的任何数值、时刻、状态或代码；
 5. `mock_result` 必须自己构造新鲜逼真的业务返回值（不要原封不动照抄示例值），且100%符合该工具的 `returns` Schema；
 6. 所有 `spoken` 必须是简短自然的中文日常口语（单轮不超过60字，严禁 `*`、`#`、编号列表、花括号 JSON 或任何特殊标签）；
-7. 用户台词必须自然口语化、有生活气息，不要生硬背字段名。"""
+7. 用户台词必须自然口语化、有生活气息，严禁说出内部工具代码名（如 `currency.reference` / `weather.day`）；
+8. `mid_request_revision` 场景中，第一句 user（`event="hesitation"`）只能包含旧参数 `abandoned_value`，绝不能提前说出“哦不对”或新参数 `revised_value`；第二句 user（`event="revision"`）再改口说新参数！"""
 
 
 def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedback: Optional[str] = None) -> str:

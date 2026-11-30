@@ -56,6 +56,7 @@ def main() -> None:
     # Stage 0C (Audio rendering & final audit)
     ap.add_argument("--tts-backend", choices=["auto", "f5tts", "edge", "mock"], default="auto")
     ap.add_argument("--tts-concurrency", type=int, default=16)
+    ap.add_argument("--f5-nfe-step", type=int, default=16)
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15)
     # Control flags
     ap.add_argument("--skip-0a", action="store_true")
@@ -120,6 +121,7 @@ def main() -> None:
             "--out-dir", str(final_dir),
             "--tts-backend", args.tts_backend,
             "--tts-concurrency", str(args.tts_concurrency),
+            "--f5-nfe-step", str(args.f5_nfe_step),
             "--max-smoothconv-ratio", str(args.max_smoothconv_ratio),
             "--seed", str(args.seed),
         ]

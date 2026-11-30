@@ -69,6 +69,7 @@ _MARKDOWN_RE = re.compile(r"(\*\*|__|```|^\s*[-*#]\s|\n\s*\d+\.\s|<\|channel>|<c
 _JSON_LEAK_RE = re.compile(r'\{\s*"(?:op|call_id|tool|arguments)"\s*:')
 _AUTH_HINT_RE = re.compile(r"(授权|权限|开启|允许|隐私|个人工具)")
 _CLARIFY_HINT_RE = re.compile(r"([?？]|吗|哪|什么|几|请[问说告提给]|需要您|麻烦您|查哪|哪个|哪天|什么时候|单号|编号|型号|账号)")
+_INTERNAL_TOOL_RE = re.compile(r"\b[a-z]{3,}\.[a-z_]{3,}\b")
 
 
 def check_spoken_cleanliness(text: str, *, max_chars: int = 90, field_name: str = "spoken") -> List[str]:
@@ -194,6 +195,8 @@ def validate_tool_script(
             utxt = str(turn.get("text") or "").strip()
             if len(utxt) < 2 or len(utxt) > 120:
                 errs.append(f"turn_{ti}:bad_user_text_len({len(utxt)})")
+            if _INTERNAL_TOOL_RE.search(utxt):
+                errs.append(f"turn_{ti}:internal_tool_name_in_user_speech")
             user_texts_so_far.append(utxt)
             if turn.get("event") == "cancel":
                 saw_cancel = True
@@ -283,6 +286,10 @@ def validate_tool_script(
         revised = str(script.get("revised_value") or "").strip()
         if not abandoned or not revised or abandoned == revised:
             errs.append("rule4_revision:missing_or_identical_abandoned_revised")
+        hes_turns = [t for t in turns if t.get("role") == "user" and t.get("event") == "hesitation"]
+        rev_turns = [t for t in turns if t.get("role") == "user" and t.get("event") == "revision"]
+        if hes_turns and rev_turns and revised and revised in str(hes_turns[0].get("text") or ""):
+            errs.append("rule4_revision:hesitation_turn_already_contains_revised_value")
         if not business_calls:
             errs.append("rule4_revision:missing_committed_call")
         else:

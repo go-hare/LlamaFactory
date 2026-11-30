@@ -79,13 +79,25 @@ MOCK_QA_POOL = [
 
 DEFAULT_BACKCHANNEL_PHRASES = ["嗯", "嗯嗯", "对", "对对", "好的", "哦", "明白", "是的", "行"]
 DEFAULT_BARGEIN_PHRASES = [
-    "等一下，停一下先别说了",
-    "等等，我换个问题问你",
-    "行了行了，我知道了",
-    "先停一下，我想问另一个事",
-    "不对不对，我不是问这个",
-    "好了可以了，说重点就行",
+    "等一下，停一下先别说了。",
+    "等等，我换个问题问你。",
+    "行了行了，我知道了。",
+    "先停一下，我想问另一个事。",
+    "不对不对，我不是问这个。",
+    "好了可以了，说重点就行。",
+    "稍等一下，你刚才说慢点。",
+    "先打断一下，帮我换个话题吧。",
+    "明白明白，后面不用念了。",
+    "停一下，我突然想起别的事了。",
+    "够了够了，我已经听懂了。",
+    "等会儿，我其实想问的是另一件事。",
+    "好啦好啦，不用展开讲了。",
+    "先别往下说，我插一句啊。",
+    "哦知道了，那我换个问法吧。",
+    "停一停，这个我刚才查过了。",
 ]
+
+_DANGLING_TAIL_RE = re.compile(r"(的|了|和|跟|与|或|但|但是|如果|因为|所以|虽然|而且|然后|就是|具体|不|会不|能不|问|环|发|展|项|个|种|些|的呢|，|、)$")
 
 
 def _resample_1d(wav: np.ndarray, orig_sr: int, target_sr: int = SR_16K) -> np.ndarray:
@@ -455,9 +467,16 @@ def ingest_semantic_vad_phrases(out_dir: Path, *, offline_mock: bool = False) ->
             utt = sanitize_spoken_text(m.group(1).strip())
             if not utt or len(_ZH_CHAR_RE.findall(utt)) < 1:
                 continue
-            if lbl == "<附和>" and 1 <= len(utt) <= 8 and utt not in bc_set and len(bc_set) < 120:
+            if lbl == "<附和>" and 1 <= len(utt) <= 6 and utt not in bc_set and len(bc_set) < 100:
                 bc_set.append(utt)
-            elif lbl == "<打断>" and 4 <= len(utt) <= 28 and utt not in bi_set and len(bi_set) < 250:
+            elif (
+                lbl == "<打断>"
+                and 5 <= len(utt) <= 22
+                and utt[-1] in "。！？?!"
+                and not _DANGLING_TAIL_RE.search(utt[:-1])
+                and utt not in bi_set
+                and len(bi_set) < 160
+            ):
                 bi_set.append(utt)
         print(f"   ✅ Mined SemanticVAD Chinese phrases: {len(bc_set)} backchannels, {len(bi_set)} barge-ins", flush=True)
     except Exception as e:
