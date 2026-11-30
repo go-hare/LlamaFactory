@@ -1,0 +1,433 @@
+"""Duopra 1.0-second Full-Duplex Agency Protocol on Gemma-4-E2B.
+
+Maps Duopra's 8 unit/duplex/private control tokens directly onto Gemma-4's 8 built-in
+atomic reserved token IDs (`<unused0>..<unused7>`, IDs 6..13) with ZERO vocab resize:
+
+  <unused0> (id=6)  -> UNIT_START     (`<unit>`)
+  <unused1> (id=7)  -> UNIT_END       (`</unit>`)
+  <unused2> (id=8)  -> LISTEN         (`<|listen|>`)
+  <unused3> (id=9)  -> SPEAK          (`<|speak|>`)
+  <unused4> (id=10) -> CHUNK_EOS      (`<|chunk_eos|>`)
+  <unused5> (id=11) -> TURN_EOS       (`<|turn_eos|>`)
+  <unused6> (id=12) -> DELEGATE_OPEN  (`<delegate>`)
+  <unused7> (id=13) -> DELEGATE_CLOSE (`</delegate>`)
+
+Private JSON action contract inside `<unused6>...</unused7>`:
+  - Dynamic tool discovery:
+      {"op":"call","call_id":"d1","tool":"tools.discover","arguments":{"query":"..."}}
+      (or shorthand: {"op":"select","call_id":"d1","query":"..."})
+  - Business tool execution (only for tools currently in visible hotbar/discovered pool):
+      {"op":"call","call_id":"c1","tool":"weather.day","arguments":{"city":"杭州","date":"2026-11-30"}}
+  - Background complex-task delegation:
+      {"op":"call","call_id":"q1","tool":"assistant.query","arguments":{"task":"..."}}
+
+Host-to-Thinker causal observation injection at the START of the next 1.0s `<unit>`:
+  <backend>{canonical_json_with_angle_brackets_escaped}</backend>
+
+Acoustic clock alignment on Gemma-4-E2B USM Conformer:
+  - Active unit duration: 1.00s (16,000 samples @ 16kHz) -> 25 soft tokens (exact 25Hz lock!)
+  - Left lookback window: 0.48s (7,680 samples) -> 1.48s total (23,680 samples) -> 37 soft tokens,
+    slicing the rightmost 25 tokens (`[-25:]`) so syllable boundaries never get clipped!
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+SR_16K = 16000
+UNIT_SAMPLES = 16000          # 1.00s -> 25 Gemma-4 USM soft tokens = 25 CosyVoice2 25Hz units
+LOOKBACK_SAMPLES = 7680       # 0.48s left lookback -> 12 USM tokens
+WINDOW_SAMPLES = 23680        # 1.48s (0.48s + 1.00s) -> 37 USM tokens -> slice [-25:]
+UNIT_AUDIO_TOKENS = 25        # Exact 25Hz integer lock
+
+DUOPRA_TOKENS = {
+    "unit_start": "<unused0>",
+    "unit_end": "<unused1>",
+    "listen": "<unused2>",
+    "speak": "<unused3>",
+    "chunk_eos": "<unused4>",
+    "turn_eos": "<unused5>",
+    "delegate_open": "<unused6>",
+    "delegate_close": "<unused7>",
+}
+
+BACKEND_OPEN = "<backend>"
+BACKEND_CLOSE = "</backend>"
+
+DUOPRA_SYSTEM_PROMPT_TEMPLATE = (
+    "你是基于Gemma-4的全双工语音行动助手（Duopra 1秒定频协议）。\n"
+    "会话日期：{session_date}；个人工具授权：{auth_text}。\n"
+    "系统每1秒向你输入1个音频单元（并在单元开头通过 <backend>...</backend> 异步注入工具Schema、执行结果、错误或授权变更）。\n"
+    "你在每个单元内同时输出：\n"
+    "1. 话轮控制：<unused2><unused1>（继续静默倾听）或 <unused3>口语内容（本秒未说完以<unused4><unused1>结尾，整轮说完以<unused5><unused1>结尾）；\n"
+    "2. 自然口语：简短清晰的中文日常口语，严禁Markdown符号、星号、编号列表或念出JSON；\n"
+    "3. 静默行动通道：<unused6>单个完整JSON对象<unused7>（从不出声，保留在上下文记忆中）。\n"
+    "行动协议：\n"
+    "- 发现工具：可见工具无法满足需求时，先调用 tools.discover（op=call, tool=\"tools.discover\", arguments={{\"query\":\"能力关键词\"}}）或 op=select，待下一秒 <backend> 返回Schema后再调用业务工具；\n"
+    "- 调用工具：所有业务工具一律使用 {{\"op\":\"call\",\"call_id\":\"...\",\"tool\":\"工具名\",\"arguments\":{{...}}}}，严格遵守Schema字段与类型，不编造未知字段；\n"
+    "- 复杂后台任务：无匹配专用工具但需多步规划、算账或深度分析时，调用 assistant.query（arguments={{\"task\":\"完整任务\"}}）；\n"
+    "- 全双工纪律：用户句中停顿思考、附和（嗯/对/好）或环境噪声时不抢话；用户打断改口或取消时立刻切回倾听并只执行最新意图；"
+    "缺必填参数先简短追问，绝不瞎猜；超出工具excluded范围或个人工具未授权时如实说明且不瞎调用；<backend>结果到达前绝不编造具体数值或宣称成功。\n"
+    "当前初始可见工具：\n{tools_json}"
+)
+
+
+@dataclass(frozen=True)
+class DuopraTokenIds:
+    unit_start: int
+    unit_end: int
+    listen: int
+    speak: int
+    chunk_eos: int
+    turn_eos: int
+    delegate_open: int
+    delegate_close: int
+
+    @property
+    def control_ids(self) -> set[int]:
+        return {
+            self.unit_start,
+            self.unit_end,
+            self.listen,
+            self.speak,
+            self.chunk_eos,
+            self.turn_eos,
+            self.delegate_open,
+            self.delegate_close,
+        }
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly rejecting duplicate keys and NaN/Infinity."""
+
+    def _no_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate_json_key:{k}")
+            out[k] = v
+        return out
+
+    def _no_const(val: str) -> Any:
+        raise ValueError(f"non_finite_json:{val}")
+
+    return json.loads(raw, object_pairs_hook=_no_dups, parse_constant=_no_const)
+
+
+def resolve_duopra_token_ids(tokenizer) -> DuopraTokenIds:
+    """Resolve exact atomic single-token IDs for all 8 Duopra control tokens on Gemma-4."""
+    missing = [t for t in DUOPRA_TOKENS.values() if tokenizer.encode(t, add_special_tokens=False) == []]
+    if missing:
+        tokenizer.add_tokens(list(DUOPRA_TOKENS.values()), special_tokens=True)
+
+    def _id(name: str) -> int:
+        tok_s = DUOPRA_TOKENS[name]
+        ids = tokenizer.encode(tok_s, add_special_tokens=False)
+        if len(ids) != 1:
+            tid = tokenizer.convert_tokens_to_ids(tok_s)
+            if tid is not None and tid >= 0:
+                return int(tid)
+            raise ValueError(f"Expected single token ID for {name}={tok_s!r}, got {ids}")
+        return int(ids[0])
+
+    return DuopraTokenIds(
+        unit_start=_id("unit_start"),
+        unit_end=_id("unit_end"),
+        listen=_id("listen"),
+        speak=_id("speak"),
+        chunk_eos=_id("chunk_eos"),
+        turn_eos=_id("turn_eos"),
+        delegate_open=_id("delegate_open"),
+        delegate_close=_id("delegate_close"),
+    )
+
+
+def build_duopra_system_prompt(
+    tools_json: str,
+    *,
+    session_date: str = "2026-11-30",
+    personal_authorized: bool = False,
+) -> str:
+    auth_text = "已开启" if personal_authorized else "未开启（调用个人工具前需提示用户开启授权）"
+    body = DUOPRA_SYSTEM_PROMPT_TEMPLATE.format(
+        session_date=session_date,
+        auth_text=auth_text,
+        tools_json=tools_json,
+    )
+    return f"<|turn>system\n{body}<turn|>\n"
+
+
+def format_backend_envelope(payload: Dict[str, Any]) -> str:
+    """Wrap one causal host observation in `<backend>...</backend>` with angle brackets escaped."""
+    safe = canonical_json(payload).replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"{BACKEND_OPEN}{safe}{BACKEND_CLOSE}"
+
+
+def format_unit_observations(observations: List[Dict[str, Any]]) -> str:
+    """Format one or more causal `<backend>...</backend>` observations for a 1.0s unit."""
+    if not observations:
+        return ""
+    return "".join(format_backend_envelope(obs) for obs in observations)
+
+
+def format_delegate_call(
+    tool: str,
+    arguments: Dict[str, Any],
+    call_id: str = "c1",
+) -> str:
+    """Serialize an exact `op=call` private action inside `<unused6>...<unused7>`."""
+    action = {"op": "call", "call_id": call_id, "tool": tool, "arguments": arguments}
+    return f"{DUOPRA_TOKENS['delegate_open']}{canonical_json(action)}{DUOPRA_TOKENS['delegate_close']}"
+
+
+def format_delegate_select(query: str, call_id: str = "d1") -> str:
+    """Serialize an exact `op=select` discovery action inside `<unused6>...<unused7>`."""
+    action = {"op": "select", "call_id": call_id, "query": query}
+    return f"{DUOPRA_TOKENS['delegate_open']}{canonical_json(action)}{DUOPRA_TOKENS['delegate_close']}"
+
+
+def parse_backend_envelopes(obs_text: str) -> List[Dict[str, Any]]:
+    """Parse all `<backend>...</backend>` JSON envelopes in a unit's observation string."""
+    if not obs_text:
+        return []
+    pat = re.compile(re.escape(BACKEND_OPEN) + r"(.*?)" + re.escape(BACKEND_CLOSE), re.S)
+    out: List[Dict[str, Any]] = []
+    for m in pat.finditer(obs_text):
+        obj = strict_json_loads(m.group(1))
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def extract_delegate_actions(raw_unit_text: str, *, strict: bool = False) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+    """Extract all `<unused6>{...}<unused7>` private actions and clean public speech.
+
+    Returns `(public_text, parsed_actions, errors)`.
+    Supports both canonical Duopra `op="call"|"select"` objects and checks balanced spans.
+    """
+    open_t = DUOPRA_TOKENS["delegate_open"]
+    close_t = DUOPRA_TOKENS["delegate_close"]
+
+    actions: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    public_parts: List[str] = []
+
+    idx = 0
+    inside = False
+    buf_start = 0
+    n = len(raw_unit_text)
+    while idx < n:
+        if not inside:
+            pos_open = raw_unit_text.find(open_t, idx)
+            pos_close = raw_unit_text.find(close_t, idx)
+            if pos_close != -1 and (pos_open == -1 or pos_close < pos_open):
+                errors.append("unmatched_delegate_close")
+                public_parts.append(raw_unit_text[idx:pos_close])
+                idx = pos_close + len(close_t)
+                continue
+            if pos_open == -1:
+                public_parts.append(raw_unit_text[idx:])
+                break
+            public_parts.append(raw_unit_text[idx:pos_open])
+            inside = True
+            idx = pos_open + len(open_t)
+            buf_start = idx
+        else:
+            pos_open = raw_unit_text.find(open_t, idx)
+            pos_close = raw_unit_text.find(close_t, idx)
+            if pos_open != -1 and (pos_close == -1 or pos_open < pos_close):
+                errors.append("nested_private_span")
+                # Quarantine rest of unit text on nested open
+                inside = True
+                break
+            if pos_close == -1:
+                errors.append("delegate_close_missing")
+                break
+            body = raw_unit_text[buf_start:pos_close].strip()
+            try:
+                obj = strict_json_loads(body)
+                if type(obj) is not dict:
+                    errors.append("private_json_not_object")
+                else:
+                    actions.append(obj)
+            except Exception:
+                errors.append("private_json_invalid")
+            inside = False
+            idx = pos_close + len(close_t)
+
+    public = "".join(public_parts)
+    for tok_s in DUOPRA_TOKENS.values():
+        public = public.replace(tok_s, "")
+    public = re.sub(r"<\|channel>.*?<channel\|>", "", public, flags=re.S)
+    if not strict:
+        public = re.sub(r"\s+", " ", public).strip()
+    return public, actions, errors
+
+
+class PrivateSpeechMasker:
+    """Chronological private-channel speech gate ensuring 0 private tokens/hiddens reach Talker.
+
+    Every private token stays inside Gemma-4's Thinker KV context, while Talker conditioning
+    strictly drops:
+      - all tokens inside `<unused6>...<unused7>` (including cross-unit spans & marker at j=0),
+      - malformed / non-JSON / nested `<unused6>` spans (quarantined until `<unused5>` turn_eos).
+    """
+
+    def __init__(self, tids: DuopraTokenIds, tokenizer: Any = None) -> None:
+        self.tids = tids
+        self.tokenizer = tokenizer
+        self.inside: bool = False
+        self.quarantined: bool = False
+        self.private_turn: bool = False
+        self.private_buf_ids: List[int] = []
+
+    def reset(self) -> None:
+        self.inside = False
+        self.quarantined = False
+        self.private_turn = False
+        self.private_buf_ids = []
+
+    def filter_unit(
+        self,
+        items: List[Tuple[int, Any, bool]],
+        unit_first_token: Optional[int] = None,
+    ) -> Tuple[List[Tuple[int, Any, bool]], Dict[str, Any]]:
+        """Filter a 1-second unit's `(token_id, hidden_state, is_turn_eos)` stream."""
+        controls = self.tids.control_ids
+        if unit_first_token == self.tids.delegate_open:
+            if self.inside:
+                self.quarantined = True
+            self.inside = True
+            self.private_turn = True
+            self.private_buf_ids = []
+        elif unit_first_token == self.tids.delegate_close:
+            if self.inside and self.tokenizer is not None and not self.quarantined:
+                self._validate_closed_private_json()
+            if not self.quarantined:
+                self.inside = False
+            self.private_buf_ids = []
+
+        kept: List[Tuple[int, Any, bool]] = []
+        dropped_private = 0
+        public_words = 0
+        saw_turn_eos = False
+        eos_then_new_private = False
+
+        for tok_id, hid, ended in items:
+            if ended or tok_id == self.tids.turn_eos:
+                saw_turn_eos = True
+                self.quarantined = False
+                self.inside = False
+                self.private_buf_ids = []
+                continue
+
+            if tok_id == self.tids.delegate_open:
+                if saw_turn_eos:
+                    eos_then_new_private = True
+                if self.inside:
+                    self.quarantined = True
+                self.inside = True
+                self.private_turn = True
+                self.private_buf_ids = []
+                dropped_private += 1
+                continue
+
+            if tok_id == self.tids.delegate_close:
+                dropped_private += 1
+                if self.inside and self.tokenizer is not None and not self.quarantined:
+                    self._validate_closed_private_json()
+                if not self.quarantined:
+                    self.inside = False
+                self.private_buf_ids = []
+                continue
+
+            if self.inside or self.quarantined:
+                dropped_private += 1
+                if self.inside and tok_id not in controls:
+                    self.private_buf_ids.append(tok_id)
+                    if len(self.private_buf_ids) > 4096:
+                        self.quarantined = True
+                        self.private_buf_ids = []
+                continue
+
+            if tok_id in controls:
+                continue
+
+            public_words += 1
+            kept.append((tok_id, hid, False))
+
+        mute_only = (self.private_turn or dropped_private > 0 or self.quarantined) and (public_words == 0)
+        if saw_turn_eos and not eos_then_new_private:
+            self.inside = False
+            self.quarantined = False
+            self.private_turn = False
+            self.private_buf_ids = []
+
+        diag = {
+            "public_count": len(kept),
+            "dropped_private_rows": dropped_private,
+            "mute_only": mute_only,
+            "saw_turn_eos": saw_turn_eos,
+            "inside_after": self.inside,
+            "quarantined_after": self.quarantined,
+            "eos_then_new_private": eos_then_new_private,
+        }
+        return kept, diag
+
+    def _validate_closed_private_json(self) -> None:
+        try:
+            raw = self.tokenizer.decode(self.private_buf_ids, skip_special_tokens=True)
+            obj = strict_json_loads(raw)
+            if type(obj) is not dict:
+                self.quarantined = True
+        except Exception:
+            self.quarantined = True
+
+
+def run_private_boundary_self_test() -> Dict[str, Any]:
+    """Verify 0 private leakage across all 3 hard Duopra speech-gate boundary cases."""
+    tids = DuopraTokenIds(
+        unit_start=6, unit_end=7, listen=8, speak=9,
+        chunk_eos=10, turn_eos=11, delegate_open=12, delegate_close=13,
+    )
+    masker = PrivateSpeechMasker(tids)
+
+    # Case 1: eos_then_open across 2 units
+    masker.reset()
+    u0 = [
+        (100, "h100", False), (101, "h101", False), (tids.turn_eos, "heos", True),
+        (tids.delegate_open, "hopen", False), (200, "h_priv1", False),
+    ]
+    pub0, d0 = masker.filter_unit(u0)
+    assert [x[0] for x in pub0] == [100, 101] and d0["inside_after"] and d0["eos_then_new_private"]
+    u1 = [(201, "h_priv2", False), (tids.delegate_close, "hclose", False), (102, "h102", False), (tids.turn_eos, "heos2", True)]
+    pub1, d1 = masker.filter_unit(u1)
+    assert [x[0] for x in pub1] == [102] and not d1["inside_after"]
+
+    # Case 2: marker_at_j0 across 3 units
+    masker.reset()
+    p0, _ = masker.filter_unit([(200, "hp0", False)], unit_first_token=tids.delegate_open)
+    p1, _ = masker.filter_unit([(201, "hp1", False)])
+    p2, _ = masker.filter_unit([(105, "hpub", False), (tids.turn_eos, "he", True)], unit_first_token=tids.delegate_close)
+    assert p0 == [] and p1 == [] and [x[0] for x in p2] == [105]
+
+    # Case 3: nested_quarantine (malformed nested <delegate> MUST emit ZERO speech!)
+    masker.reset()
+    q0, dq0 = masker.filter_unit([
+        (tids.delegate_open, "ho1", False),
+        (200, "hp", False),
+        (tids.delegate_open, "ho2", False),
+        (999, "hnever", False),
+        (tids.delegate_close, "hc1", False),
+    ])
+    q1, dq1 = masker.filter_unit([(998, "hstill_priv", False), (tids.turn_eos, "he", True)])
+    assert q0 == [] and q1 == [] and dq0["quarantined_after"] and dq1["mute_only"]
+
+    return {"passed": True, "cases": 3, "private_conditioning_violations": 0}
