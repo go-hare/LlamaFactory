@@ -576,14 +576,20 @@ class VLLMGenerator:
     def __init__(self, model_name: str, gpu_mem_util: float = 0.90, max_model_len: int = 4096, tp: int = 1) -> None:
         from vllm import LLM, SamplingParams
 
-        print(f"🚀 Loading local open-source LLM via vLLM: {model_name} (tp={tp}, util={gpu_mem_util})...", flush=True)
+        low = model_name.lower()
+        vllm_dtype = "half" if ("awq" in low or "gptq" in low) else "bfloat16"
+        print(
+            f"🚀 Loading local open-source LLM via vLLM: {model_name} "
+            f"(dtype={vllm_dtype}, tp={tp}, util={gpu_mem_util})...",
+            flush=True,
+        )
         self.llm = LLM(
             model=model_name,
             tensor_parallel_size=tp,
             gpu_memory_utilization=gpu_mem_util,
             max_model_len=max_model_len,
             trust_remote_code=True,
-            dtype="bfloat16",
+            dtype=vllm_dtype,
         )
         self.tok = self.llm.get_tokenizer()
         self.SamplingParams = SamplingParams

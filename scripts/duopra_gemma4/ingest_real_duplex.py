@@ -516,13 +516,15 @@ def _polish_with_local_teacher(questions: List[str], teacher_model: str, gpu_mem
     """Generate crisp, high-IQ spoken Chinese replies using local 32B teacher via vLLM."""
     from vllm import LLM, SamplingParams
 
-    print(f"🎓 Polishing {len(questions)} spoken QA replies via local vLLM teacher {teacher_model}...", flush=True)
+    low = teacher_model.lower()
+    vllm_dtype = "half" if ("awq" in low or "gptq" in low) else "bfloat16"
+    print(f"🎓 Polishing {len(questions)} spoken QA replies via local vLLM teacher {teacher_model} (dtype={vllm_dtype})...", flush=True)
     llm = LLM(
         model=teacher_model,
         gpu_memory_utilization=gpu_mem_util,
         max_model_len=2048,
         trust_remote_code=True,
-        dtype="bfloat16",
+        dtype=vllm_dtype,
     )
     tok = llm.get_tokenizer()
     is_qwen3 = "qwen3" in teacher_model.lower()
