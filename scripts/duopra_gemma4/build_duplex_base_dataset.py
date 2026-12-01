@@ -127,13 +127,12 @@ def _discover_local_real_clips(
     audio_dir: Path,
     rng: random.Random,
 ) -> Dict[str, Any]:
-    """Read-only harvest of real human utterances, backchannels & room noises from `gemma4_route2_stage1`."""
     result: Dict[str, Any] = {
-        "qa_utterances": [],      # List[Tuple[str, np.ndarray]]
-        "barge_clips": [],        # List[np.ndarray]
-        "backchannels": [],       # List[np.ndarray]
-        "noises": [],             # List[np.ndarray]
-        "speaker_refs": [],       # List[Dict[str, str]]
+        "qa_utterances": [],
+        "barge_clips": [],
+        "backchannels": [],
+        "noises": [],
+        "speaker_refs": [],
     }
     if not audio_dir.is_dir():
         return result
@@ -141,7 +140,6 @@ def _discover_local_real_clips(
     stage1_root = audio_dir.parent
     data_root = stage1_root.parent
 
-    # 1) Harvest audited real utterances with known human transcripts when `audit_samples.json` exists
     audit_p = stage1_root / "audit_samples.json"
     if audit_p.is_file():
         try:
@@ -173,11 +171,9 @@ def _discover_local_real_clips(
         except Exception:
             pass
 
-    # 2) Harvest A2_ign clips (real ambient noise & short human "嗯" backchannels) and A3_barge clips
     all_flacs = sorted(p for p in audio_dir.iterdir() if p.suffix in (".flac", ".wav"))
     ign_files = [p for p in all_flacs if p.name.startswith("A2_ign_")]
     barge_files = [p for p in all_flacs if p.name.startswith("A3_barge_")]
-    qa_files = [p for p in all_flacs if p.name.startswith(("B2_real_cosy_qa_", "B1_daily_chat_"))]
 
     rng.shuffle(ign_files)
     for p in ign_files[:80]:
@@ -205,7 +201,6 @@ def _discover_local_real_clips(
         except Exception:
             continue
 
-    # Also group consecutive B2_real_cosy_qa / B1_daily_chat clips from train.json if more real audio needed
     train_j = stage1_root / "train.json"
     if train_j.is_file() and len(result["qa_utterances"]) < 200:
         try:
@@ -218,7 +213,6 @@ def _discover_local_real_clips(
                 if not aud_rels or not any(("B2_real_cosy_qa_" in a or "B1_daily_chat_" in a) for a in aud_rels):
                     continue
                 convs = r.get("conversations") or []
-                # Collect spoken gpt chunks to infer topic context if user_text wasn't stored
                 gpt_chunks = [
                     sanitize_spoken_text(str(c.get("value") or ""))
                     for c in convs
@@ -227,7 +221,6 @@ def _discover_local_real_clips(
                 gpt_ans = truncate_clean_spoken_sentences("".join(gpt_chunks), max_chars=56)
                 if len(gpt_ans) < 8:
                     continue
-                # Extract only the leading listen units' audio (where the human question occurs)
                 user_unit_count = 0
                 for c in convs:
                     if c.get("from") == "gpt":
@@ -250,7 +243,6 @@ def _discover_local_real_clips(
         except Exception:
             pass
 
-    _ = qa_files
     return result
 
 
@@ -266,15 +258,13 @@ def _build_barge_and_backchannel_bucket(
     *,
     real_barge_clips: Sequence[np.ndarray] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Build ~20% `duplex_barge_and_backchannel`: 50% mid-second barge-in + follow-up, 50% backchannel hold."""
     if target_count <= 0 or not qa_pool:
         return [], [], 0
 
     n_barge = target_count // 2
     n_bc_hold = target_count - n_barge
 
-    # Prepare TTS specs for barge-in utterances (unless real_barge_clips with generic pivot is used)
-    barge_specs: Dict[int, Tuple[str, str, str, str]] = {}  # i -> (barge_txt, voice, rate, followup_ans)
+    barge_specs: Dict[int, Tuple[str, str, str, str]] = {}
     tts_needed: List[Tuple[str, str, str]] = []
     for i in range(n_barge):
         v, r = renderer.sample_session_voice(rng)
@@ -291,10 +281,8 @@ def _build_barge_and_backchannel_bucket(
     calib_rows: List[Dict[str, Any]] = []
     dropped_tts = 0
 
-    # Ensure long multi-chunk answers (>= 24 chars) so >= 2 spoken 1s units exist for barge/backchannel
     long_qa = [it for it in qa_pool if len(str(it.get("answer") or "")) >= 22] or list(qa_pool)
 
-    # Part A: Mid-second overlapping AssistantBargeInTurn + follow-up answer
     for i in range(n_barge):
         it = long_qa[i % len(long_qa)]
         wp_q = work_0b_dir / it["wav_path"]
@@ -366,7 +354,6 @@ def _build_barge_and_backchannel_bucket(
             "first_0p3s_rms": _first_0p3s_rms(comp.wav),
         })
 
-    # Part B: Multi-chunk spoken answer with overlaid human backchannels (`嗯/对/好的` -> keep speaking!)
     for j in range(n_bc_hold):
         it = long_qa[(n_barge + j) % len(long_qa)]
         wp_q = work_0b_dir / it["wav_path"]
@@ -442,7 +429,6 @@ def _synthesize_pilot_smoothconv_from_real_clips(
     out_dir: Path,
     rng: random.Random,
 ) -> List[Dict[str, Any]]:
-    """Build real-human-audio 2-turn full-duplex sessions when offline in `--local-real-pilot`."""
     qa_utts: List[Tuple[str, np.ndarray]] = local_clips.get("qa_utterances") or []
     if len(qa_utts) < 2 or count <= 0:
         return []
@@ -500,7 +486,6 @@ def _stratified_train_valid_split(
     valid_fraction: float,
     rng: random.Random,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Stratify `train` vs `valid_id` across `kind` so every bucket is represented cleanly."""
     by_kind: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for s in sessions:
         by_kind[str(s.get("kind") or "unknown")].append(s)
@@ -585,7 +570,6 @@ def main() -> None:
             flush=True,
         )
 
-    # Step 1: Ingest SmoothConv + SemanticVAD + Spoken QA + Multi-Turn Daily Chat
     sc_sessions_raw: List[Dict[str, Any]] = []
     if args.offline_mock:
         ingest_smoothconv(
@@ -612,7 +596,6 @@ def main() -> None:
             seed=args.seed,
         )
     elif args.local_real_pilot:
-        # Build QA items directly from local real human clips + real Gemma-4 self-distillation!
         qa_wav_dir = work_0b_dir / "audio_real_qa"
         qa_wav_dir.mkdir(parents=True, exist_ok=True)
         qa_utts = local_clips["qa_utterances"]
@@ -704,13 +687,11 @@ def main() -> None:
         else []
     ) or list(DEFAULT_BARGEIN_PHRASES)
 
-    # Step 2: Materialize Bucket 1 (~35% `multi_turn_daily_chat`)
     daily_items = _load_jsonl(work_0b_dir / "daily_chat_items.jsonl")[:n_daily]
     daily_sess, calib_daily, drop_tts_daily = _materialize_daily_chat_sessions(
         daily_items, renderer, None, bank, out_dir, rng, duplex_base=True, id_prefix="duplex_daily",
     )
 
-    # Fallback in `--local-real-pilot` if `edge` had no internet: stitch real human clips per turn!
     if args.local_real_pilot and not daily_sess and local_clips["qa_utterances"]:
         qa_utts = local_clips["qa_utterances"]
         for i, it in enumerate(daily_items):
@@ -748,7 +729,6 @@ def main() -> None:
                 "first_0p3s_rms": _first_0p3s_rms(comp.wav),
             })
 
-    # Step 3: Materialize Bucket 2 (~25% `real_spoken_qa` with 25% `UserHesitationTurn` pause holds)
     all_qa_items = _load_jsonl(work_0b_dir / "real_qa_items.jsonl")
     qa_primary_items = all_qa_items[:n_qa]
     qa_bb_items = all_qa_items[n_qa : n_qa + n_duplex_bb] or all_qa_items[:n_duplex_bb]
@@ -769,7 +749,6 @@ def main() -> None:
         id_prefix="duplex_qa",
     )
 
-    # Step 4: Materialize Bucket 3 (~20% `duplex_barge_and_backchannel`)
     bb_sess, calib_bb, drop_tts_bb = _build_barge_and_backchannel_bucket(
         n_duplex_bb,
         qa_bb_items,
@@ -782,7 +761,6 @@ def main() -> None:
         real_barge_clips=local_clips["barge_clips"],
     )
 
-    # Step 5: Materialize Bucket 4 (~10% `real_duplex_smoothconv`)
     sc_sess: List[Dict[str, Any]] = []
     if args.local_real_pilot and not sc_sessions_raw:
         sc_sess = _synthesize_pilot_smoothconv_from_real_clips(
@@ -804,12 +782,10 @@ def main() -> None:
             s_copy["system_prompt"] = build_duplex_base_system_prompt(session_date="2026-11-30")
             sc_sess.append(s_copy)
 
-    # Step 6: Materialize Bucket 5 (~10% `idle_and_noise_immunity`)
     idle_sess = _materialize_idle_noise_sessions(
         n_idle, None, bank, out_dir, rng, duplex_base=True, id_prefix="duplex_idle"
     )
 
-    # Step 7: Audit 100% of candidate rows against all 11 deterministic rules!
     raw_all = daily_sess + qa_sess + bb_sess + sc_sess + idle_sess
     valid_all: List[Dict[str, Any]] = []
     dropped_by_bucket: Counter[str] = Counter()

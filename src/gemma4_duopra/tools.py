@@ -85,7 +85,6 @@ HARNESS_META_SCHEMA: Dict[str, Any] = {
     },
 }
 
-# Stopwords excluded from lexical capability overlap so dates/fillers never hijack discovery.
 _STOP_TERMS = frozenset(
     """
     the a an and or is are am be to for of in on at it this that me my please
@@ -95,7 +94,6 @@ _STOP_TERMS = frozenset(
     """.split()
 )
 
-# Domain-neutral bilingual synonyms keyed strictly by generic capability nouns (no eval leakage).
 _CAPABILITY_SYNONYMS: Dict[str, str] = {
     "weather": "天气 气温 下雨 降雨 温度 预报",
     "sun": "日出 日落 白昼 天亮 天黑",
@@ -483,7 +481,6 @@ class DuopraSandboxSession:
 
         deliver_at = self.unit_index + max(1, int(latency_units))
 
-        # Normalize tools.discover call -> select
         if op == "call" and action["tool"] == DISCOVERY_TOOL_NAME:
             if DISCOVERY_TOOL_NAME not in self.visible_tools:
                 raise ToolValidationError("schema_not_visible", "tools.discover is not enabled")
@@ -519,7 +516,6 @@ class DuopraSandboxSession:
             self.accepted_calls.append(rec)
             return rec
 
-        # Business or assistant.query execution
         tool_name = action["tool"]
         if type(tool_name) is not str:
             raise ToolValidationError("action_fields", "tool must be a string")

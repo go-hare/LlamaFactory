@@ -107,7 +107,6 @@ EDGE_CHINESE_VOICES = [
     "zh-HK-HiuGaaiNeural",
 ]
 
-# >= 24 diverse natural colloquial Chinese barge-in pivot replies
 BARGE_PIVOT_REPLIES = [
     "好嘞先停下，你说。",
     "明白，后面不念了，你想问哪个？",
@@ -309,10 +308,11 @@ class MultiSpeakerTTSRenderer:
         resolved = backend
         if backend == "auto":
             try:
+                import importlib.util
                 import torch
-                import f5_tts  # noqa: F401
 
-                if torch.cuda.is_available() and len(bank.speaker_refs) >= 5:
+                has_f5 = importlib.util.find_spec("f5_tts") is not None
+                if has_f5 and torch.cuda.is_available() and len(bank.speaker_refs) >= 5:
                     resolved = "f5tts"
                 else:
                     resolved = "edge"
@@ -492,7 +492,6 @@ def _materialize_tool_script(
     audio_subdir: str,
     rng: random.Random,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Compile a validated Stage-0A tool script onto `compile_continuous_session(...)`."""
     turns = script.get("turns") or []
     for t in turns:
         if t.get("role") == "user":
@@ -531,7 +530,6 @@ def _materialize_tool_script(
             ev = turn.get("event")
             w_u = voice_spec_map[(utxt, voice, rate)]
 
-            # Mid-request revision: hesitation turn + revision turn -> UserHesitationTurn
             if (
                 ev == "hesitation"
                 and ti + 1 < len(turns)
@@ -551,7 +549,6 @@ def _materialize_tool_script(
                 ti += 2
                 continue
 
-            # Causal `cancel_pending`: NEVER call `sess.cancel` in `on_start` before user speaks!
             if ev == "cancel":
                 pending_user_cancel = True
                 on_start_fn: Optional[Callable[[int], None]] = None
@@ -581,7 +578,6 @@ def _materialize_tool_script(
                 lat = 1
                 wait_u = 0
             elif next_is_cancel:
-                # In-flight tool remains pending across the user's entire cancel utterance
                 lat = 12
                 wait_u = 1
             else:
@@ -623,7 +619,6 @@ def _materialize_tool_script(
             ti += 1
             continue
 
-        # Interruptible result reading + user mid-second barge-in overlap
         if is_interruptible and next_turn is not None:
             utxt_b = str(next_turn["text"]).strip()
             w_barge = voice_spec_map[(utxt_b, voice, rate)]
@@ -640,7 +635,6 @@ def _materialize_tool_script(
             ti += 2
             continue
 
-        # Pure spoken assistant turn
         if pending_user_cancel:
             pending_user_cancel = False
 
@@ -669,7 +663,6 @@ def _materialize_tool_script(
         ti += 1
 
     if pending_user_cancel:
-        # Fallback if a script ended directly on user cancel without an assistant turn
         tl_turns.append(
             AssistantSpeakTurn(
                 spoken_text="好嘞，已经给您停掉了。",
@@ -754,7 +747,6 @@ def _materialize_real_qa_sessions(
     kind_override_barge: str = "real_qa_barge_in",
     id_prefix: str = "real_qa",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Compile Real-Voice Spoken QA + Mid-Question Hesitation + Barge-In Sessions via `compile_continuous_session`."""
     barge_plan: Dict[int, Tuple[str, str, str]] = {}
     for i in range(len(qa_items)):
         if barge_prob > 0.0 and rng.random() < barge_prob:
@@ -784,7 +776,6 @@ def _materialize_real_qa_sessions(
         sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
         tl_turns: List[TimelineTurnItem] = []
 
-        # Mid-question hesitation pause -> model holds <|listen|>!
         valley = split_wav_at_energy_valley(w_q) if rng.random() < hesitation_prob else None
         if valley is not None:
             tl_turns.append(UserHesitationTurn(wav_part1=valley[0], pause_sec=rng.uniform(0.85, 1.55), wav_part2=valley[1]))
@@ -883,7 +874,6 @@ def _materialize_daily_chat_sessions(
     duplex_base: bool = False,
     id_prefix: str = "daily_chat",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Compile 2-to-3-turn natural Chinese daily chat sessions via `compile_continuous_session`."""
     if not daily_items:
         return [], [], 0
 
@@ -1014,7 +1004,6 @@ def _materialize_idle_noise_sessions(
     duplex_base: bool = False,
     id_prefix: str = "idle_noise",
 ) -> List[Dict[str, Any]]:
-    """Compile 5-10s `IdleSilenceTurn` room-transient silence immunity sessions (100% `<|listen|>`)."""
     sessions: List[Dict[str, Any]] = []
     for i in range(max(0, int(count))):
         sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
@@ -1062,7 +1051,6 @@ def _stratified_cap_tool_sessions(
     max_keep: int,
     rng: random.Random,
 ) -> List[Dict[str, Any]]:
-    """Downsample `tool_sessions` to `max_keep` via round-robin over `primary_tool` so 0 tools are lost."""
     if max_keep <= 0 or len(tool_sessions) <= max_keep:
         return list(tool_sessions)
     buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1119,7 +1107,6 @@ def _render_and_materialize_split(
     *,
     allow_mock_audio: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
-    """Render unique user lines in `scripts`, compile onto continuous timeline, and enforce all 11 rules."""
     if not scripts:
         return [], 0, 0
 
@@ -1203,7 +1190,6 @@ def main() -> None:
         flush=True,
     )
 
-    # 1) Materialize Stage-0A tool-agency scripts across strictly isolated splits
     train_scripts = _load_jsonl(s0a_dir / "train_scripts.jsonl")
     valid_ood_scripts = _load_jsonl(s0a_dir / "valid_ood_scripts.jsonl")
     test_ood_scripts = _load_jsonl(s0a_dir / "test_ood_scripts.jsonl")
@@ -1221,7 +1207,6 @@ def main() -> None:
         catalog, renderer, bank, out_dir, "audio_ood_test", rng, allow_mock_audio=allow_mock,
     )
 
-    # 2) Materialize Stage-0B Real Spoken QA + Barge-In Sessions
     svad_p = r0b_dir / "semantic_vad_phrases.json"
     bargein_phrases = (
         json.loads(svad_p.read_text(encoding="utf-8")).get("bargein_phrases", [])
@@ -1243,7 +1228,6 @@ def main() -> None:
         else:
             drop_qa += 1
 
-    # 3) Materialize Stage-0B Multi-Turn Daily Spoken Chat Sessions
     daily_items = _load_jsonl(r0b_dir / "daily_chat_items.jsonl")
     daily_sess, calib_daily, drop_tts_daily = _materialize_daily_chat_sessions(
         daily_items, renderer, catalog, bank, out_dir, rng, duplex_base=False,
@@ -1259,7 +1243,6 @@ def main() -> None:
         else:
             drop_daily += 1
 
-    # 4) Load & Cap SmoothConv 2-Channel Real Full-Duplex Sessions (<= max_smoothconv_ratio!)
     sc_raw = _load_jsonl(r0b_dir / "smoothconv_sessions.jsonl")
     rng.shuffle(sc_raw)
     conv_anchor = max(len(audited_qa) + len(audited_daily), len(train_tool_raw))
@@ -1282,7 +1265,6 @@ def main() -> None:
             sf.write(str(dst_wav), w_arr, sr)
         s_copy = copy.deepcopy(s)
         s_copy["session_wav"] = dst_rel
-        # Ensure clean placeholder-free system prompt
         hot_sc = rng.sample(train_tool_names, min(2, len(train_tool_names)))
         s_copy["system_prompt"] = build_duopra_system_prompt(
             catalog.format_initial_tools_json(hot_sc), session_date="2026-11-30"
@@ -1295,7 +1277,6 @@ def main() -> None:
         else:
             drop_sc += 1
 
-    # 5) Rebalance tool ratio (~32%) & synthesize ~8% idle/noise immunity sessions
     non_idle_conv = len(audited_qa) + len(audited_daily) + len(audited_sc)
     idle_ratio = max(0.0, min(0.25, float(args.idle_immunity_ratio)))
     target_tool_r = float(args.target_tool_ratio)
@@ -1303,7 +1284,6 @@ def main() -> None:
     if 0.0 < target_tool_r < 0.90 and non_idle_conv >= 20:
         conv_share = max(0.15, 1.0 - target_tool_r - idle_ratio)
         est_total = non_idle_conv / conv_share
-        # Re-enforce SmoothConv hard cap against estimated final total
         hard_sc_cap = max(1, int(math.floor(est_total * args.max_smoothconv_ratio)))
         if len(audited_sc) > hard_sc_cap:
             audited_sc = audited_sc[:hard_sc_cap]
@@ -1334,7 +1314,6 @@ def main() -> None:
         else:
             drop_idle += 1
 
-    # 6) Assemble final splits & run HARD OOD split-leakage assertion!
     all_id_sessions = train_tool_sess + audited_qa + audited_daily + audited_sc + audited_idle
     rng.shuffle(all_id_sessions)
     n_vid = (
@@ -1349,7 +1328,6 @@ def main() -> None:
     leak_vid = assert_no_split_leakage(valid_id_sess, catalog, forbidden_splits=VALID_SPLITS | TEST_SPLITS)
     leak_vood = assert_no_split_leakage(valid_ood_sess, catalog, forbidden_splits=TEST_SPLITS)
 
-    # Balance Stage-2 Dr. GRPO `sandbox_rl.jsonl`: tool sessions + up to equal count of non-tool sessions
     rl_tools = [s for s in train_sess if s.get("source") == "stage0a_tool_agency"]
     rl_non_tools = [s for s in train_sess if s.get("source") != "stage0a_tool_agency"]
     rng.shuffle(rl_non_tools)

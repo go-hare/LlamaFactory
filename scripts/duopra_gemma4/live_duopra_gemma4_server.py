@@ -69,7 +69,6 @@ from gemma4_duopra import (  # noqa: E402
 
 
 def _call_live_harness_backend(task: str) -> Dict[str, Any]:
-    """Optional live LLM backend for `assistant.query(task)` (DeepSeek / OpenAI / Gemini / fallback)."""
     api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or ""
     if api_key:
         base_url = os.environ.get("OPENAI_BASE_URL") or (
@@ -200,7 +199,7 @@ class DuopraLiveEngine:
             sandbox = DuopraSandboxSession(
                 self.catalog,
                 hot_tools=hot,
-                allowed_splits=None,  # All 68 tools discoverable in live serving!
+                allowed_splits=None,
                 personal_authorized=personal_authorized,
                 top_k=3,
                 include_discover=True,
@@ -236,7 +235,6 @@ class DuopraLiveEngine:
         }
 
     def _reset_dialogue_kv(self, sess: Dict[str, Any]) -> None:
-        """Reset KV cache & sandbox unit clock cleanly between turns (keeps auth)."""
         if sess.get("mode") != "duplex_base" and sess.get("sandbox") is not None and self.catalog is not None:
             allowed = sess["sandbox"].personal_authorized
             sess["sandbox"] = DuopraSandboxSession(
@@ -271,6 +269,37 @@ class DuopraLiveEngine:
         )
         sess["pkv"] = out.past_key_values
 
+    def set_personal_authorization(self, sess: Dict[str, Any], allowed: bool) -> None:
+        if sess.get("mode") == "duplex_base" or sess.get("sandbox") is None or self.catalog is None:
+            return
+        flag = bool(allowed)
+        prev_allowed = bool(sess["sandbox"].personal_authorized)
+        if sess["pkv"] is None:
+            sess["sandbox"].personal_authorized = flag
+            sess["sys_prompt"] = build_duopra_system_prompt(
+                self.catalog.format_initial_tools_json(
+                    list(self.default_hot_tools), include_discover=True, include_harness=True
+                ),
+                session_date=time.strftime("%Y-%m-%d"),
+                personal_authorized=flag,
+            )
+        elif flag != prev_allowed:
+            sess["sandbox"].authorize_personal(flag)
+
+    @staticmethod
+    def _apply_speech_gated_agc(
+        chunk: np.ndarray,
+        raw_rms: float,
+        *,
+        speech_floor_rms: float = 0.025,
+        target_speech_rms: float = 0.09,
+        max_gain: float = 2.2,
+    ) -> Tuple[np.ndarray, float]:
+        if raw_rms < speech_floor_rms:
+            return chunk, 1.0
+        gain = min(max_gain, max(1.0, target_speech_rms / raw_rms))
+        return np.clip(chunk * gain, -0.95, 0.95).astype(np.float32), gain
+
     @torch.no_grad()
     def step_1s_unit(
         self,
@@ -293,15 +322,8 @@ class DuopraLiveEngine:
 
         raw_rms = float(np.sqrt(np.mean(chunk**2) + 1e-12))
         mic_dbfs = round(20.0 * float(np.log10(max(raw_rms, 1e-6))), 1)
+        chunk, gain = self._apply_speech_gated_agc(chunk, raw_rms)
 
-        # CRITICAL: NEVER amplify room noise floor! Preserving the 25-35 dB speech-vs-silence contrast
-        # is how zero-VAD Gemma-4 knows when the user finishes speaking. Only gently boost real speech (>= -32 dB).
-        gain = 1.0
-        if raw_rms >= 0.025:
-            gain = min(2.2, max(1.0, 0.09 / raw_rms))
-            chunk = np.clip(chunk * gain, -0.95, 0.95).astype(np.float32)
-
-        # Save rolling 30s live mic debug recording on server for instant troubleshooting
         sess["debug_wav_chunks"].append(chunk.copy())
         if len(sess["debug_wav_chunks"]) > 30:
             sess["debug_wav_chunks"].pop(0)
@@ -311,7 +333,6 @@ class DuopraLiveEngine:
         except Exception:
             pass
 
-        # Idle leading-silence guard: do NOT pollute KV with pre-speech ambient noise (< -36.5 dBFS) before Unit #0!
         if enable_idle_rms_guard and sess["pkv"] is None and raw_rms < 0.015:
             sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
             return {
@@ -331,7 +352,6 @@ class DuopraLiveEngine:
                 "latency_ms": round((time.time() - t_start) * 1000.0, 1),
             }
 
-        # Build exact 1.48s window = 0.48s left lookback + 1.00s active audio
         window_148 = np.concatenate([sess["lookback_buf"], chunk]).astype(np.float32)
         sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
 
@@ -339,7 +359,6 @@ class DuopraLiveEngine:
         u_idx = int(sess["unit_idx"])
         sess["unit_idx"] = u_idx + 1
 
-        # Harvest completed background `assistant.query` futures into sandbox outbox
         if sandbox is not None:
             still_running = []
             for fut, call_id, gen in sess["pending_futures"]:
@@ -363,7 +382,6 @@ class DuopraLiveEngine:
             obs_str = ""
 
         with self.lock:
-            # Attention Sink sliding window reset when KV exceeds max_kv_units
             if sess["pkv"] is None or (u_idx > 0 and u_idx % sess["max_kv_units"] == 0 and not sess["speaking"]):
                 self._prefill_system(sess)
 
@@ -448,7 +466,6 @@ class DuopraLiveEngine:
 
             sess["pkv"] = pkv
 
-            # Chronological PrivateSpeechMasker gate (0 private tokens/hiddens EVER reach Talker!)
             mode = "listen" if gen_ids[0] == self.tids.listen else "speak"
             barge_stop = sess["speaking"] and mode == "listen"
             if barge_stop:
@@ -467,14 +484,12 @@ class DuopraLiveEngine:
             raw_unit_str = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
             pub_text, actions, priv_errs = extract_delegate_actions(raw_unit_str, strict=True)
 
-            # Cancel pending calls if user spoke/cancelled and model acknowledges cancellation
             has_inflight = bool(sess["pending_futures"]) or bool(sandbox is not None and sandbox.outbox)
             if has_inflight and pub_text and any(k in pub_text for k in ("取消", "不用查", "先停下")):
                 if sandbox is not None:
                     sandbox.cancel("user_cancel")
                 sess["pending_futures"] = []
 
-            # Flush & reset Talker/Vocoder cleanly on BOTH turn_eos AND <delegate> action units!
             finalize_speech = bool(mask_diag["saw_turn_eos"]) or bool(actions)
             if mode == "speak" and public_items:
                 sess["speaking"] = not finalize_speech
@@ -483,7 +498,6 @@ class DuopraLiveEngine:
             elif finalize_speech:
                 sess["speaking"] = False
 
-            # Execute private actions asynchronously / causally for unit `u_idx + 1`
             submitted_events: List[Dict[str, Any]] = []
             if sandbox is not None and sess.get("mode") != "duplex_base":
                 for act in actions:
@@ -503,7 +517,6 @@ class DuopraLiveEngine:
             elif actions:
                 submitted_events.extend(actions)
 
-            # Talker + CosyVoice2 24kHz audio synthesis STRICTLY from `public_items`!
             pcm24_b64 = ""
             if self.talker is not None and self.vocoder is not None and sess["talker_sess"] is not None:
                 should_flush_prev = finalize_speech and (
@@ -549,7 +562,6 @@ class DuopraLiveEngine:
                         print(f"⚠️ Talker/Vocoder step error: {e}", flush=True)
                         pcm24_b64 = ""
 
-            # Post-turn idle auto-reset: retain multi-turn KV across up to `post_turn_reset_sec` (default 6s) of quiet!
             has_pending = bool(sandbox is not None and sandbox.outbox) or bool(sess["pending_futures"]) or bool(actions)
             if mask_diag["saw_turn_eos"] and not has_pending:
                 sess["turn_completed"] = True
@@ -829,22 +841,7 @@ def build_app(engine: DuopraLiveEngine, *, speak_bias: float = 0.0) -> FastAPI:
                         engine._reset_dialogue_kv(sess)
                     continue
                 if mtype == "authorize_personal":
-                    if sess.get("mode") == "duplex_base" or sess.get("sandbox") is None or engine.catalog is None:
-                        continue
-                    allowed = bool(msg.get("allowed", False))
-                    prev_allowed = bool(sess["sandbox"].personal_authorized)
-                    if sess["pkv"] is None:
-                        # Before Unit #0: update system prompt directly (DO NOT inject out-of-distribution #0 OBS!)
-                        sess["sandbox"].personal_authorized = allowed
-                        sess["sys_prompt"] = build_duopra_system_prompt(
-                            engine.catalog.format_initial_tools_json(
-                                list(engine.default_hot_tools), include_discover=True, include_harness=True
-                            ),
-                            session_date=time.strftime("%Y-%m-%d"),
-                            personal_authorized=allowed,
-                        )
-                    elif allowed != prev_allowed:
-                        sess["sandbox"].authorize_personal(allowed)
+                    engine.set_personal_authorization(sess, bool(msg.get("allowed", False)))
                     continue
                 if mtype == "audio_1s":
                     pcm_bytes = base64.b64decode(msg["pcm16_b64"])

@@ -104,7 +104,6 @@ def downsample_box_filter_16k(wav: np.ndarray, orig_sr: int) -> np.ndarray:
 
 
 def _synthesize_quiet_room_tail(duration_sec: float = 3.0, target_rms: float = 0.004, seed: int = 17) -> np.ndarray:
-    """Synthesize natural band-limited room tone at exact `rms=0.004` (-48 dBFS)."""
     n = max(1, int(round(duration_sec * SR_16K)))
     rng = np.random.RandomState(seed)
     white = rng.randn(n).astype(np.float32)
@@ -134,7 +133,7 @@ def prepare_clip_for_streaming(
     if is_idle_noise:
         return arr, 0.0, False
 
-    frame = 1600  # 100ms
+    frame = int(0.10 * SR_16K)
     n_fr = max(1, len(arr) // frame)
     trimmed = arr[: n_fr * frame].reshape(n_fr, frame)
     fr_rms = np.sqrt(np.mean(trimmed**2, axis=1) + 1e-12)
@@ -663,7 +662,6 @@ def _run_native_base_comparison(
     base_model_name: str,
     clip_wavs: Dict[str, np.ndarray],
 ) -> Dict[str, str]:
-    """Run native half-duplex `google/gemma-4-E2B-it` single-turn audio-to-text reference answers."""
     from transformers import AutoTokenizer
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
     from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
@@ -788,7 +786,6 @@ def run_real_mic_gate(args: argparse.Namespace) -> Dict[str, Any]:
             )
             unit_results.append(res)
 
-        # Allow up to 3 quiet drain ticks if a 2-step tool call or multi-chunk answer is still mid-turn
         drain_tail = _synthesize_quiet_room_tail(1.0, target_rms=0.004, seed=900 + idx)
         for _ in range(3):
             sb = sess.get("sandbox")
@@ -860,11 +857,9 @@ def main() -> None:
     mode_grp.add_argument("--run-gate", action="store_true", help="Run automated Zero-VAD gate on recorded WAV directory")
 
     ap.add_argument("--prompts-json", default="", help="Optional custom path to real_mic_gate_prompts.json")
-    # Recorder args
     ap.add_argument("--out-dir", default="data/duopra_real_mic_gate", help="Output directory for recorded 16kHz WAVs + manifest.json")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8766)
-    # Gate args
     ap.add_argument("--wav-dir", default="", help="Directory containing recorded 16kHz real-mic WAVs")
     ap.add_argument("--thinker-path", default="", help="Merged BF16 Thinker path to evaluate")
     ap.add_argument("--duopra-registry", default="", help="Optional path to registry.json")

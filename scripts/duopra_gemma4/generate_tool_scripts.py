@@ -286,7 +286,6 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
 
 
 def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
-    """Strip optional `<think>...</think>` blocks or markdown fences and parse ONE JSON dict."""
     s = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.S)
     if m:
@@ -309,7 +308,6 @@ def _plan_specs(
     total: int,
     rng: random.Random,
 ) -> List[Dict[str, Any]]:
-    """Plan balanced specs across ALL tools in `splits` and all 10 archetypes."""
     pool = catalog.tools_for_splits(splits)
     if not pool:
         raise ValueError(f"No tools found for splits={splits}")
@@ -318,7 +316,6 @@ def _plan_specs(
     req_ge1_tools = [t["name"] for t in pool if len((t.get("parameters") or {}).get("required", [])) >= 1]
     non_auth_tools = [t["name"] for t in pool if not t.get("requires_session_authorization")]
 
-    # Compute exact counts per archetype
     arch_list: List[str] = []
     for arch, w in ARCHETYPE_WEIGHTS:
         arch_list.extend([arch] * max(1, int(round(total * w))))
@@ -328,7 +325,6 @@ def _plan_specs(
     rng.shuffle(arch_list)
 
     specs: List[Dict[str, Any]] = []
-    # Cycle through tools evenly so every single tool in the split gets strong coverage!
     tool_cycle = list(all_names)
     rng.shuffle(tool_cycle)
     cursor = 0
@@ -421,7 +417,6 @@ def _plan_specs(
 
 
 def _mutate_arg_value(val: Any, prop_schema: Dict[str, Any], rng: random.Random) -> Tuple[Any, Any]:
-    """Create a realistic distinct `(old_val, new_val)` pair obeying `prop_schema`."""
     kind = prop_schema.get("type")
     if "enum" in prop_schema and len(prop_schema["enum"]) >= 2:
         a, b = rng.sample(prop_schema["enum"], 2)
@@ -437,7 +432,6 @@ def _mutate_arg_value(val: Any, prop_schema: Dict[str, Any], rng: random.Random)
     if kind == "number":
         a = round(float(val) if isinstance(val, (int, float)) else 10.0, 2)
         return a, round(a + 5.0, 2)
-    # string
     s = str(val or "示例")
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return "2026-11-11", "2026-11-18"
@@ -494,7 +488,6 @@ MOCK_BARGE_PIVOTS = [
 
 
 def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: random.Random) -> Dict[str, Any]:
-    """Deterministic schema-valid mock script generator across all 68 tools & 10 archetypes (CI/local test)."""
     arch = spec["archetype"]
     pt_name = spec["primary_tool"]
     hot_tools = list(spec["hot_tools"])
@@ -666,8 +659,6 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
 
 
 class VLLMGenerator:
-    """High-throughput local A100-80GB vLLM generator (`Qwen/Qwen2.5-32B-Instruct` or `Qwen/Qwen3-32B`)."""
-
     def __init__(self, model_name: str, gpu_mem_util: float = 0.90, max_model_len: int = 4096, tp: int = 1) -> None:
         from vllm import LLM, SamplingParams
 
@@ -712,8 +703,6 @@ class VLLMGenerator:
 
 
 class OpenAICompatGenerator:
-    """Async OpenAI-compatible client for local `vllm serve` / SGLang / Ollama server."""
-
     def __init__(self, model_name: str, api_base: str, api_key: str = "EMPTY", concurrency: int = 24) -> None:
         self.model_name = model_name
         self.api_base = api_base.rstrip("/")
@@ -773,11 +762,9 @@ def generate_split_scripts(
     max_retries: int = 3,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Generate, deterministically validate (Rules 1-5), and checkpoint scripts for one split."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
-    # Incremental resume: load already-validated scripts
     existing: List[Dict[str, Any]] = []
     if out_path.is_file():
         for line in out_path.read_text(encoding="utf-8").splitlines():
@@ -826,7 +813,6 @@ def generate_split_scripts(
                         next_retry.append(sp)
                         continue
 
-                    # Enforce canonical metadata fields from spec so LLM can't drift split/auth
                     cand.setdefault("archetype", sp["archetype"])
                     cand.setdefault("primary_tool", sp["primary_tool"])
                     cand.setdefault("hot_tools", sp["hot_tools"])
@@ -858,7 +844,6 @@ def generate_split_scripts(
 
             pending_specs = next_retry
 
-    # Hard check: NEVER silently lose coverage without reporting
     return {
         "split": split_label,
         "target": target_count,
@@ -878,7 +863,6 @@ def rewrite_scripts_on_policy(
     rewrite_model: str = "google/gemma-4-E2B-it",
     batch_size: int = 16,
 ) -> Dict[str, int]:
-    """Rewrite assistant `spoken` lines via untouched `google/gemma-4-E2B-it` and re-validate Rules 1-5."""
     if not jsonl_path.is_file():
         return {"total": 0, "rewritten_accepted": 0, "kept_original": 0}
 
@@ -908,8 +892,7 @@ def rewrite_scripts_on_policy(
 
     print(f"🎙️ On-policy rewriting {len(scripts)} scripts in `{jsonl_path.name}` via {rewrite_model} on {device}...", flush=True)
 
-    # Collect every non-empty assistant turn across scripts into a flat prompt queue
-    tasks: List[Tuple[int, int, str, int]] = []  # (script_idx, turn_idx, prompt, max_chars)
+    tasks: List[Tuple[int, int, str, int]] = []
     sys_p = (
         "你是自然亲切的中文全双工语音助手。请把给定的参考回复改写成你自己的自然日常口语表达，"
         "保持原意完全一致，严禁Markdown符号、星号或括号解释，只输出改写后的一句口语。"
@@ -940,7 +923,6 @@ def rewrite_scripts_on_policy(
                 continue
 
             if act is not None:
-                # Filler turn before tool result arrives -> strictly forbid inventing numbers/codes
                 constraint = "用4到12个字自然口语承接（如“稍等我看看”“来我帮你核实下”），绝不能编造任何具体数字或结果。"
                 max_c = 16
                 user_ctx = f"用户刚说：{last_user}\n原过渡句：{orig_spoken}\n要求：{constraint}"

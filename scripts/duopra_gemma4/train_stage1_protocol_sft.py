@@ -212,19 +212,17 @@ def encode_session_for_sft(
     kl_mask_t = build_public_spoken_kl_mask(labels_t, tids, include_speak_first=include_speak_first)
     f_out = audio_fe(windows[:used_units], sampling_rate=SR_16K, return_tensors="pt")
     return {
-        "input_ids": torch.tensor(input_ids, dtype=torch.long),      # [L]
-        "labels": labels_t,                                          # [L]
-        "kl_mask": kl_mask_t,                                        # [L]
-        "input_features": f_out["input_features"],                   # [used_units, 147, 128]
-        "input_features_mask": f_out["input_features_mask"],         # [used_units, 147]
+        "input_ids": torch.tensor(input_ids, dtype=torch.long),
+        "labels": labels_t,
+        "kl_mask": kl_mask_t,
+        "input_features": f_out["input_features"],
+        "input_features_mask": f_out["input_features_mask"],
         "mode_positions": mode_positions,
         "used_units": used_units,
     }
 
 
 class DuopraSFTDataset(Dataset):
-    """Async multi-worker Dataset pre-slicing WAVs and computing 1.48s mel spectrograms on CPU."""
-
     def __init__(
         self,
         rows: List[Dict[str, Any]],
@@ -349,44 +347,6 @@ def compute_selected_sft_loss(
             kl_val = float(kl.detach().item())
 
     return total_loss, float(ce_loss.detach().item()), kl_val
-
-
-def compute_duopra_sft_loss(
-    logits: torch.Tensor,
-    labels: torch.Tensor,
-    tids: DuopraTokenIds,
-    ref_logits: Optional[torch.Tensor],
-    kl_beta: float,
-    protocol_weight: float = 2.5,
-    kl_mask: Optional[torch.Tensor] = None,
-    *,
-    include_speak_first: bool = False,
-) -> Tuple[torch.Tensor, float, float]:
-    """Backward-compatible wrapper over `compute_selected_sft_loss` for full `[B, L, V]` logits."""
-    shift_labels = labels[:, 1:]
-    valid_mask = shift_labels != IGNORE_INDEX
-    if not bool(valid_mask.any()):
-        return logits.sum() * 0.0, 0.0, 0.0
-    if kl_mask is None:
-        kl_rows = [
-            build_public_spoken_kl_mask(labels[row_i], tids, include_speak_first=include_speak_first)
-            for row_i in range(labels.shape[0])
-        ]
-        kl_mask = torch.stack(kl_rows, dim=0)
-    flat_logits = logits[:, :-1, :][valid_mask]
-    flat_labels = shift_labels[valid_mask]
-    flat_kl_mask = kl_mask[:, 1:][valid_mask]
-    ref_flat = ref_logits[:, :-1, :][valid_mask] if ref_logits is not None else None
-    return compute_selected_sft_loss(
-        flat_logits,
-        flat_labels,
-        tids,
-        ref_flat,
-        kl_beta,
-        protocol_weight,
-        flat_kl_mask=flat_kl_mask,
-        include_speak_first=include_speak_first,
-    )
 
 
 def install_protocol_row_mask_hook(model, control_ids: List[int]) -> torch.nn.Parameter:
@@ -519,7 +479,6 @@ def evaluate_valid_id(
 
         flat_preds = flat_logits.argmax(dim=-1).cpu()
         flat_lbl_cpu = flat_lbl.cpu()
-        # Map flat predictions back to `(row_i, pos - 1)` cleanly via cumsum index
         vm_cpu = valid_mask.cpu()
         idx_map = torch.full_like(vm_cpu, -1, dtype=torch.long)
         idx_map[vm_cpu] = torch.arange(len(flat_preds), dtype=torch.long)
@@ -784,7 +743,6 @@ def main() -> None:
             flat_lbl = shift_lbl[valid_mask]
             flat_kl_mask = batch["kl_mask"].to(device, non_blocking=True)[:, 1:][valid_mask]
 
-            # Valid-only `lm_head`: computes 262k-vocab projection ONLY on ~6% valid reply tokens (~20GB VRAM saved!)
             ref_flat_logits = None
             if args.kl_beta > 0.0:
                 with reference_forward_context(model, emb_w, orig_ctrl_rows):

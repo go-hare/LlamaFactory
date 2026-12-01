@@ -119,10 +119,7 @@ DEFAULT_BARGEIN_PHRASES = [
 ]
 
 
-# 60 distinct multi-turn Chinese spoken trajectories across all 6 everyday categories (>= 48 required),
-# plus slot templates for combinatorial expansion into thousands of unique natural spoken conversations.
 BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
-    # --- (a) greetings_and_mic_check (10 trajectories) ---
     {
         "category": "greetings_and_mic_check",
         "turns": [
@@ -194,7 +191,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
             {"user": "行，那我就不用刻意放慢了。", "assistant": "对呀，怎么自然怎么来。"},
         ],
     },
-    # --- (b) casual_daily_banter (10 trajectories) ---
     {
         "category": "casual_daily_banter",
         "turns": [
@@ -266,7 +262,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
             {"user": "顺手买了一把新鲜小葱和一块老豆腐。", "assistant": "回去做个小葱拌豆腐或者煎豆腐炖汤，简单又鲜美。"},
         ],
     },
-    # --- (c) tired_stressed_empathy (10 trajectories) ---
     {
         "category": "tired_stressed_empathy",
         "turns": [
@@ -338,7 +333,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
             {"user": "哈哈说得对，先去洗个热水澡看集剧。", "assistant": "这就对啦，痛痛快快享受今晚的放松时光。"},
         ],
     },
-    # --- (d) followup_curiosity (10 trajectories) ---
     {
         "category": "followup_curiosity",
         "turns": [
@@ -410,7 +404,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
             {"user": "那淡水鱼要是放进海里岂不是一下就脱水了？", "assistant": "没错，渗透压反过来会把淡水鱼体内的水分吸走，只有三文鱼这类洄游鱼能切换模式。"},
         ],
     },
-    # --- (e) mid_chat_self_correction (10 trajectories) ---
     {
         "category": "mid_chat_self_correction",
         "turns": [
@@ -531,7 +524,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
             {"user": "水下吐气要用鼻子还是嘴巴呀？", "assistant": "用鼻子均匀持续吐泡泡，转头出水的瞬间嘴巴张开自然就能吸满气。"},
         ],
     },
-    # --- (f) practical_life_tips (10 trajectories) ---
     {
         "category": "practical_life_tips",
         "turns": [
@@ -604,7 +596,6 @@ BASE_DAILY_CHAT_TRAJECTORIES: List[Dict[str, Any]] = [
     },
 ]
 
-# Parameterized multi-turn templates for generating hundreds/thousands of unique natural spoken sessions
 _PARAM_SLOTS = {
     "drinks": ["热拿铁", "桂花乌龙", "冰美式", "柠檬红茶", "热豆浆", "茉莉奶绿", "陈皮白茶", "热可可"],
     "dishes": ["西红柿炖牛腩", "清蒸鲈鱼", "蒜蓉油麦菜", "冬瓜排骨汤", "葱油拌面", "土豆烧鸡块", "菌菇豆腐汤", "虾仁滑蛋"],
@@ -639,7 +630,6 @@ def synth_broadband_speech_proxy(seed_text: str, dur_sec: float, target_rms: flo
     b1, a1 = butter(2, [175.0 / nyq, 3650.0 / nyq], btype="bandpass")
     shaped = lfilter(b1, a1, voiced + unvoiced).astype(np.float32)
 
-    # Time-varying syllabic amplitude modulation so first/second half spectra & envelope differ cleanly
     syl_rate = 3.6 + float((h % 17)) * 0.09
     syl_env = 0.32 + 0.68 * (np.sin(2.0 * np.pi * syl_rate * t + p1) ** 2)
     shaped = (shaped * syl_env.astype(np.float32)).astype(np.float32)
@@ -677,7 +667,6 @@ def _clean_smoothconv_text(text: str) -> str:
 
 
 def _split_text_evenly_across_units(text: str, n_units: int) -> List[str]:
-    """Distribute cleaned Chinese text across `n_units` 1s slots enforcing >= 3 chars per chunk."""
     s = text.strip()
     if not s:
         return []
@@ -702,7 +691,6 @@ def _split_text_evenly_across_units(text: str, n_units: int) -> List[str]:
 
 
 def _load_local_or_hub_gemma4(base_model: str):
-    """Load untouched `google/gemma-4-E2B-it` cleanly (trying local cache first to avoid flaky network)."""
     from transformers import AutoTokenizer
     from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 
@@ -887,7 +875,6 @@ def ingest_smoothconv(
             print(f"   ⚠️ Skipping {json_repo_p}: {e}", flush=True)
             continue
 
-        # 1) Harvest real acoustic bank (backchannels, <噪声>, clean speaker refs)
         for seg in insts:
             ch = int(seg.get("channelIndex", 0))
             if ch not in (0, 1):
@@ -928,13 +915,11 @@ def ingest_smoothconv(
                         "speaker": f"sc_{fi}_{attr.get('speaker', ch)}",
                     })
 
-        # 2) Slice clean complete-turn 14s full-duplex windows (ch0 = user audio, ch1 = assistant targets)
         total_sec = int(min(len(ch0), len(ch1)) // SR_16K)
         all_ch1_speech = [
             seg for seg in insts
             if int(seg.get("channelIndex", -1)) == 1 and "<噪声>" not in str(seg.get("text") or "")
         ]
-        # Keep strictly `turn == "complete"` non-backchannel ch1 utterances (>= 6 chars)
         ch1_segs = []
         for seg in all_ch1_speech:
             if (seg.get("attributes") or {}).get("turn") != "complete":
@@ -981,7 +966,6 @@ def ingest_smoothconv(
             if w0 < next_free_w0:
                 continue
             w1 = w0 + win_sec
-            # Skip candidate windows whose left edge w0 cuts across any active ch0 or ch1 segment
             if any(float(sg.get("start", 0.0)) < float(w0) < float(sg.get("end", 0.0)) for sg in all_boundary_segs):
                 continue
             asst_in_win = [u for u in range(w0, w1) if u in unit_asst]
@@ -1007,7 +991,6 @@ def ingest_smoothconv(
                 if u in unit_asst:
                     txt, is_end = unit_asst[u]
                     next_is_asst = (u + 1 < w1) and ((u + 1) in unit_asst)
-                    # Enforce strict turn closure whenever u+1 is NOT in unit_asst (never dangling T_CHUNK!)
                     eos_tok = T_TURN if (is_end or not next_is_asst) else T_CHUNK
                     units.append({"obs": "", "target": f"{T_SPEAK}{txt}{eos_tok}{U_END}"})
                 else:
@@ -1101,7 +1084,6 @@ def ingest_semantic_vad_phrases(out_dir: Path, *, offline_mock: bool = False) ->
 
 
 def _self_distill_gemma4(questions: List[str], base_model: str, batch_size: int = 16) -> Dict[str, str]:
-    """Generate concise spoken Chinese replies from untouched `google/gemma-4-E2B-it` (`max_chars=56`)."""
     if not questions:
         return {}
     tok, model, device = _load_local_or_hub_gemma4(base_model)
@@ -1138,7 +1120,6 @@ def _self_distill_gemma4(questions: List[str], base_model: str, batch_size: int 
 
 
 def _polish_with_local_teacher(questions: List[str], teacher_model: str, gpu_mem_util: float = 0.88) -> Dict[str, str]:
-    """Generate crisp spoken Chinese replies using local 32B teacher via vLLM (`max_chars=56`)."""
     from vllm import LLM, SamplingParams
 
     low = teacher_model.lower()
@@ -1283,7 +1264,7 @@ def ingest_real_spoken_qa(
             sd = _self_distill_gemma4(missing, base_model, batch_size=distill_batch_size)
             for q, a in sd.items():
                 cache[q] = {"answer": a, "source": "gemma4_self_distill"}
-        else:  # hybrid
+        else:
             rng.shuffle(missing)
             mid = len(missing) // 2
             sd_qs, tc_qs = missing[:mid], missing[mid:]
@@ -1314,7 +1295,6 @@ def ingest_real_spoken_qa(
 
 
 def _expand_daily_chat_trajectories(target_count: int, rng: random.Random) -> List[Dict[str, Any]]:
-    """Expand the 60 seed trajectories + parameterized slot templates into `target_count` unique chats."""
     pool: List[Dict[str, Any]] = []
     seen_keys: set[str] = set()
 
@@ -1338,7 +1318,6 @@ def _expand_daily_chat_trajectories(target_count: int, rng: random.Random) -> Li
     for item in BASE_DAILY_CHAT_TRAJECTORIES:
         _add(item["category"], item["turns"])
 
-    # Parameterized variations across all 6 everyday categories
     greetings_open = ["喂你好，现在能听见吗？", "哈喽在不在，麦的声音正常吗？", "嗨听得到我说话不？", "喂喂，测试下声音清楚吗？"]
     greetings_fup = [
         ("我在客厅沙发上坐着聊呢。", "客厅收音很清晰，你就舒服靠着说吧。"),
@@ -1438,7 +1417,6 @@ def _distill_multi_turn_gemma4(
     batch_size: int = 16,
     cache_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """In-context multi-turn self-distillation using untouched `google/gemma-4-E2B-it` (`max_chars=52`)."""
     cache: Dict[str, List[str]] = {}
     if cache_path is not None and cache_path.is_file():
         try:

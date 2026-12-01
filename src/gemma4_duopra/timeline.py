@@ -146,7 +146,7 @@ def synthesize_room_rir(
     rir = np.zeros(rir_len, dtype=np.float32)
     rir[0] = 1.0
 
-    decay_rate = 6.907755 / rt60_c  # -60 dB at t = rt60
+    decay_rate = math.log(1000.0) / rt60_c
     early_lo = max(1, int(round(0.008 * sr)))
     early_hi = min(rir_len - 1, max(early_lo + 1, int(round(0.045 * sr))))
     n_early = r.randint(5, 8)
@@ -307,7 +307,6 @@ def _split_timeline_spoken_chunks(
     max_chars_per_sec: int = 16,
     first_chunk_max_chars: Optional[int] = None,
 ) -> List[str]:
-    """Split sanitized Chinese spoken text into natural ~1.0s chunks (`<= 22` chars)."""
     clean = sanitize_spoken_text(text)
     if not clean:
         return []
@@ -425,7 +424,6 @@ def _build_continuous_ambient_bed(
 
 
 def _synthesize_soft_transient(rng: random.Random, ambient_rms: float) -> np.ndarray:
-    """Synthesize a soft non-speech room transient (desk tap, paper rustle, mic puff)."""
     dur_s = rng.uniform(0.025, 0.085)
     n = max(160, int(round(dur_s * SR_16K)))
     np_rng = np.random.RandomState(rng.randint(0, 2**31 - 1))
@@ -449,7 +447,6 @@ def _synthesize_echo_proxy(
     profile: AcousticProfile,
     rng: random.Random,
 ) -> np.ndarray:
-    """Synthesize attenuated reverberant assistant speaker bleed prior to barge-in cutoff."""
     n = max(320, int(round(duration_sec * SR_16K)))
     np_rng = np.random.RandomState(rng.randint(0, 2**31 - 1))
     exc = np_rng.randn(n).astype(np.float32)
@@ -596,7 +593,6 @@ def compile_continuous_session(
                 if hu not in hesitation_units:
                     hesitation_units.append(hu)
 
-            # Flush all units strictly prior to u_w2_end as <|listen|> so pause never emits <|speak|>
             _flush_listen_until(u_w2_end)
             cursor_sec = t2_end
             last_user_end_sec = t2_end

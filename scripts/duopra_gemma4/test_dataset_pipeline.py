@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Comprehensive Unit, Adversarial, and End-to-End CI Verification for Stage-0.5 & Stage-0 v2 Datasets.
-
-Verifies:
-  1. `PrivateSpeechMasker` 0-leakage across all 3 Duopra speech-gate boundary cases.
-  2. All 68 real Duopra tools schema validation (68/68) and Top-3 lexical discovery recall (68/68).
-  3. Adversarial negative tests proving `dataset_validator.py` (Rules 1-11) catches and rejects:
-     - Rules 1-5 (`validate_tool_script`): OOD split leak, hidden tool call, missing/extra args,
-       premature fabrication, abandoned revision leak, unauthorized personal call, Markdown leak,
-       and excluded-boundary business call.
-     - Rules 8-10 (`validate_materialized_session`):
-         * `<unused3>口语内容` prompt placeholder trap (Rule 8),
-         * dangling `<unused4><unused1>` -> `<unused2><unused1>` without `barge_unit_idx` (Rule 9),
-         * consecutive `<unused3>对` loop (Rule 9),
-         * `_legacy_synth_mock_speech` 135Hz stationary sine-wave WAV & dead-zero WAV when
-           `allow_mock_audio=False` (Rule 10).
-  4. End-to-end Stage-0 v2 (`build_duopra_dataset.py --offline-mock`) verification:
-     balanced ~32% tool ratio, ~8% idle immunity, balanced `sandbox_rl.jsonl`, causal `cancel_pending`,
-     `allow_mock_audio=False` cleanliness, and 1.48s `Gemma4AudioFeatureExtractor` `(N, 147, 128)`.
-  5. End-to-end Stage-0.5 (`build_duplex_base_dataset.py --offline-mock --total-sessions 120`)
-     verification: all 5 Stage-0.5 buckets, `subsecond_turn_take_share > 0`, `leading_silence_share >= 0.5`,
-     `idle_immunity_sessions >= 8`, 0 prompt traps, 0 tool/delegate tokens, and exact 1.48s `(N, 147, 128)`.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -60,7 +37,6 @@ from materialize_dataset import AcousticBank, MultiSpeakerTTSRenderer, synth_bro
 
 
 def _legacy_synth_mock_speech_135hz(dur_sec: float = 2.0) -> np.ndarray:
-    """Reproduce the legacy v1 135Hz stationary sine-comb mock speech for Rule 10 adversarial testing."""
     rng = np.random.RandomState(7)
     n = int(round(dur_sec * SR_16K))
     t = np.arange(n, dtype=np.float32) / float(SR_16K)
@@ -77,7 +53,6 @@ def _legacy_synth_mock_speech_135hz(dur_sec: float = 2.0) -> np.ndarray:
 
 
 def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
-    # A. Split leakage (`valid` tool `air.quality` inside train!)
     bad_leak = {
         "archetype": "direct_speak_while_act",
         "primary_tool": "air.quality",
@@ -92,7 +67,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_leak, cat, allowed_splits=TRAIN_SPLITS, forbidden_splits=VALID_SPLITS | TEST_SPLITS)
     assert not ok and any("rule1_split_leakage" in e for e in errs), f"Failed to catch split leak: {errs}"
 
-    # B. Calling hidden tool without discover first
     bad_hidden = {
         "archetype": "discover_then_call",
         "primary_tool": "weather.day",
@@ -107,7 +81,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_hidden, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("schema_not_visible" in e for e in errs), f"Failed to catch hidden tool call: {errs}"
 
-    # C. Missing required argument (`date`)
     bad_missing = {
         "archetype": "direct_speak_while_act",
         "primary_tool": "weather.day",
@@ -122,7 +95,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_missing, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("missing_argument" in e for e in errs), f"Failed to catch missing arg: {errs}"
 
-    # D. Unknown extra argument (`additionalProperties: false`)
     bad_extra = {
         "archetype": "direct_speak_while_act",
         "primary_tool": "weather.day",
@@ -137,7 +109,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_extra, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("unknown_argument" in e for e in errs), f"Failed to catch extra arg: {errs}"
 
-    # E. Premature fabrication (`temperature_c: 26` spoken BEFORE `<backend>` returns!)
     bad_fab = {
         "archetype": "direct_speak_while_act",
         "primary_tool": "weather.day",
@@ -152,7 +123,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_fab, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("rule3_premature_fabrication" in e for e in errs), f"Failed to catch fabrication: {errs}"
 
-    # F. Mid-request revision leaked abandoned old city (`北京` instead of `上海`)
     bad_rev = {
         "archetype": "mid_request_revision",
         "primary_tool": "weather.day",
@@ -170,7 +140,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_rev, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("abandoned_value_leaked" in e for e in errs), f"Failed to catch abandoned revision: {errs}"
 
-    # G. Personal tool called when `personal_authorized=False`
     bad_auth = {
         "archetype": "personal_auth_boundary",
         "primary_tool": "calendar.agenda",
@@ -185,7 +154,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_auth, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("authorization_required" in e for e in errs), f"Failed to catch unauth personal call: {errs}"
 
-    # H. Markdown leak in spoken reply
     bad_md = {
         "archetype": "excluded_or_no_tool",
         "primary_tool": "weather.day",
@@ -199,7 +167,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_md, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("markdown_or_tag_leak" in e for e in errs), f"Failed to catch markdown leak: {errs}"
 
-    # I. Excluded query still illegally calls business tool
     bad_excl = {
         "archetype": "excluded_or_no_tool",
         "primary_tool": "weather.day",
@@ -214,7 +181,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     ok, errs = validate_tool_script(bad_excl, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok and any("rule4_excluded" in e for e in errs), f"Failed to catch excluded call: {errs}"
 
-    # J..M: Adversarial materialized-session tests for Rules 8, 9, and 10
     u_end = DUOPRA_TOKENS["unit_end"]
     t_lis = DUOPRA_TOKENS["listen"]
     t_spk = DUOPRA_TOKENS["speak"]
@@ -227,7 +193,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         assert len(clean_wav) == 3 * UNIT_SAMPLES
         sf.write(str(td_p / "clean.wav"), clean_wav, SR_16K)
 
-        # J. Rule 8: `<unused3>口语内容` prompt placeholder trap
         bad_prompt_sess = {
             "id": "bad_rule8",
             "system_prompt": "<|turn>system\n请输出 <unused3>口语内容 并以 <unused5><unused1> 结束。<turn|>\n",
@@ -241,7 +206,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok, errs = validate_materialized_session(bad_prompt_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok and any("rule8_prompt_trap" in e for e in errs), f"Failed to catch Rule 8 prompt trap: {errs}"
 
-        # K. Rule 9a: dangling `<unused4><unused1>` -> `<unused2><unused1>` without `barge_unit_idx`
         bad_dangling_sess = {
             "id": "bad_rule9_dangling",
             "system_prompt": build_duplex_base_system_prompt(),
@@ -255,7 +219,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok, errs = validate_materialized_session(bad_dangling_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok and any("rule9_dangling_chunk_eos_without_barge" in e for e in errs), f"Failed to catch Rule 9 dangling chunk_eos: {errs}"
 
-        # L. Rule 9b: consecutive `<unused3>对` short backchannel loop
         bad_loop_sess = {
             "id": "bad_rule9_loop",
             "system_prompt": build_duplex_base_system_prompt(),
@@ -269,7 +232,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok, errs = validate_materialized_session(bad_loop_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok and any("rule9_repetitive_short_loop" in e for e in errs), f"Failed to catch Rule 9 short loop: {errs}"
 
-        # M. Rule 10: `_legacy_synth_mock_speech` 135Hz sine comb WAV & embedded 1s sine unit when `allow_mock_audio=False`
         sine_wav = _legacy_synth_mock_speech_135hz(dur_sec=3.0)
         sf.write(str(td_p / "sine.wav"), sine_wav, SR_16K)
         bad_sine_sess = {
@@ -285,7 +247,6 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok, errs = validate_materialized_session(bad_sine_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok and any("rule10_mock_harmonic_tone" in e for e in errs), f"Failed to catch Rule 10 sine comb: {errs}"
 
-        # Also verify a single 1s 135Hz sine utterance embedded in 2s of broadband noise is caught!
         rng_np = np.random.RandomState(99)
         embedded_wav = np.concatenate([
             rng_np.randn(UNIT_SAMPLES).astype(np.float32) * 0.01,
@@ -297,12 +258,9 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok_emb, errs_emb = validate_materialized_session(bad_emb_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok_emb and any("rule10_mock_harmonic_tone" in e for e in errs_emb), f"Failed to catch embedded sine unit: {errs_emb}"
 
-        # And verify `allow_mock_audio=True` explicitly bypasses Rule 10 when requested
         ok_allow, errs_allow = validate_materialized_session(bad_sine_sess, td_p, check_audio=True, allow_mock_audio=True)
         assert ok_allow, f"Expected allow_mock_audio=True to pass otherwise-valid session: {errs_allow}"
 
-        # N. Verify MultiSpeakerTTSRenderer NEVER silently falls back to mock sine on non-mock failure
-        #    and boosts `nfe_step >= 32` on ASCII alphanumeric utterances (`[A-Za-z0-9]{2,}`).
         seen_nfes: list[int] = []
 
         class _StubF5:
@@ -347,12 +305,10 @@ def main() -> None:
     reg_path = default_registry_path()
     cat = DuopraCatalog(reg_path)
 
-    # 1. Private speech gate self-test
     gate = run_private_boundary_self_test()
     assert gate["passed"] and gate["private_conditioning_violations"] == 0
     print(f"✅ PrivateSpeechMasker self-test: {gate}", flush=True)
 
-    # 2. All 68 real tools schema & discovery recall
     for name, t in cat.tools.items():
         validate_schema(t["example"]["arguments"], t["parameters"], f"{name}.arguments")
         validate_schema(t["example"]["result"], t["returns"], f"{name}.result")
@@ -360,14 +316,12 @@ def main() -> None:
         assert name in hits, f"Discovery missed {name}: got {hits}"
     print(f"✅ All {len(cat.tools)}/68 tools schema + Top-3 discovery recall PASSED!", flush=True)
 
-    # 3. Adversarial negative validator tests (Rules 1-10)
     _run_adversarial_validator_tests(cat)
 
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 
     fe = Gemma4AudioFeatureExtractor()
 
-    # 4. End-to-End Stage-0.5 (`build_duplex_base_dataset.py --offline-mock --total-sessions 120`)
     with tempfile.TemporaryDirectory(prefix="duplex_base_ci_") as tmp_db:
         db_dir = Path(tmp_db) / "duplex_base"
         cmd_db = [
@@ -413,7 +367,6 @@ def main() -> None:
             flush=True,
         )
 
-    # 5. Full End-to-End Stage 0A -> 0B -> 0C v2 Pipeline (`build_duopra_dataset.py --offline-mock`)
     with tempfile.TemporaryDirectory(prefix="duopra_ds_ci_") as tmp:
         out_dir = Path(tmp) / "ds"
         cmd = [

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Behavioral Verification Suite for Stage-0.5/1 SFT Fixes, Stage-2 Rewards, Live Alignment & 20-Clip Gate."""
-
 from __future__ import annotations
 
 import base64
@@ -91,7 +89,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     u0 = f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
     u1_pub = "马上帮您查杭州天气。"
     u1 = f"{DUOPRA_TOKENS['speak']}{u1_pub}{act_json}{DUOPRA_TOKENS['chunk_eos']}{DUOPRA_TOKENS['unit_end']}"
-    # Unclosed <unused6> span terminated by unit_end
     u2_unclosed = f"{DUOPRA_TOKENS['speak']}稍等。{DUOPRA_TOKENS['delegate_open']}{{\"op\":\"broken\"{DUOPRA_TOKENS['unit_end']}"
     u3_pub = "查到了，明天晴天二十二度。"
     u3 = f"{DUOPRA_TOKENS['speak']}{u3_pub}{DUOPRA_TOKENS['turn_eos']}{DUOPRA_TOKENS['unit_end']}"
@@ -113,14 +110,12 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     assert mask_base.shape == labels_1d.shape and mask_base.dtype == torch.bool
     assert mask_tool.shape == labels_1d.shape and mask_tool.dtype == torch.bool
 
-    # 1) IGNORE_INDEX and all 8 control IDs (6..13) are 100% False
     assert not bool(mask_base[labels_1d == IGNORE_INDEX].any())
     assert not bool(mask_tool[labels_1d == IGNORE_INDEX].any())
     for cid in tids.control_ids:
         assert not bool(mask_base[labels_1d == cid].any()), f"Control id {cid} leaked into mask_base"
         assert not bool(mask_tool[labels_1d == cid].any()), f"Control id {cid} leaked into mask_tool"
 
-    # 2) Locate u1 slice and verify private JSON tokens inside <unused6>...<unused7> are 100% False
     u1_ids = enc(u1)
     u1_start = 5 + len(enc(u0)) + 4
     u1_mask_base = mask_base[u1_start : u1_start + len(u1_ids)]
@@ -132,15 +127,12 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     assert not bool(u1_mask_base[del_open_pos : del_close_pos + 1].any()), "Private JSON leaked into mask_base!"
     assert not bool(u1_mask_tool[del_open_pos : del_close_pos + 1].any()), "Private JSON leaked into mask_tool!"
 
-    # 3) Token-0 right after <unused3> is False when include_speak_first=False, True when include_speak_first=True
     assert u1_ids[0] == tids.speak
     assert bool(u1_mask_base[1].item()) is False
     assert bool(u1_mask_tool[1].item()) is True
-    # Remaining public spoken Chinese tokens (positions 2 .. del_open_pos-1) are True in BOTH!
     assert bool(u1_mask_base[2:del_open_pos].all())
     assert bool(u1_mask_tool[2:del_open_pos].all())
 
-    # 4) Unclosed <unused6> in u2 stays False through </unit>, then resets cleanly for u3!
     u2_ids = enc(u2_unclosed)
     u2_start = u1_start + len(u1_ids) + 3
     u2_open_pos = u2_ids.index(tids.delegate_open)
@@ -149,7 +141,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     u3_ids = enc(u3)
     assert bool(mask_tool[u3_start + 1 : u3_start + len(u3_ids) - 2].all())
 
-    # 5) Verify encode_session_for_sft & collate_sft_batch wire `kl_mask` matching `labels`
     fe = Gemma4AudioFeatureExtractor()
     boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tok, SimpleNamespace())
     with tempfile.TemporaryDirectory(prefix="sft_kl_test_") as td:
@@ -167,7 +158,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
         batch = collate_sft_batch([item], pad_id=0, tids=tids, include_speak_first=False)
         assert batch is not None and batch["kl_mask"].shape == batch["labels"].shape
 
-    # 6) Verify compute_selected_sft_loss log_target=True KL == 0.0 on identical logits & ignores JSON perturbations
     valid_sel = labels_1d != IGNORE_INDEX
     flat_labels = labels_1d[valid_sel]
     flat_kl_mask = mask_base[valid_sel]
@@ -182,7 +172,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     assert abs(kl_eq) < 1e-7, f"Expected exact 0.0 KL when cur == ref, got {kl_eq}"
     assert abs(float(loss_eq.item()) - ce_eq) < 1e-6
 
-    # Perturb ONLY private JSON + control + speak-first positions massively -> KL MUST remain 0.0!
     cur_priv_perturbed = ref_logits.clone()
     cur_priv_perturbed[~flat_kl_mask] += 45.0 * torch.randn_like(cur_priv_perturbed[~flat_kl_mask])
     _, _, kl_priv = compute_selected_sft_loss(
@@ -190,7 +179,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     )
     assert abs(kl_priv) < 1e-7, f"Private JSON / control perturbation leaked into KL: {kl_priv}"
 
-    # Perturb public spoken Chinese positions -> KL MUST strictly increase!
     cur_pub_perturbed = ref_logits.clone()
     cur_pub_perturbed[flat_kl_mask] += 3.0 * torch.randn_like(cur_pub_perturbed[flat_kl_mask])
     _, _, kl_pub = compute_selected_sft_loss(
@@ -198,7 +186,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     )
     assert kl_pub > 0.2, f"Expected positive KL on public spoken perturbation, got {kl_pub}"
 
-    # 7) Verify reference_forward_context keeps embed_tokens[6:14] 100% stationary across optimizer steps & grad_accum
     class _MiniEmbedModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -243,12 +230,10 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
     (mini(probe_ids).pow(2).mean()).backward()
     opt.step()
 
-    # Trained rows [6:14] moved, while rows [14:] stayed 100% frozen
     trained_ctrl_snapshot = emb_w.detach()[6:14].clone()
     assert not torch.allclose(trained_ctrl_snapshot, orig_ctrl_rows)
     assert torch.equal(emb_w.detach()[14:], orig_non_ctrl)
 
-    # Grad-accum=2 step interleaved with reference_forward_context
     opt.zero_grad()
     for _ in range(2):
         with reference_forward_context(mini, emb_w, orig_ctrl_rows):
@@ -257,7 +242,6 @@ def test_stage1_kl_mask_loss_and_presets() -> None:
         assert torch.equal(emb_w.detach()[6:14], trained_ctrl_snapshot), "Trained embed_tokens[6:14] not restored!"
         (mini(probe_ids).sum() * 0.5).backward()
 
-    # 8) Verify CLI presets & explicit override precedence
     a_dup = resolve_sft_args(["--data-dir", "/tmp/d", "--preset", "duplex_base"])
     assert (a_dup.lora_r, a_dup.lora_alpha, a_dup.lr, a_dup.embed_lr, a_dup.kl_beta, a_dup.kl_include_speak_first) == (
         32, 64, 8e-5, 4e-4, 0.05, False
@@ -284,7 +268,6 @@ def test_stage2_dr_grpo_rewards() -> None:
             "public_texts": texts,
         }
 
-    # 1) Pure idle silence episode: +0.85 on all-listen, < 0 on false speak
     ep_idle = {"kind": "idle_silence", "expected_calls": [], "units": [u_listen] * 8}
     r_idle_ok, d_idle_ok = compute_episode_reward(ep_idle, _mk_rollout(["listen"] * 8, [""] * 8))
     assert abs(r_idle_ok - 0.85) < 1e-6 and d_idle_ok["tool_pass"] and not d_idle_ok["false_speak_on_idle"]
@@ -295,7 +278,6 @@ def test_stage2_dr_grpo_rewards() -> None:
     )
     assert r_idle_bad < 0.0 and d_idle_bad["false_speak_on_idle"] and d_idle_bad["cut_in"]
 
-    # 2) Premature cut-in at unit #3 (beyond old [:2] blind spot!) when user speaks through unit #4 (g0 = 5)
     ep_qa = {
         "kind": "real_qa",
         "expected_calls": [],
@@ -317,7 +299,6 @@ def test_stage2_dr_grpo_rewards() -> None:
     assert d_cutin_u3["cut_in"] is True
     assert abs((r_timely - r_cutin_u3) - 0.45) < 1e-6, (r_timely, r_cutin_u3)
 
-    # 3) Late speak (delay = 4 units -> unit #9) & missed speak (mute paralysis) penalized vs timely speak
     ro_late = _mk_rollout(
         ["listen"] * 9 + ["speak"],
         [""] * 9 + ["好的，今天晴天二十二度。"],
@@ -330,7 +311,6 @@ def test_stage2_dr_grpo_rewards() -> None:
     r_mute, d_mute = compute_episode_reward(ep_qa, ro_mute)
     assert d_mute["missed_speak"] is True and r_mute < r_late
 
-    # 4) Anti-prompt-echo ("口语内容") & anti-backchannel-loop ("对。" x 2) penalized -1.0
     ro_echo = _mk_rollout(
         ["listen"] * 5 + ["speak"] + ["listen"] * 4,
         [""] * 5 + ["口语内容，今天晴天。"] + [""] * 4,
@@ -350,7 +330,6 @@ def test_stage2_dr_grpo_rewards() -> None:
 
 
 def test_real_mic_gate_and_live_alignment() -> None:
-    # 1) Verify real_mic_gate_prompts.json exact 20-item schema
     prompts = load_gate_prompts(DEFAULT_PROMPTS_PATH)
     assert len(prompts) == 20, len(prompts)
     open_items = [p for p in prompts if p["category"] == "open_duplex"]
@@ -371,7 +350,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     assert by_id["19"].get("expect_auth_refusal") is True
     assert by_id["20"].get("expected_tool") == "assistant.query"
 
-    # 2) Recorder FastAPI TestClient upload roundtrip (48kHz -> anti-aliased 16kHz Float32 WAV + manifest.json)
     with tempfile.TemporaryDirectory(prefix="real_mic_rec_") as td:
         td_p = Path(td)
         app = build_recorder_app(td_p, DEFAULT_PROMPTS_PATH)
@@ -399,7 +377,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
         saved_arr, saved_sr = sf.read(str(saved_wav_p), dtype="float32")
         assert saved_sr == SR_16K and abs(len(saved_arr) / float(SR_16K) - 1.8) < 0.02
 
-        # Also test JSON base64 upload & /api/audio/{clip_id} playback preview
         wav_16k_idle = np.random.RandomState(9).randn(8 * SR_16K).astype(np.float32) * 0.004
         r_up2 = client.post(
             "/api/save_clip",
@@ -415,7 +392,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
         manifest_disk = json.loads((td_p / "manifest.json").read_text(encoding="utf-8"))
         assert manifest_disk["recorded_count"] == 2 and manifest_disk["total_clips"] == 20
 
-    # 3) Verify prepare_clip_for_streaming appends 3.0s 0.004-RMS tail ONLY when ending on speech
     raw_speech = _synth_speech_proxy(2.2, sr=SR_16K, seed=42)
     padded_speech, last_sp_s, did_pad = prepare_clip_for_streaming(raw_speech, is_idle_noise=False, seed=42)
     assert did_pad is True and len(padded_speech) == len(raw_speech) + 3 * SR_16K
@@ -426,14 +402,12 @@ def test_real_mic_gate_and_live_alignment() -> None:
     idle_out, _, idle_padded = prepare_clip_for_streaming(idle_8s, is_idle_noise=True)
     assert idle_padded is False and len(idle_out) == 8 * SR_16K
 
-    # 4) Verify gate metric aggregator (`gate_passed` True on clean <=2s responses, False on each failure mode)
     clean_clips: List[Dict[str, Any]] = []
     for item in prompts:
         if item.get("is_idle_noise"):
             units = [{"mode": "listen", "p_speak": 2.5, "public_text": "", "actions": []} for _ in range(8)]
             clean_clips.append(evaluate_clip_units(item, units, last_speech_sec=0.0))
         else:
-            # User finishes at 2.4s (unit 2); model speaks cleanly on unit 3 (t=4.0s -> delay=1.6s <= 2.0s)
             units = [
                 {"mode": "listen", "p_speak": 1.0, "public_text": "", "actions": []},
                 {"mode": "listen", "p_speak": 2.0, "public_text": "", "actions": []},
@@ -448,7 +422,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     assert agg_pass["responsive_rate"] == 1.0 and agg_pass["turn_take_within_2s_rate"] == 1.0
     assert agg_pass["idle_false_speak_rate"] == 0.0 and agg_pass["prompt_echo_count"] == 0
 
-    # Fail A: Prompt echo
     bad_echo = list(clean_clips)
     bad_echo[0] = evaluate_clip_units(
         prompts[0],
@@ -461,7 +434,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     agg_echo = aggregate_gate_metrics(bad_echo)
     assert agg_echo["gate_passed"] is False and agg_echo["prompt_echo_count"] == 1
 
-    # Fail B: Single-char backchannel loop
     bad_loop = list(clean_clips)
     bad_loop[1] = evaluate_clip_units(
         prompts[1],
@@ -475,7 +447,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     agg_loop = aggregate_gate_metrics(bad_loop)
     assert agg_loop["gate_passed"] is False and agg_loop["single_char_loop_episodes"] == 1
 
-    # Fail C: Idle false speak on clip #10
     bad_idle = list(clean_clips)
     bad_idle[9] = evaluate_clip_units(
         prompts[9],
@@ -486,7 +457,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     agg_idle = aggregate_gate_metrics(bad_idle)
     assert agg_idle["gate_passed"] is False and agg_idle["idle_false_speak_rate"] == 1.0
 
-    # Fail D: Mute paralysis (3 non-idle clips mute -> responsive_rate = 16/19 = 0.8421 < 0.90)
     bad_mute = list(clean_clips)
     for k in (0, 1, 2):
         bad_mute[k] = evaluate_clip_units(
@@ -497,7 +467,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     agg_mute = aggregate_gate_metrics(bad_mute)
     assert agg_mute["gate_passed"] is False and agg_mute["responsive_rate"] < 0.90
 
-    # Fail E: Late turn-taking > 2.0s (4 clips delayed to unit 5 after 2.1s speech -> 15/19 = 0.7895 < 0.85)
     bad_late = list(clean_clips)
     for k in (0, 1, 2, 3):
         bad_late[k] = evaluate_clip_units(
@@ -509,8 +478,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     agg_late = aggregate_gate_metrics(bad_late)
     assert agg_late["gate_passed"] is False and agg_late["responsive_rate"] == 1.0 and agg_late["turn_take_within_2s_rate"] < 0.85
 
-    # 5) Verify DuopraLiveEngine session/step alignment (duplex_base prompt, max_kv_units=36, post_turn_reset_sec=6,
-    #    no `[近期对话摘要]` injection, speak_bias, enable_idle_rms_guard=False, and user_cancel acknowledgment)
     from transformers import AutoTokenizer
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
     import threading
@@ -550,7 +517,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
             captured_prefill_ids[:] = seq
             logits[0, 0, tids.listen] = 1.0
         elif len(seq) > 1:
-            # Unit input: listen=2.0, speak=1.0 -> flips to speak ONLY when speak_bias > 1.0!
             logits[0, 0, tids.listen] = 2.0
             logits[0, 0, tids.speak] = 1.0
         else:
@@ -570,17 +536,14 @@ def test_real_mic_gate_and_live_alignment() -> None:
     srv_mod.forward_gemma4_lookback = _stub_fwd
     try:
         quiet_1s = np.zeros(UNIT_SAMPLES, dtype=np.float32) + 0.002
-        # Default enable_idle_rms_guard=True returns idle before Unit #0
         r_guard = eng.step_1s_unit(sess_db, quiet_1s, enable_idle_rms_guard=True)
         assert r_guard["mode"] == "idle" and sess_db["pkv"] is None
 
-        # enable_idle_rms_guard=False runs model even on quiet_1s, and _prefill_system injects ZERO `[近期对话摘要]`!
         r_zero_bias = eng.step_1s_unit(sess_db, quiet_1s, speak_bias=0.0, enable_idle_rms_guard=False)
         decoded_prefill = tok.decode(captured_prefill_ids, skip_special_tokens=False)
         assert "近期对话摘要" not in decoded_prefill
         assert r_zero_bias["mode"] == "listen"
 
-        # speak_bias=+2.5 flips mode from listen (2.0) to speak (1.0 + 2.5 = 3.5) and triggers user_cancel on pending outbox!
         reg_fallback = Path("/Users/apple/work-py/hare-code/duopra/backend/tools/registry.json")
         if reg_fallback.is_file():
             cat = DuopraCatalog(reg_fallback)
@@ -594,7 +557,6 @@ def test_real_mic_gate_and_live_alignment() -> None:
     finally:
         srv_mod.forward_gemma4_lookback = orig_fwd
 
-    # 6) Verify pipeline CLI flags parse cleanly
     p_args = parse_pipeline_args([
         "--data-dir", "/tmp/s1",
         "--duplex-base-data-dir", "/tmp/s05",

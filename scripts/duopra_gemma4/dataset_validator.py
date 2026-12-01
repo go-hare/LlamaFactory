@@ -98,7 +98,6 @@ def check_spoken_cleanliness(text: str, *, max_chars: int = 90, field_name: str 
 
 
 def _extract_salient_result_literals(result: Any, user_context_text: str) -> List[str]:
-    """Extract specific numbers / codes from a tool result that were NOT already said by the user."""
     literals: List[str] = []
     ctx = user_context_text or ""
 
@@ -114,7 +113,6 @@ def _extract_salient_result_literals(result: Any, user_context_text: str) -> Lis
         elif isinstance(v, bool):
             return
         elif isinstance(v, (int, float)):
-            # Only flag specific numbers >= 2 digits or decimals (avoid single digits like 1, 2)
             s_num = str(v)
             if (isinstance(v, float) and not v.is_integer()) or abs(v) >= 10:
                 if s_num not in ctx:
@@ -155,7 +153,6 @@ def validate_tool_script(
     if not isinstance(turns, list) or not turns:
         return False, ["empty_turns"]
 
-    # Rule 1: Strict Split Isolation across the entire script JSON
     raw_blob = json.dumps(script, ensure_ascii=False)
     for fname in forbidden_names:
         if fname in raw_blob:
@@ -174,7 +171,6 @@ def validate_tool_script(
         elif pt["split"] not in allowed_set:
             errs.append(f"rule1_primary_tool_split:{primary_tool}:{pt['split']}")
 
-    # Rule 2 & 3: Stateful causal replay through DuopraSandboxSession
     sess = DuopraSandboxSession(
         catalog,
         hot_tools=hot_tools,
@@ -241,14 +237,12 @@ def validate_tool_script(
                 errs.append(f"turn_{ti}:action_not_dict")
                 continue
 
-            # Rule 3: Check no premature fabrication of mock_result inside the SAME turn's spoken filler!
             if mock_res is not None and spoken:
                 lits = _extract_salient_result_literals(mock_res, " ".join(user_texts_so_far))
                 for lit in lits:
                     if lit in spoken:
                         errs.append(f"rule3_premature_fabrication:{lit}")
 
-            # Validate action against stateful DuopraSandboxSession
             try:
                 rec = sess.validate_and_submit(action, latency_units=1, mock_result=mock_res)
                 if expect_error:
@@ -267,12 +261,10 @@ def validate_tool_script(
                 else:
                     errs.append(f"rule2_tool_error:turn_{ti}:{e.code}:{str(e)[:120]}")
 
-        # Advance 1 unit so causal <backend> delivery arrives before the next assistant turn
         if action is not None:
             unit_cursor += 1
             sess.before_unit(unit_cursor)
 
-    # Rule 4: Archetype-Specific Behavioral Invariants
     if archetype == "direct_speak_while_act":
         if primary_tool not in hot_tools:
             errs.append("rule4_direct:primary_tool_must_be_in_hot_tools")
@@ -316,7 +308,6 @@ def validate_tool_script(
             errs.append("rule4_cancel:executed_call_after_cancel")
 
     elif archetype == "missing_argument_clarify":
-        # First assistant turn MUST ask clarifying question with ZERO business calls!
         asst_turns = [(i, t) for i, t in enumerate(turns) if t.get("role") == "assistant"]
         if len(asst_turns) < 2:
             errs.append("rule4_clarify:need_at_least_2_assistant_turns")
@@ -376,12 +367,10 @@ def validate_materialized_session(
     if not isinstance(units, list) or not units:
         return False, ["empty_units"]
 
-    # Rule 8: Prompt placeholder trap check (<unused3>口语内容 / <unused6>JSON<unused7> traps)
     sys_prompt_str = str(session.get("system_prompt") or "")
     for pe in check_prompt_placeholder_trap(sys_prompt_str):
         errs.append(f"rule8_prompt_trap:{pe}")
 
-    # Rule 1: split check
     if catalog is not None and forbidden_splits:
         forb = {t["name"] for t in catalog.tools_for_splits(forbidden_splits)}
         blob = sys_prompt_str + "\n" + "\n".join(
@@ -391,7 +380,6 @@ def validate_materialized_session(
             if fn in blob:
                 errs.append(f"rule1_session_split_leak:{fn}")
 
-    # Rule 6 & Rule 9: Control token + PrivateSpeechMasker + Turn closure & anti-loop gate
     tids = DuopraTokenIds(
         unit_start=6, unit_end=7, listen=8, speak=9,
         chunk_eos=10, turn_eos=11, delegate_open=12, delegate_close=13,
@@ -413,7 +401,6 @@ def validate_materialized_session(
             if not (tgt.endswith(f"{T_CHUNK}{U_END}") or tgt.endswith(f"{T_TURN}{U_END}")):
                 errs.append(f"rule6_unit_{ui}:speak_unit_missing_chunk_or_turn_eos")
 
-        # Validate <backend> JSON envelopes if present
         if obs:
             try:
                 envs = parse_backend_envelopes(obs)
@@ -422,7 +409,6 @@ def validate_materialized_session(
             except Exception as e:
                 errs.append(f"rule6_unit_{ui}:invalid_backend_json:{e}")
 
-        # Validate <delegate> balanced spans & strict JSON + public speech cleanliness
         pub, actions, a_errs = extract_delegate_actions(tgt, strict=True)
         for ae in a_errs:
             errs.append(f"rule6_unit_{ui}:{ae}")
@@ -434,7 +420,6 @@ def validate_materialized_session(
         if pub_clean:
             errs.extend(check_spoken_cleanliness(pub_clean, max_chars=26, field_name=f"unit_{ui}.pub"))
 
-        # Rule 9a: Dangling <|chunk_eos|> without delegate action or causal barge-in
         if tgt.startswith(T_SPEAK) and tgt.endswith(f"{T_CHUNK}{U_END}") and (D_OPEN not in tgt):
             if ui + 1 < len(units) and str(units[ui + 1].get("target") or "") == f"{T_LISTEN}{U_END}":
                 if barge_idx not in (ui, ui + 1):
@@ -442,7 +427,6 @@ def validate_materialized_session(
             elif ui + 1 == len(units) and barge_idx != ui:
                 errs.append(f"u{ui}:rule9_dangling_chunk_eos_without_barge")
 
-        # Rule 9b: Consecutive short backchannel speaking loop (<unused3>对 / 嗯 / 是 / 好...)
         if tgt.startswith(T_SPEAK):
             if pub_clean and _SHORT_LOOP_BC_RE.match(pub_clean):
                 consec_short_loop += 1
@@ -453,7 +437,6 @@ def validate_materialized_session(
         else:
             consec_short_loop = 0
 
-        # Run PrivateSpeechMasker simulation over token sequence of this unit
         sim_items: List[Tuple[int, str, bool]] = []
         pos = 0
         tok_map = {
@@ -491,7 +474,6 @@ def validate_materialized_session(
         if _JSON_LEAK_RE.search(kept_str):
             errs.append(f"rule6_unit_{ui}:private_json_leaked_past_masker")
 
-    # Rule 11: Hesitation & barge-in temporal index alignment
     for hu in session.get("hesitation_units") or []:
         if not isinstance(hu, int) or hu < 0 or hu >= len(units):
             errs.append(f"rule11_bad_hesitation_unit_idx:{hu}")
@@ -503,7 +485,6 @@ def validate_materialized_session(
         elif str(units[barge_idx].get("target") or "") != f"{T_LISTEN}{U_END}":
             errs.append(f"u{barge_idx}:rule11_barge_unit_not_listen")
 
-    # Rule 7 & Rule 10: Continuous 16kHz session audio physics & mock sine / dead-zero check
     if check_audio:
         wav_rel = session.get("session_wav")
         if wav_rel:

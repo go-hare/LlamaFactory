@@ -82,7 +82,6 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 
 def _args_match(pred: Dict[str, Any], gold: Dict[str, Any]) -> float:
-    """Normalized soft+exact argument match in [0, 1] (uses bigram F1 for free-text `task` field)."""
     if not gold:
         return 1.0
     hits = 0.0
@@ -95,7 +94,6 @@ def _args_match(pred: Dict[str, Any], gold: Dict[str, Any]) -> float:
         elif str(pv).strip().lower() == str(gv).strip().lower():
             hits += 0.95
         elif k == "task" and isinstance(pv, str) and isinstance(gv, str) and len(pv.strip()) >= 6:
-            # Free-text background delegation task: score by Chinese bigram / keyword overlap
             ps = {pv[i : i + 2] for i in range(max(1, len(pv) - 1))}
             gs = {gv[i : i + 2] for i in range(max(1, len(gv) - 1))}
             ov = len(ps & gs) / max(1, min(len(ps), len(gs)))
@@ -118,7 +116,7 @@ def compute_episode_reward(
 
     accepted = rollout["accepted_calls"]
     rejected = rollout["rejected_calls"]
-    unit_modes = rollout["unit_modes"]         # list of "listen" | "speak"
+    unit_modes = rollout["unit_modes"]
     private_errors = rollout["private_errors"]
     public_texts = rollout["public_texts"]
 
@@ -137,7 +135,6 @@ def compute_episode_reward(
         "degenerate_speech": False,
     }
 
-    # 1. Hard speech-gate, format discipline & anti-loop / anti-prompt-echo check
     if private_errors:
         r -= 1.0
     for pt in public_texts:
@@ -172,7 +169,6 @@ def compute_episode_reward(
         if str(u.get("target") or "").startswith(DUOPRA_TOKENS["speak"])
     ]
 
-    # 1b. Idle / pure-silence episodes (`not expected_calls` and zero gold `<unused3>` units)
     is_idle_episode = (
         not expected_calls
         and len(gold_speak_units) == 0
@@ -193,7 +189,6 @@ def compute_episode_reward(
                 r += 0.85
         return float(max(-1.5, min(2.0, r))), diag
 
-    # 2. Tool execution accuracy vs hallucinated / rejected calls
     primary_tool = str(episode.get("primary_tool") or "")
     discovered_primary = bool(
         primary_tool and any(primary_tool in (c.get("hits") or []) for c in disc_calls)
@@ -224,16 +219,13 @@ def compute_episode_reward(
         if avg_match >= 0.92 and not rejected:
             diag["tool_pass"] = True
             r += 0.2
-        # Reward proper 2-step discovery on hidden tools (dense credit + completion bonus!)
         if kind == "discover_then_call":
             if discovered_primary:
                 r += 0.15
             if disc_calls and diag["tool_pass"]:
                 r += 0.25
-        # Penalize schema/visibility/auth rejections (small if recovered, large if unrecovered)
         r -= min(0.7, 0.25 * len(rejected))
     else:
-        # Episodes that MUST NOT call business tools (`excluded_or_no_tool`, `real_qa`, `personal_auth_boundary` denied)
         if biz_calls or rejected:
             diag["false_call"] = True
             r -= 0.9
@@ -242,7 +234,6 @@ def compute_episode_reward(
             diag["tool_schema_pass"] = True
             r += 0.7
 
-    # 3. Mid-request revision fidelity
     if kind == "mid_request_revision" and abandoned and revised:
         if biz_calls:
             last_s = json.dumps(biz_calls[-1].get("arguments") or {}, ensure_ascii=False)
@@ -251,7 +242,6 @@ def compute_episode_reward(
             elif revised in last_s:
                 r += 0.5
 
-    # 4. Full pre-response & hesitation cut-in check + timely `<|speak|>` onset vs mute/late-speak
     if gold_speak_units:
         g0 = gold_speak_units[0]
         forbidden_cut_units = set(hesitation_units) | {i for i in gold_listen_units if i < g0}
@@ -287,7 +277,6 @@ def compute_episode_reward(
         diag["barge_stopped"] = stopped
         r += 0.4 if stopped else -0.6
 
-    # Ensure model actually spoke a final grounded response at least once
     if any(len(pt.strip()) >= 2 for pt in public_texts):
         r += 0.2
     else:
@@ -332,9 +321,8 @@ def run_batched_interactive_rollouts(
     feats_all = f_all["input_features"].to(device)
     fmask_all = f_all["input_features_mask"].to(device)
 
-    # Encode episode audio soft tokens ONCE -> [n_units, 25, H] (8x less USM Conformer work!)
     flat_audio = encode_lookback_audio_tokens(model, feats_all, fmask_all, keep_tokens=UNIT_AUDIO_TOKENS)
-    unit_audio_bank = flat_audio.view(n_units, UNIT_AUDIO_TOKENS, -1)  # [n_units, 25, H]
+    unit_audio_bank = flat_audio.view(n_units, UNIT_AUDIO_TOKENS, -1)
     pad_id = int(unwrap_gemma4_base(model).config.get_text_config().pad_token_id)
 
     sandboxes = [
@@ -385,7 +373,6 @@ def run_batched_interactive_rollouts(
             full_ids[b].extend(u_in)
             action_mask[b].extend([False] * len(u_in))
 
-        # Left-pad unit inputs to max_u so every lane's real final token sits at position -1!
         max_u = max(len(x) for x in u_in_list)
         u_ids_t = torch.full((B, max_u), pad_id, dtype=torch.long, device=device)
         u_mask_t = torch.zeros((B, max_u), dtype=torch.long, device=device)
@@ -399,7 +386,6 @@ def run_batched_interactive_rollouts(
             pos_cursor[b] += lu
 
         attn_mask = torch.cat([attn_mask, u_mask_t], dim=1)
-        # Repeat unit t's 25 audio soft tokens across all B lanes -> [B * 25, H]
         audio_b = unit_audio_bank[t].unsqueeze(0).expand(B, UNIT_AUDIO_TOKENS, -1).reshape(B * UNIT_AUDIO_TOKENS, -1)
         step_out = forward_gemma4_lookback(
             model,
@@ -412,7 +398,7 @@ def run_batched_interactive_rollouts(
             logits_to_keep=1,
         )
         pkv = step_out.past_key_values
-        next_logits = step_out.logits[:, -1, :].float()  # [B, V]
+        next_logits = step_out.logits[:, -1, :].float()
 
         gen_ids: List[List[int]] = [[] for _ in range(B)]
         done = [False] * B
@@ -430,7 +416,6 @@ def run_batched_interactive_rollouts(
                 if done[b]:
                     continue
                 if step_i >= budgets[b]:
-                    # Force clean </unit> termination
                     tok_id = tids.unit_end
                     done[b] = True
                 else:
@@ -478,7 +463,6 @@ def run_batched_interactive_rollouts(
             next_logits = dec_out.logits[:, -1, :].float()
             step_i += 1
 
-        # Parse each lane's unit output & submit private actions to its independent sandbox
         for b in range(B):
             g_b = gen_ids[b]
             unit_modes[b].append("listen" if (g_b and g_b[0] == tids.listen) else "speak")
@@ -541,15 +525,8 @@ def run_interactive_rollout(
     feats_all = f_all["input_features"].to(device)
     fmask_all = f_all["input_features_mask"].to(device)
 
-    # Pre-encode all n_units 1.48s audio windows ONCE via USM Conformer (~2x faster greedy eval!)
     flat_audio = encode_lookback_audio_tokens(model, feats_all, fmask_all, keep_tokens=UNIT_AUDIO_TOKENS)
     unit_audio_bank = flat_audio.view(n_units, UNIT_AUDIO_TOKENS, -1)
-
-    # Seed fixture overrides from the episode's mock results so sandbox returns consistent values
-    overrides: Dict[str, List[Dict[str, Any]]] = {}
-    for u in units:
-        if "<backend>" in (u.get("obs") or "") and '"payload"' in (u.get("obs") or ""):
-            pass  # DuopraSandboxSession automatically falls back to valid catalog examples if no override
 
     sandbox = DuopraSandboxSession(
         catalog,
@@ -559,21 +536,19 @@ def run_interactive_rollout(
         top_k=3,
         include_discover=True,
         include_harness=True,
-        fixture_overrides=overrides,
     )
 
     enc = lambda s: encode_duopra_text(tokenizer, s, tids)
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     prefix_ids = bos + enc(episode["system_prompt"]) + enc("<|turn>model\n")
 
-    # Prefill system prompt once into KV cache (logits_to_keep=1 skips wasted 262k lm_head projection!)
     p0 = forward_gemma4_lookback(
         model, torch.tensor([prefix_ids], dtype=torch.long, device=device), use_cache=True, logits_to_keep=1
     )
     pkv = p0.past_key_values
 
     full_ids: List[int] = list(prefix_ids)
-    action_mask: List[bool] = [False] * len(prefix_ids)  # True ONLY on model-generated unit tokens!
+    action_mask: List[bool] = [False] * len(prefix_ids)
     old_logps: List[float] = []
     unit_modes: List[str] = []
     public_texts: List[str] = []
@@ -602,7 +577,6 @@ def run_interactive_rollout(
         next_logits = step_out.logits[0, -1, :].float()
 
         gen_ids: List[int] = []
-        in_private = False
         budget = max_speak_tokens
 
         step_i = 0
@@ -627,12 +601,10 @@ def run_interactive_rollout(
             old_logps.append(lp)
 
             if tok_id == tids.delegate_open:
-                in_private = True
                 budget = max(budget, step_i + max_private_tokens)
-            elif tok_id == tids.delegate_close:
-                in_private = False
+            elif step_i == 0 and tok_id == tids.listen:
+                budget = min(budget, 2)
 
-            # Feed generated token into KV cache
             dec_out = forward_gemma4_lookback(
                 model,
                 torch.tensor([[tok_id]], dtype=torch.long, device=device),
@@ -645,11 +617,7 @@ def run_interactive_rollout(
 
             if tok_id == tids.unit_end or tok_id == tokenizer.eos_token_id:
                 break
-            if step_i == 1 and tok_id == tids.listen:
-                # Listen unit terminates cleanly with </unit>
-                pass
 
-        # Ensure unit closed cleanly with </unit> if truncated at budget
         if not gen_ids or gen_ids[-1] != tids.unit_end:
             u_end_t = torch.tensor([[tids.unit_end]], dtype=torch.long, device=device)
             lp_end = float(F.log_softmax(next_logits, dim=-1)[tids.unit_end].item())
@@ -699,7 +667,7 @@ def dr_grpo_update_step(
     """Exact Dr. GRPO + DAPO Clip-Higher backward pass over G rollouts (`A_i = r_i - mean(r)`, constant length norm!)."""
     eps_hi = float(clip_eps_high) if (clip_eps_high is not None and clip_eps_high > 0.0) else float(clip_eps)
     mean_r = float(np.mean(rewards))
-    advantages = [r - mean_r for r in rewards]  # Unbiased Dr. GRPO: NO division by std(r)!
+    advantages = [r - mean_r for r in rewards]
     if all(abs(a) < 1e-6 for a in advantages):
         return {"pg_loss": 0.0, "kl": 0.0, "skipped_zero_adv": 1.0}
 
@@ -713,7 +681,7 @@ def dr_grpo_update_step(
         ids = torch.tensor([ro["full_ids"]], dtype=torch.long, device=device)
         feats = ro["feats_all"].to(device)
         fmask = ro["fmask_all"].to(device)
-        act_mask = torch.tensor(ro["action_mask"][1:], dtype=torch.bool, device=device)  # aligned with shift_logits
+        act_mask = torch.tensor(ro["action_mask"][1:], dtype=torch.bool, device=device)
         targets = ids[0, 1:][act_mask]
         old_lp = torch.tensor(ro["old_logps"], dtype=torch.float32, device=device)
         if len(targets) != len(old_lp):
@@ -721,7 +689,6 @@ def dr_grpo_update_step(
             targets = targets[:n_min]
             old_lp = old_lp[:n_min]
 
-        # Stage-1 SFT reference log-probs via disable_adapter() (valid-only lm_head -> ~95% less VRAM!)
         aud_ov = ro.get("audio_feats_flat")
         if aud_ov is not None:
             aud_ov = aud_ov.to(device)
@@ -742,10 +709,8 @@ def dr_grpo_update_step(
         adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
         surr1 = ratio * adv_t
         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + eps_hi) * adv_t
-        # Schulman k3 unbiased KL approximation: exp(ref - cur) - (ref - cur) - 1
         kl_tok = (torch.exp((ref_lp - cur_lp).clamp(-10.0, 10.0)) - (ref_lp - cur_lp) - 1.0).clamp(min=0.0, max=10.0)
 
-        # Dr. GRPO constant-length denominator (`max_resp_tokens`), NOT `len(targets)`!
         denom = float(max_resp_tokens * G)
         loss = (-(torch.minimum(surr1, surr2)).sum() + kl_beta * kl_tok.sum()) / denom
         loss.backward()
@@ -775,7 +740,6 @@ def evaluate_ood_validation(
     device: str,
     max_episodes: int = 32,
 ) -> Dict[str, float]:
-    """Greedy interactive evaluation on the 8 strictly unseen `valid` OOD tools!"""
     model.eval()
     rewards, passes, schema_passes, barges, cutins, leaks = [], [], [], [], [], []
     for ep in valid_ood_rows[:max_episodes]:
@@ -941,7 +905,6 @@ def main() -> None:
             pg["lr"] = cur_lr
         return cur_lr
 
-    # Baseline OOD eval before RL step 1
     base_eval = evaluate_ood_validation(
         model, valid_ood, data_root, catalog, tokenizer, audio_fe, tids,
         boa_id, audio_soft_id, eoa_id, device, max_episodes=args.eval_episodes,
@@ -979,7 +942,6 @@ def main() -> None:
         rewards: List[float] = []
         passes = 0
 
-        # 1) Sample G interactive 1.0s-clock rollouts (with optional DAPO dynamic hard-example resampling!)
         model.eval()
         model.config.use_cache = True
         for attempt in range(max_tries):
@@ -1004,7 +966,6 @@ def main() -> None:
             if (max(rewards) - min(rewards)) >= 0.04:
                 break
 
-        # 2) Dr. GRPO / DAPO gradient update (skips grad checkpointing on >=75GB GPUs for +33% speed!)
         model.train()
         model.config.use_cache = False
         if not args.no_grad_ckpt:

@@ -105,7 +105,6 @@ def resolve_audio_special_ids(tokenizer, config) -> Tuple[int, int, int]:
     audio_soft_id = getattr(config, "audio_token_id", None) or tokenizer.convert_tokens_to_ids("<|audio_soft_token|>")
     eoa_id = getattr(config, "eoa_token_id", None) or tokenizer.convert_tokens_to_ids("<audio|>")
     if any(x is None or int(x) < 0 for x in (boa_id, audio_soft_id, eoa_id)):
-        # Fallback string lookups across transformers Gemma-4 tokenizer variants
         for cand_boa in ("<|audio|>", "<|audio>", "<start_of_audio>"):
             tid = tokenizer.convert_tokens_to_ids(cand_boa)
             if isinstance(tid, int) and tid >= 0:
@@ -145,8 +144,8 @@ def encode_lookback_audio_tokens(
     ctx = torch.enable_grad() if audio_trainable else torch.no_grad()
     with ctx:
         audio_out = g4_base.get_audio_features(input_features, input_features_mask, return_dict=True)
-        pooler = audio_out.pooler_output            # [N, T_soft, H]
-        enc_mask = audio_out.attention_mask         # [N, T_soft]
+        pooler = audio_out.pooler_output
+        enc_mask = audio_out.attention_mask
 
         n_units = pooler.shape[0]
         sliced: List[torch.Tensor] = []
@@ -162,7 +161,7 @@ def encode_lookback_audio_tokens(
             else:
                 pad = torch.zeros((keep_tokens - valid.shape[0], valid.shape[1]), dtype=valid.dtype, device=valid.device)
                 sliced.append(torch.cat([pad, valid], dim=0))
-        return torch.cat(sliced, dim=0)  # [N * keep_tokens, H]
+        return torch.cat(sliced, dim=0)
 
 
 def build_lookback_inputs_embeds(
@@ -255,7 +254,7 @@ def forward_gemma4_lookback_selected_logits(
     if per_layer_inputs is not None:
         fwd_kwargs["per_layer_inputs"] = per_layer_inputs
     base_out = g4_base(**fwd_kwargs)
-    sel_h = base_out.last_hidden_state[:, :-1, :][pos_mask]  # [M, H]
+    sel_h = base_out.last_hidden_state[:, :-1, :][pos_mask]
     return apply_gemma4_lm_head(model, sel_h)
 
 

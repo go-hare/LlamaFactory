@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Behavioral Verification Suite for Stage-0.5 Duplex-Base Protocol & Continuous Timeline Engine."""
-
 from __future__ import annotations
 
 import hashlib
@@ -61,7 +59,6 @@ def _resolve_registry_for_test() -> Path:
 
 
 def _synth_broadband_speech_like(dur_sec: float, seed: int = 0) -> np.ndarray:
-    """Generate broadband time-varying formant speech proxy for timeline timing tests."""
     rng = np.random.RandomState(seed)
     n = max(320, int(round(dur_sec * SR_16K)))
     t = np.arange(n, dtype=np.float32) / float(SR_16K)
@@ -192,7 +189,6 @@ def test_subsecond_turn_taking_law() -> None:
     prof = sample_acoustic_profile(rng, clean_prob=0.0)
     reply_txt = "好的没问题，今天杭州最高二十二度，下午很适合出门散步。"
 
-    # Case A: User finishes at 1.22s, reaction_delay=0.35s -> t_spk=1.57s, rem=0.43s >= 0.35s -> unit 1 speaks!
     u_early = _synth_broadband_speech_like(1.22, seed=1)
     comp_a = compile_continuous_session(
         [
@@ -209,11 +205,9 @@ def test_subsecond_turn_taking_law() -> None:
     assert comp_a.units[0]["target"] == f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
     assert comp_a.units[1]["target"].startswith(DUOPRA_TOKENS["speak"]), comp_a.units
     assert comp_a.units[1]["target"].endswith(f"{DUOPRA_TOKENS['chunk_eos']}{DUOPRA_TOKENS['unit_end']}")
-    # Last speak unit must end with <|turn_eos|>
     speak_idxs_a = [i for i, u in enumerate(comp_a.units) if u["target"].startswith(DUOPRA_TOKENS["speak"])]
     assert comp_a.units[speak_idxs_a[-1]]["target"].endswith(f"{DUOPRA_TOKENS['turn_eos']}{DUOPRA_TOKENS['unit_end']}")
 
-    # Case B: User finishes at 1.82s, reaction_delay=0.35s -> t_spk=2.17s, rem=-0.17s < 0.35s -> unit 1 listens, unit 2 speaks!
     u_late = _synth_broadband_speech_like(1.82, seed=2)
     comp_b = compile_continuous_session(
         [
@@ -262,22 +256,18 @@ def test_overlapping_barge_in_and_strict_closure() -> None:
         leading_silence_sec=0.0,
         trailing_silence_sec=0.8,
     )
-    # u_q ends at 1.75s -> units 0, 1 listen; unit 2 speaks chunk 0; u_ov == 3
     u_ov = 3
     assert comp.barge_unit_idx == u_ov, (comp.barge_unit_idx, comp.units)
     assert barge_hook_seen == [u_ov]
     assert comp.units[2]["target"].endswith(f"{DUOPRA_TOKENS['chunk_eos']}{DUOPRA_TOKENS['unit_end']}")
     assert comp.units[u_ov]["target"] == f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
-    # Verify user barge audio actually overlaps unit u_ov [3.0s..4.0s]
     ov_rms = float(np.sqrt(np.mean(comp.wav[u_ov * UNIT_SAMPLES : (u_ov + 1) * UNIT_SAMPLES] ** 2)))
     assert ov_rms > prof.ambient_rms * 1.8, f"Expected user overlap energy in u_ov, got {ov_rms} vs {prof.ambient_rms}"
 
-    # Verify subsequent AssistantSpeakTurn answers after barge ends and closes with <|turn_eos|>
     post_speak = [i for i in range(u_ov + 1, len(comp.units)) if comp.units[i]["target"].startswith(DUOPRA_TOKENS["speak"])]
     assert len(post_speak) >= 1
     assert comp.units[post_speak[-1]]["target"].endswith(f"{DUOPRA_TOKENS['turn_eos']}{DUOPRA_TOKENS['unit_end']}")
 
-    # Also verify late sub-second barge-in (> 0.55s) speaks chunk on u_ov and yields on u_ov + 1
     comp_late = compile_continuous_session(
         [
             UserUtteranceTurn(wav=u_q),
@@ -298,7 +288,6 @@ def test_overlapping_barge_in_and_strict_closure() -> None:
     assert comp_late.barge_unit_idx == 4
     assert comp_late.units[4]["target"] == f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
 
-    # Verify tool action + wait_units > 0 passes dataset_validator Rule 6 & Rule 7
     act_s = format_delegate_call("weather.day", {"city": "杭州", "date": "2026-11-30"}, call_id="c1")
     comp_tool = compile_continuous_session(
         [
@@ -350,7 +339,6 @@ def test_hesitation_and_idle_silence() -> None:
     for hu in comp_h.hesitation_units:
         assert hu < first_speak
         assert comp_h.units[hu]["target"] == f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
-    # Zero premature <|speak|> before wav_part2 finishes (~3.90s -> unit >= 3)
     assert first_speak >= 3, (first_speak, comp_h.units)
 
     comp_idle = compile_continuous_session(
@@ -368,7 +356,6 @@ def test_hesitation_and_idle_silence() -> None:
 
 
 def test_mock_harmonic_tone_detector() -> None:
-    # 1. Mock harmonic tones & dead zero WAVs -> True
     assert is_mock_harmonic_tone(np.zeros(UNIT_SAMPLES, dtype=np.float32))
     for i in range(12):
         ms = _legacy_synth_mock_speech(f"测试模拟语音第{i}句", f"voice_{i}")
@@ -379,7 +366,6 @@ def test_mock_harmonic_tone_detector() -> None:
         ms_rir = apply_utterance_acoustics(ms, prof, random.Random(600 + i))
         assert is_mock_harmonic_tone(ms_rir), f"Failed on RIR-convolved mock_speech {i}"
 
-    # 2. Room noise & broadband speech proxy -> False
     np_rng = np.random.RandomState(99)
     white = (np_rng.randn(2 * UNIT_SAMPLES).astype(np.float32) * 0.015)
     b, a = butter(1, 750.0 / 8000.0, btype="lowpass")
@@ -388,7 +374,6 @@ def test_mock_harmonic_tone_detector() -> None:
     assert not is_mock_harmonic_tone(pink)
     assert not is_mock_harmonic_tone(_synth_broadband_speech_like(1.5, seed=77))
 
-    # 3. Real speech clips on disk -> False
     checked_real = 0
     if REAL_AUDIO_DIR.is_dir():
         real_files = [

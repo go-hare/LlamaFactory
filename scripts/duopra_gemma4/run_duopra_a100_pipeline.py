@@ -42,19 +42,15 @@ def parse_pipeline_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--talker-ckpt", default="", help="Optional existing Talker checkpoint to repair in Stage 3")
     ap.add_argument("--work-dir", default="saves/duopra_gemma4_run")
     ap.add_argument("--drive-backup-dir", default="", help="Optional Google Drive dir for automatic checkpoint backups")
-    # Stage 1 knobs
     ap.add_argument("--s1-preset", choices=["custom", "duplex_base", "pilot_tool", "full_tool"], default="custom")
     ap.add_argument("--s1-epochs", type=float, default=None)
     ap.add_argument("--s1-max-steps", type=int, default=None)
     ap.add_argument("--s1-lr", type=float, default=None)
     ap.add_argument("--s1-lora-r", type=int, default=None)
     ap.add_argument("--s1-kl-beta", type=float, default=None)
-    # Stage 2 knobs
     ap.add_argument("--s2-steps", type=int, default=400)
     ap.add_argument("--s2-group-size", type=int, default=8)
-    # Stage 3 knobs
     ap.add_argument("--s3-steps", type=int, default=450)
-    # Control flags
     ap.add_argument("--skip-stage05", action="store_true")
     ap.add_argument("--skip-stage1", action="store_true")
     ap.add_argument("--skip-stage2", action="store_true")
@@ -68,7 +64,7 @@ def main() -> None:
 
     vram_gb = (torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() else 0.0
     is_40g = (0.0 < vram_gb < 60.0)
-    is_turbo = (vram_gb >= 75.0)  # RTX PRO 6000 96GB Blackwell / A100-80GB / H100-80GB
+    is_turbo = (vram_gb >= 75.0)
     profile = "TURBO-96G/80G" if is_turbo else ("A100-40GB" if is_40g else "STANDARD")
     print(f"🖥️  Detected GPU VRAM: {vram_gb:.1f} GiB -> profile={profile}", flush=True)
 
@@ -199,7 +195,6 @@ def main() -> None:
         _run(cmd3, "Stage 3: Exact Duopra Cosine Projector-Only Speech Repair (<5 min)")
 
     if not args.skip_eval:
-        # Compare Stage-1 SFT vs Stage-2 Dr. GRPO on strictly unseen `test_ood` (8 tools) & `valid_id`!
         for label, mpath in [("stage1_sft", s1_dir / "merged"), ("stage2_dr_grpo", s2_dir / "merged_rl")]:
             if not mpath.is_dir():
                 continue

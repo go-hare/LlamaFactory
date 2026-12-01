@@ -38,10 +38,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 SR_16K = 16000
-UNIT_SAMPLES = 16000          # 1.00s -> 25 Gemma-4 USM soft tokens = 25 CosyVoice2 25Hz units
-LOOKBACK_SAMPLES = 7680       # 0.48s left lookback -> 12 USM tokens
-WINDOW_SAMPLES = 23680        # 1.48s (0.48s + 1.00s) -> 37 USM tokens -> slice [-25:]
-UNIT_AUDIO_TOKENS = 25        # Exact 25Hz integer lock
+UNIT_SAMPLES = 16000
+LOOKBACK_SAMPLES = 7680
+WINDOW_SAMPLES = 23680
+UNIT_AUDIO_TOKENS = 25
 
 DUOPRA_TOKENS = {
     "unit_start": "<unused0>",
@@ -398,8 +398,6 @@ def extract_delegate_actions(raw_unit_text: str, *, strict: bool = False) -> Tup
             pos_close = raw_unit_text.find(close_t, idx)
             if pos_open != -1 and (pos_close == -1 or pos_open < pos_close):
                 errors.append("nested_private_span")
-                # Quarantine rest of unit text on nested open
-                inside = True
                 break
             if pos_close == -1:
                 errors.append("delegate_close_missing")
@@ -553,7 +551,6 @@ def run_private_boundary_self_test() -> Dict[str, Any]:
     )
     masker = PrivateSpeechMasker(tids)
 
-    # Case 1: eos_then_open across 2 units
     masker.reset()
     u0 = [
         (100, "h100", False), (101, "h101", False), (tids.turn_eos, "heos", True),
@@ -565,14 +562,12 @@ def run_private_boundary_self_test() -> Dict[str, Any]:
     pub1, d1 = masker.filter_unit(u1)
     assert [x[0] for x in pub1] == [102] and not d1["inside_after"]
 
-    # Case 2: marker_at_j0 across 3 units
     masker.reset()
     p0, _ = masker.filter_unit([(200, "hp0", False)], unit_first_token=tids.delegate_open)
     p1, _ = masker.filter_unit([(201, "hp1", False)])
     p2, _ = masker.filter_unit([(105, "hpub", False), (tids.turn_eos, "he", True)], unit_first_token=tids.delegate_close)
     assert p0 == [] and p1 == [] and [x[0] for x in p2] == [105]
 
-    # Case 3: nested_quarantine (malformed nested <delegate> MUST emit ZERO speech!)
     masker.reset()
     q0, dq0 = masker.filter_unit([
         (tids.delegate_open, "ho1", False),
