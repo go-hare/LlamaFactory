@@ -75,7 +75,7 @@ def main() -> None:
             "--max-steps", str(args.s1_max_steps),
             "--grad-accum", "16" if is_40g else "8",
             "--max-seq-len", "2048" if is_40g else "2304",
-            "--optim", "adamw_8bit" if is_40g else "auto",
+            "--optim", "adamw_8bit" if is_40g else "adamw",
         ]
         if drv:
             cmd1 += ["--drive-backup-dir", str(drv / "stage1_sft")]
