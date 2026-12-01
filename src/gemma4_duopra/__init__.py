@@ -9,6 +9,14 @@ natively on `google/gemma-4-E2B-it` + 25Hz Talker + CosyVoice2:
   - Chronological `PrivateSpeechMasker` guaranteeing 0 private-channel speech leakage.
 """
 
+from .audio_window import (
+    build_lookback_inputs_embeds,
+    encode_lookback_audio_tokens,
+    forward_gemma4_lookback,
+    resolve_audio_special_ids,
+    slice_lookback_windows,
+    unwrap_gemma4_base,
+)
 from .protocol import (
     BACKEND_CLOSE,
     BACKEND_OPEN,
@@ -55,6 +63,12 @@ from .tools import (
 __all__ = [
     "BACKEND_CLOSE",
     "BACKEND_OPEN",
+    "build_lookback_inputs_embeds",
+    "encode_lookback_audio_tokens",
+    "forward_gemma4_lookback",
+    "resolve_audio_special_ids",
+    "slice_lookback_windows",
+    "unwrap_gemma4_base",
     "DISCOVERY_META_SCHEMA",
     "DISCOVERY_TOOL_NAME",
     "DUOPRA_SYSTEM_PROMPT_TEMPLATE",

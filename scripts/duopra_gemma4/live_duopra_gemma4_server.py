@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Stage 4B: True Zero-VAD 1.0s-Clock Duopra-on-Gemma-4 Real-Time Full-Duplex Server & Web UI.
+
+Architecture:
+  - ZERO external VAD! Browser streams continuous 16kHz Float32 PCM over WebSocket (`/ws/duplex`).
+  - Server maintains a 0.48s (`7,680` sample) ring buffer and ticks on an exact 1.00s (`16,000` sample)
+    clock -> 1.48s window -> `forward_gemma4_lookback()` (exact rightmost 25 USM soft tokens = 25Hz lock!).
+  - Live `DuopraSandboxSession` runs `tools.discover`, 68 Duopra tools, and background `assistant.query`
+    asynchronously, injecting `<backend>...</backend>` causally at the start of the next 1.0s unit and
+    cancelling stale in-flight calls on barge-in (`generation += 1`).
+  - `PrivateSpeechMasker` strictly strips all `<unused6>...<unused7>` private tokens & hidden states
+    BEFORE `Gemma4SpeechGenerator` (25Hz Talker) + `Cosy2StreamingVocoder` (24kHz gapless WebAudio PCM).
+  - Attention-Sink sliding-window context keeps multi-minute sessions bounded in constant VRAM.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+from transformers import AutoTokenizer
+from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from gemma4_duopra import (  # noqa: E402
+    DISCOVERY_TOOL_NAME,
+    HARNESS_TOOL_NAME,
+    LOOKBACK_SAMPLES,
+    SR_16K,
+    UNIT_AUDIO_TOKENS,
+    UNIT_SAMPLES,
+    WINDOW_SAMPLES,
+    DuopraCatalog,
+    DuopraSandboxSession,
+    DuopraTokenIds,
+    PrivateSpeechMasker,
+    ToolValidationError,
+    build_duopra_system_prompt,
+    default_registry_path,
+    extract_delegate_actions,
+    forward_gemma4_lookback,
+    resolve_audio_special_ids,
+    resolve_duopra_token_ids,
+)
+
+
+def _call_live_harness_backend(task: str) -> Dict[str, Any]:
+    """Optional live LLM backend for `assistant.query(task)` (DeepSeek / OpenAI / Gemini / fallback)."""
+    api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or ""
+    if api_key:
+        base_url = os.environ.get("OPENAI_BASE_URL") or (
+            "https://api.deepseek.com/v1" if os.environ.get("DEEPSEEK_API_KEY") else "https://api.openai.com/v1"
+        )
+        mdl = os.environ.get("DUOPRA_BACKEND_MODEL", "deepseek-chat" if os.environ.get("DEEPSEEK_API_KEY") else "gpt-4.1-mini")
+        try:
+            body = {
+                "model": mdl,
+                "messages": [
+                    {"role": "system", "content": "你是全双工语音助手的后台专家，请用简洁自然的一两句中文直接给结论（<=65字），无Markdown。"},
+                    {"role": "user", "content": task},
+                ],
+                "max_tokens": 180,
+                "temperature": 0.2,
+            }
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/chat/completions",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=18) as r:
+                ans = json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"].strip()
+            return {"answer": ans[:120], "source": f"live:{mdl}"}
+        except Exception as e:
+            return {"answer": f"后台服务暂时繁忙（{type(e).__name__}），建议稍后再试。", "source": "error_fallback"}
+    return {"answer": f"已完成后台分析：{task[:32]}，建议优先按核心目标分步推进。", "source": "local_harness"}
+
+
+class DuopraLiveEngine:
+    """Thread-safe GPU engine uniting Gemma-4 Duopra Thinker + PrivateSpeechMasker + Talker + CosyVoice2."""
+
+    def __init__(
+        self,
+        thinker_path: str,
+        registry_path: Path,
+        talker_ckpt: str = "",
+        enable_audio_out: bool = True,
+        default_hot_tools: Tuple[str, ...] = ("weather.day", "currency.reference", "calendar.agenda"),
+    ) -> None:
+        self.device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="duopra-tool")
+        self.catalog = DuopraCatalog(registry_path)
+        self.default_hot_tools = [t for t in default_hot_tools if t in self.catalog.tools]
+
+        print(f"🚀 [1/3] Loading Duopra Gemma-4 Thinker from {thinker_path} on {self.device}...", flush=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(thinker_path)
+        self.audio_fe = Gemma4AudioFeatureExtractor()
+        self.tids: DuopraTokenIds = resolve_duopra_token_ids(self.tokenizer)
+        self.model = Gemma4ForConditionalGeneration.from_pretrained(
+            thinker_path, dtype=self.dtype, attn_implementation="sdpa"
+        ).to(self.device).eval()
+        self.boa_id, self.audio_soft_id, self.eoa_id = resolve_audio_special_ids(self.tokenizer, self.model.config)
+
+        self.talker = None
+        self.vocoder = None
+        if enable_audio_out:
+            try:
+                from gemma4_omni_route2.talker import Gemma4SpeechGenerator
+                from gemma4_omni_route2.vocoder import Cosy2StreamingVocoder
+
+                print("🚀 [2/3] Loading Repaired Stage-3 Gemma4SpeechGenerator (25Hz Talker)...", flush=True)
+                if talker_ckpt and Path(talker_ckpt).is_dir():
+                    self.talker = Gemma4SpeechGenerator.from_checkpoint(
+                        talker_ckpt, torch_dtype=self.dtype, device=self.device, restore_pristine_backbone=False
+                    ).eval()
+                else:
+                    self.talker = Gemma4SpeechGenerator.from_llama_omni2_pretrained(
+                        thinker_hidden_size=int(self.model.config.get_text_config().hidden_size),
+                        torch_dtype=self.dtype,
+                    ).to(self.device).eval()
+                if self.device == "cuda":
+                    self.talker.init_cuda_graph()
+
+                print("🚀 [3/3] Loading CosyVoice2 24kHz Streaming Flow-HiFT Vocoder...", flush=True)
+                self.vocoder = Cosy2StreamingVocoder(device=self.device, use_zero_shot_prompt=False)
+            except Exception as e:
+                print(f"⚠️ Talker/Vocoder disabled ({e}); running in text+tool full-duplex mode.", flush=True)
+                self.talker = None
+                self.vocoder = None
+
+    def new_session(self, hot_tools: Optional[List[str]] = None, personal_authorized: bool = False) -> Dict[str, Any]:
+        hot = hot_tools if hot_tools is not None else list(self.default_hot_tools)
+        today = time.strftime("%Y-%m-%d")
+        sys_prompt = build_duopra_system_prompt(
+            self.catalog.format_initial_tools_json(hot, include_discover=True, include_harness=True),
+            session_date=today,
+            personal_authorized=personal_authorized,
+        )
+        sandbox = DuopraSandboxSession(
+            self.catalog,
+            hot_tools=hot,
+            allowed_splits=None,  # All 68 tools discoverable in live serving!
+            personal_authorized=personal_authorized,
+            top_k=3,
+            include_discover=True,
+            include_harness=True,
+        )
+        masker = PrivateSpeechMasker(self.tids, tokenizer=self.tokenizer)
+        talker_sess = None
+        if self.talker is not None:
+            from gemma4_omni_route2.talker import TalkerStreamSession
+            talker_sess = TalkerStreamSession()
+
+        return {
+            "sys_prompt": sys_prompt,
+            "sandbox": sandbox,
+            "masker": masker,
+            "talker_sess": talker_sess,
+            "pkv": None,
+            "lookback_buf": np.zeros(LOOKBACK_SAMPLES, dtype=np.float32),
+            "unit_idx": 0,
+            "speaking": False,
+            "recent_summary": [],
+            "max_kv_units": 22,
+            "pending_futures": [],
+        }
+
+    def _prefill_system(self, sess: Dict[str, Any]) -> None:
+        enc = lambda s: self.tokenizer.encode(s, add_special_tokens=False)
+        bos = [int(self.tokenizer.bos_token_id)] if self.tokenizer.bos_token_id is not None else []
+        summary_txt = ""
+        if sess["recent_summary"]:
+            summary_txt = "\n[近期对话摘要] " + " | ".join(sess["recent_summary"][-8:]) + "\n"
+        ids = bos + enc(sess["sys_prompt"] + summary_txt) + enc("<|turn>model\n")
+        out = forward_gemma4_lookback(
+            self.model, torch.tensor([ids], dtype=torch.long, device=self.device), use_cache=True
+        )
+        sess["pkv"] = out.past_key_values
+
+    @torch.no_grad()
+    def step_1s_unit(
+        self,
+        sess: Dict[str, Any],
+        audio_1s: np.ndarray,
+        *,
+        temperature: float = 0.55,
+        top_p: float = 0.9,
+        max_speak_tokens: int = 24,
+        max_private_tokens: int = 136,
+    ) -> Dict[str, Any]:
+        """Run ONE exact 1.00-second full-duplex Thinker -> PrivateMask -> Talker -> Vocoder tick."""
+        t_start = time.time()
+        chunk = np.asarray(audio_1s, dtype=np.float32)
+        if len(chunk) < UNIT_SAMPLES:
+            chunk = np.concatenate([chunk, np.zeros(UNIT_SAMPLES - len(chunk), dtype=np.float32)])
+        chunk = chunk[:UNIT_SAMPLES]
+
+        # Build exact 1.48s window = 0.48s left lookback + 1.00s active audio
+        window_148 = np.concatenate([sess["lookback_buf"], chunk]).astype(np.float32)
+        sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
+
+        sandbox: DuopraSandboxSession = sess["sandbox"]
+        u_idx = int(sess["unit_idx"])
+        sess["unit_idx"] = u_idx + 1
+
+        # Harvest completed background `assistant.query` futures into sandbox outbox
+        still_running = []
+        for fut, call_id, gen in sess["pending_futures"]:
+            if fut.done():
+                if gen == sandbox.generation:
+                    try:
+                        res = fut.result()
+                        sandbox.outbox.append({
+                            "deliver_at": u_idx,
+                            "generation": gen,
+                            "kind": "call",
+                            "value": {"call_id": call_id, "payload": {"result": res, "source": res.get("source", "harness")}},
+                        })
+                    except Exception as e:
+                        sandbox.enqueue_error(ToolValidationError("harness_failed", str(e)), call_id=call_id)
+            else:
+                still_running.append((fut, call_id, gen))
+        sess["pending_futures"] = still_running
+
+        obs_str = sandbox.before_unit_text(u_idx)
+
+        with self.lock:
+            # Attention Sink sliding window reset when KV exceeds max_kv_units
+            if sess["pkv"] is None or (u_idx > 0 and u_idx % sess["max_kv_units"] == 0 and not sess["speaking"]):
+                self._prefill_system(sess)
+
+            f_out = self.audio_fe([window_148], sampling_rate=SR_16K, return_tensors="pt")
+            feats = f_out["input_features"].to(self.device)
+            fmask = f_out["input_features_mask"].to(self.device)
+
+            enc = lambda s: self.tokenizer.encode(s, add_special_tokens=False)
+            obs_ids = enc(obs_str) if obs_str else []
+            u_in = [self.tids.unit_start] + obs_ids + [self.boa_id] + [self.audio_soft_id] * UNIT_AUDIO_TOKENS + [self.eoa_id]
+
+            out = forward_gemma4_lookback(
+                self.model,
+                torch.tensor([u_in], dtype=torch.long, device=self.device),
+                feats,
+                fmask,
+                past_key_values=sess["pkv"],
+                use_cache=True,
+                output_hidden_states=True,
+            )
+            pkv = out.past_key_values
+            next_logits = out.logits[0, -1, :].float()
+            last_hid = out.hidden_states[-1][0, -1, :].detach()
+
+            gen_ids: List[int] = []
+            stream_items: List[Tuple[int, torch.Tensor, bool]] = []
+            budget = max_speak_tokens
+            step_i = 0
+
+            while step_i < budget:
+                if temperature > 0.0:
+                    probs = F.softmax(next_logits / temperature, dim=-1)
+                    sp, sidx = torch.sort(probs, descending=True)
+                    cm = torch.cumsum(sp, dim=-1)
+                    sp = sp.masked_fill((cm - sp) > top_p, 0.0)
+                    sp = sp / sp.sum().clamp_min(1e-8)
+                    tok_id = int(sidx[torch.multinomial(sp, 1)].item())
+                else:
+                    tok_id = int(next_logits.argmax(dim=-1).item())
+
+                gen_ids.append(tok_id)
+                if step_i > 0:
+                    stream_items.append((tok_id, last_hid, tok_id == self.tids.turn_eos))
+
+                if tok_id == self.tids.delegate_open:
+                    budget = max(budget, step_i + max_private_tokens)
+                elif step_i == 0 and tok_id == self.tids.listen:
+                    budget = min(budget, 2)
+
+                dec = forward_gemma4_lookback(
+                    self.model,
+                    torch.tensor([[tok_id]], dtype=torch.long, device=self.device),
+                    past_key_values=pkv,
+                    use_cache=True,
+                    output_hidden_states=True,
+                )
+                pkv = dec.past_key_values
+                next_logits = dec.logits[0, -1, :].float()
+                last_hid = dec.hidden_states[-1][0, -1, :].detach()
+                step_i += 1
+                if tok_id == self.tids.unit_end or tok_id == self.tokenizer.eos_token_id:
+                    break
+
+            if not gen_ids or gen_ids[-1] != self.tids.unit_end:
+                gen_ids.append(self.tids.unit_end)
+                pkv = forward_gemma4_lookback(
+                    self.model,
+                    torch.tensor([[self.tids.unit_end]], dtype=torch.long, device=self.device),
+                    past_key_values=pkv,
+                    use_cache=True,
+                ).past_key_values
+
+            sess["pkv"] = pkv
+
+            # Chronological PrivateSpeechMasker gate (0 private tokens/hiddens EVER reach Talker!)
+            mode = "listen" if gen_ids[0] == self.tids.listen else "speak"
+            barge_stop = sess["speaking"] and mode == "listen"
+            if barge_stop:
+                sandbox.cancel("user_barge_in")
+                sess["masker"].reset()
+                if sess["talker_sess"] is not None:
+                    sess["talker_sess"].reset()
+                sess["speaking"] = False
+
+            public_items, mask_diag = sess["masker"].filter_unit(stream_items, unit_first_token=gen_ids[0])
+            raw_unit_str = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+            pub_text, actions, priv_errs = extract_delegate_actions(raw_unit_str, strict=True)
+
+            if mode == "speak" and public_items:
+                sess["speaking"] = not mask_diag["saw_turn_eos"]
+                if pub_text:
+                    sess["recent_summary"].append(pub_text[:40])
+
+            # Execute private actions asynchronously / causally for unit `u_idx + 1`
+            submitted_events: List[Dict[str, Any]] = []
+            for act in actions:
+                try:
+                    if act.get("op") == "call" and act.get("tool") == HARNESS_TOOL_NAME:
+                        cid = str(act.get("call_id", f"q{u_idx}"))
+                        task_s = str((act.get("arguments") or {}).get("task", ""))
+                        fut = self.pool.submit(_call_live_harness_backend, task_s)
+                        sess["pending_futures"].append((fut, cid, sandbox.generation))
+                        submitted_events.append({"op": "call", "tool": HARNESS_TOOL_NAME, "call_id": cid, "arguments": {"task": task_s}})
+                    else:
+                        rec = sandbox.validate_and_submit(act, latency_units=1)
+                        submitted_events.append(rec)
+                except ToolValidationError as e:
+                    sandbox.enqueue_error(e, call_id=act.get("call_id") if isinstance(act, dict) else None)
+                    submitted_events.append({"error": e.code, "message": str(e)})
+
+            # Talker + CosyVoice2 24kHz audio synthesis STRICTLY from `public_items`!
+            pcm24_b64 = ""
+            if self.talker is not None and self.vocoder is not None and public_items and not mask_diag["mute_only"]:
+                try:
+                    pub_ids = [x[0] for x in public_items]
+                    pub_hids = torch.stack([x[1] for x in public_items], dim=0)
+                    units_25hz = self.talker.stream_step(
+                        gemma_tokenizer=self.tokenizer,
+                        new_token_ids=pub_ids,
+                        new_hiddens=pub_hids,
+                        session=sess["talker_sess"],
+                        is_final=mask_diag["saw_turn_eos"],
+                    )
+                    if units_25hz:
+                        wav24 = self.vocoder.decode_units(units_25hz)
+                        pcm16 = np.clip(wav24 * 32767.0, -32768, 32767).astype(np.int16)
+                        pcm24_b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
+                    if mask_diag["saw_turn_eos"]:
+                        sess["talker_sess"].reset()
+                except Exception:
+                    pcm24_b64 = ""
+
+        return {
+            "type": "unit_result",
+            "unit_idx": u_idx,
+            "mode": mode,
+            "barge_stop": barge_stop,
+            "public_text": pub_text,
+            "actions": submitted_events,
+            "backend_injected": obs_str,
+            "private_errors": priv_errs,
+            "mask_diag": mask_diag,
+            "pcm24_b64": pcm24_b64,
+            "latency_ms": round((time.time() - t_start) * 1000.0, 1),
+        }
+
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<title>Gemma-4 Duopra 1.0s 全双工语音行动助手</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0d1117; color:#e6edf3; margin:0; padding:20px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  .sub { color:#8b949e; font-size:13px; margin-bottom:16px; }
+  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+  button { background:#238636; color:#fff; border:none; padding:9px 18px; border-radius:8px; cursor:pointer; font-weight:600; }
+  button.stop { background:#da3633; }
+  .pill { background:#161b22; border:1px solid #30363d; padding:6px 12px; border-radius:999px; font-size:13px; }
+  .grid { display:grid; grid-template-columns:1.2fr 1fr; gap:14px; }
+  .panel { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:14px; height:430px; overflow:auto; }
+  .panel h3 { margin:0 0 10px; font-size:14px; color:#79c0ff; }
+  .msg { padding:6px 10px; border-radius:6px; margin-bottom:6px; font-size:13px; line-height:1.5; }
+  .speak { background:#1f3b2c; border-left:3px solid #3fb950; }
+  .tool { background:#1c2536; border-left:3px solid #58a6ff; font-family:monospace; font-size:12px; }
+  .obs { background:#2b2316; border-left:3px solid #d29922; font-family:monospace; font-size:12px; word-break:break-all; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Gemma-4-E2B × Duopra（零 VAD · 1.0s 定频全双工语音行动引擎）</h1>
+  <div class="sub">1.48s 左回看 USM Conformer (25Hz) → 静音私密 &lt;delegate&gt; 通道 (68 工具动态发现) → PrivateSpeechMasker → 25Hz Talker + CosyVoice2</div>
+  <div class="bar">
+    <button id="btnStart">开始全双工通话</button>
+    <button id="btnStop" class="stop" disabled>挂断</button>
+    <label class="pill"><input type="checkbox" id="chkAuth"/> 开启个人工具授权（日程/待办）</label>
+    <span class="pill" id="status">状态：待机</span>
+    <span class="pill" id="clock">Unit: - | Mode: - | Latency: -</span>
+  </div>
+  <div class="grid">
+    <div class="panel" id="speechLog"><h3>口语播报流（公开通道）</h3></div>
+    <div class="panel" id="toolLog"><h3>私密行动 &amp; &lt;backend&gt; 观测（绝不出声）</h3></div>
+  </div>
+</div>
+<script>
+let ws = null, audioCtx = null, mediaStream = null, processor = null;
+let pcmBuf = [], playCtx = null, nextPlayTime = 0;
+
+function addLog(elId, cls, text) {
+  const el = document.getElementById(elId);
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.textContent = text;
+  el.appendChild(d);
+  el.scrollTop = el.scrollHeight;
+}
+
+function playPcm24(b64) {
+  if (!b64) return;
+  if (!playCtx) { playCtx = new AudioContext({sampleRate: 24000}); nextPlayTime = playCtx.currentTime; }
+  const bin = atob(b64);
+  const i16 = new Int16Array(bin.length / 2);
+  for (let i = 0; i < i16.length; i++) i16[i] = bin.charCodeAt(2*i) | (bin.charCodeAt(2*i+1) << 8);
+  const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768.0;
+  const buf = playCtx.createBuffer(1, f32.length, 24000);
+  buf.getChannelData(0).set(f32);
+  const src = playCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(playCtx.destination);
+  const startAt = Math.max(playCtx.currentTime + 0.02, nextPlayTime);
+  src.start(startAt);
+  nextPlayTime = startAt + buf.duration;
+}
+
+function stopPlayback() {
+  if (playCtx) { try { playCtx.close(); } catch(e) {} playCtx = null; nextPlayTime = 0; }
+}
+
+document.getElementById("chkAuth").onchange = (e) => {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: "authorize_personal", allowed: e.target.checked}));
+};
+
+document.getElementById("btnStart").onclick = async () => {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/duplex`);
+  ws.onopen = async () => {
+    document.getElementById("status").textContent = "状态：全双工 1.0s 时钟运行中";
+    document.getElementById("btnStart").disabled = true;
+    document.getElementById("btnStop").disabled = false;
+    ws.send(JSON.stringify({type: "authorize_personal", allowed: document.getElementById("chkAuth").checked}));
+    mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, sampleRate: 16000}});
+    audioCtx = new AudioContext({sampleRate: 16000});
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    src.connect(processor);
+    processor.connect(audioCtx.destination);
+    processor.onaudioprocess = (ev) => {
+      const ch = ev.inputBuffer.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) pcmBuf.push(ch[i]);
+      while (pcmBuf.length >= 16000) {
+        const unit = new Float32Array(pcmBuf.splice(0, 16000));
+        const i16 = new Int16Array(16000);
+        for (let i = 0; i < 16000; i++) i16[i] = Math.max(-32768, Math.min(32767, Math.round(unit[i] * 32767)));
+        const u8 = new Uint8Array(i16.buffer);
+        let bin = "";
+        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: "audio_1s", pcm16_b64: btoa(bin)}));
+      }
+    };
+  };
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "unit_result") {
+      document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} | ${msg.latency_ms}ms`;
+      if (msg.barge_stop) stopPlayback();
+      if (msg.public_text) addLog("speechLog", "speak", `[#${msg.unit_idx}] ${msg.public_text}`);
+      if (msg.actions && msg.actions.length) addLog("toolLog", "tool", `[#${msg.unit_idx} ACTION] ` + JSON.stringify(msg.actions));
+      if (msg.backend_injected) addLog("toolLog", "obs", `[#${msg.unit_idx} OBS] ${msg.backend_injected}`);
+      if (msg.pcm24_b64) playPcm24(msg.pcm24_b64);
+    }
+  };
+};
+
+document.getElementById("btnStop").onclick = () => {
+  if (processor) processor.disconnect();
+  if (audioCtx) audioCtx.close();
+  if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+  if (ws) ws.close();
+  stopPlayback();
+  pcmBuf = [];
+  document.getElementById("status").textContent = "状态：已挂断";
+  document.getElementById("btnStart").disabled = false;
+  document.getElementById("btnStop").disabled = true;
+};
+</script>
+</body>
+</html>
+"""
+
+
+def build_app(engine: DuopraLiveEngine) -> FastAPI:
+    app = FastAPI(title="Gemma-4 Duopra 1.0s Live Full-Duplex Server")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> str:
+        return INDEX_HTML
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return {"ok": True, "device": engine.device, "tools": len(engine.catalog.tools), "audio_out": engine.talker is not None}
+
+    @app.websocket("/ws/duplex")
+    async def ws_duplex(ws: WebSocket) -> None:
+        await ws.accept()
+        sess = engine.new_session()
+        try:
+            while True:
+                raw = await ws.receive_text()
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "authorize_personal":
+                    sess["sandbox"].authorize_personal(bool(msg.get("allowed", False)))
+                    continue
+                if mtype == "audio_1s":
+                    pcm_bytes = base64.b64decode(msg["pcm16_b64"])
+                    wav_1s = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                    res = await asyncio.to_thread(engine.step_1s_unit, sess, wav_1s)
+                    await ws.send_text(json.dumps(res, ensure_ascii=False))
+        except WebSocketDisconnect:
+            pass
+
+    return app
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--thinker-path", required=True, help="Path to Stage-2 merged_rl/ (or Stage-1 merged/) Gemma-4 Thinker")
+    ap.add_argument("--duopra-registry", default=None)
+    ap.add_argument("--talker-ckpt", default="", help="Path to Stage-3 repaired Talker checkpoint")
+    ap.add_argument("--no-audio-out", action="store_true", help="Serve text + private tools only (skips Talker/Vocoder)")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    args = ap.parse_args()
+
+    import uvicorn
+
+    reg = Path(args.duopra_registry).resolve() if args.duopra_registry else default_registry_path()
+    engine = DuopraLiveEngine(
+        thinker_path=args.thinker_path,
+        registry_path=reg,
+        talker_ckpt=args.talker_ckpt,
+        enable_audio_out=not args.no_audio_out,
+    )
+    app = build_app(engine)
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
