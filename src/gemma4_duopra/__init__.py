@@ -11,6 +11,7 @@ natively on `google/gemma-4-E2B-it` + 25Hz Talker + CosyVoice2:
 
 from .audio_window import (
     build_lookback_inputs_embeds,
+    enable_gpu_fast_math,
     encode_lookback_audio_tokens,
     forward_gemma4_lookback,
     resolve_audio_special_ids,
@@ -64,6 +65,7 @@ __all__ = [
     "BACKEND_CLOSE",
     "BACKEND_OPEN",
     "build_lookback_inputs_embeds",
+    "enable_gpu_fast_math",
     "encode_lookback_audio_tokens",
     "forward_gemma4_lookback",
     "resolve_audio_special_ids",

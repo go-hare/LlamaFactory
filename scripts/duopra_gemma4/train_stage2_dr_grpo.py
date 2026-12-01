@@ -60,6 +60,8 @@ from gemma4_duopra import (  # noqa: E402
     DuopraTokenIds,
     ToolValidationError,
     default_registry_path,
+    enable_gpu_fast_math,
+    encode_lookback_audio_tokens,
     extract_delegate_actions,
     forward_gemma4_lookback,
     resolve_audio_special_ids,
@@ -204,6 +206,218 @@ def compute_episode_reward(
         r -= 0.4
 
     return float(max(-1.5, min(2.0, r))), diag
+
+
+@torch.no_grad()
+def run_batched_interactive_rollouts(
+    model,
+    episode: Dict[str, Any],
+    data_root: Path,
+    catalog: DuopraCatalog,
+    allowed_splits: Iterable[str],
+    tokenizer,
+    audio_fe: Gemma4AudioFeatureExtractor,
+    tids: DuopraTokenIds,
+    boa_id: int,
+    audio_soft_id: int,
+    eoa_id: int,
+    device: str,
+    batch_size: int = 8,
+    *,
+    do_sample: bool = True,
+    temperature: float = 0.75,
+    top_p: float = 0.92,
+    max_speak_tokens: int = 26,
+    max_private_tokens: int = 136,
+) -> List[Dict[str, Any]]:
+    """Run `batch_size` parallel 1.0s-clock interactive rollouts simultaneously on GPU!
+
+    Encodes all `N_units` 1.48s audio windows ONCE via USM Conformer and executes all `B` lanes
+    in parallel through Gemma-4 KV cache using masked padding + explicit causal `position_ids`.
+    """
+    B = max(1, int(batch_size))
+    units = episode.get("units") or []
+    n_units = len(units)
+    wav, _ = sf.read(str(data_root / episode["session_wav"]), dtype="float32")
+    windows = slice_lookback_windows(wav, n_units)
+    f_all = audio_fe(windows, sampling_rate=SR_16K, return_tensors="pt")
+    feats_all = f_all["input_features"].to(device)
+    fmask_all = f_all["input_features_mask"].to(device)
+
+    # Encode episode audio soft tokens ONCE -> [n_units, 25, H] (8x less USM Conformer work!)
+    flat_audio = encode_lookback_audio_tokens(model, feats_all, fmask_all, keep_tokens=UNIT_AUDIO_TOKENS)
+    unit_audio_bank = flat_audio.view(n_units, UNIT_AUDIO_TOKENS, -1)  # [n_units, 25, H]
+    pad_id = int(unwrap_gemma4_base(model).config.get_text_config().pad_token_id)
+
+    sandboxes = [
+        DuopraSandboxSession(
+            catalog,
+            hot_tools=episode.get("hot_tools") or [],
+            allowed_splits=allowed_splits,
+            personal_authorized=bool(episode.get("personal_authorized", False)),
+            top_k=3,
+            include_discover=True,
+            include_harness=True,
+        )
+        for _ in range(B)
+    ]
+
+    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
+    prefix_ids = bos + enc(episode["system_prompt"]) + enc("<|turn>model\n")
+    L0 = len(prefix_ids)
+
+    pref_t = torch.tensor([prefix_ids] * B, dtype=torch.long, device=device)
+    attn_mask = torch.ones((B, L0), dtype=torch.long, device=device)
+    pos_cursor = torch.full((B,), L0, dtype=torch.long, device=device)
+    pos_0 = torch.arange(L0, dtype=torch.long, device=device).unsqueeze(0).expand(B, L0)
+
+    p0 = forward_gemma4_lookback(model, pref_t, attention_mask=attn_mask, position_ids=pos_0, use_cache=True)
+    pkv = p0.past_key_values
+
+    full_ids: List[List[int]] = [list(prefix_ids) for _ in range(B)]
+    action_mask: List[List[bool]] = [[False] * L0 for _ in range(B)]
+    old_logps: List[List[float]] = [[] for _ in range(B)]
+    unit_modes: List[List[str]] = [[] for _ in range(B)]
+    public_texts: List[List[str]] = [[] for _ in range(B)]
+    private_errors: List[List[str]] = [[] for _ in range(B)]
+    barge_unit = episode.get("barge_unit_idx")
+
+    for t in range(n_units):
+        u_in_list: List[List[int]] = []
+        for b in range(B):
+            if barge_unit is not None and t == barge_unit:
+                sandboxes[b].cancel("user_barge_in")
+            obs_str = sandboxes[b].before_unit_text(t)
+            obs_ids = enc(obs_str) if obs_str else []
+            u_in = [tids.unit_start] + obs_ids + [boa_id] + [audio_soft_id] * UNIT_AUDIO_TOKENS + [eoa_id]
+            u_in_list.append(u_in)
+            full_ids[b].extend(u_in)
+            action_mask[b].extend([False] * len(u_in))
+
+        # Left-pad unit inputs to max_u so every lane's real final token sits at position -1!
+        max_u = max(len(x) for x in u_in_list)
+        u_ids_t = torch.full((B, max_u), pad_id, dtype=torch.long, device=device)
+        u_mask_t = torch.zeros((B, max_u), dtype=torch.long, device=device)
+        u_pos_t = torch.zeros((B, max_u), dtype=torch.long, device=device)
+        for b, seq in enumerate(u_in_list):
+            lu = len(seq)
+            off = max_u - lu
+            u_ids_t[b, off:] = torch.tensor(seq, dtype=torch.long, device=device)
+            u_mask_t[b, off:] = 1
+            u_pos_t[b, off:] = torch.arange(lu, dtype=torch.long, device=device) + pos_cursor[b]
+            pos_cursor[b] += lu
+
+        attn_mask = torch.cat([attn_mask, u_mask_t], dim=1)
+        # Repeat unit t's 25 audio soft tokens across all B lanes -> [B * 25, H]
+        audio_b = unit_audio_bank[t].unsqueeze(0).expand(B, UNIT_AUDIO_TOKENS, -1).reshape(B * UNIT_AUDIO_TOKENS, -1)
+        step_out = forward_gemma4_lookback(
+            model,
+            u_ids_t,
+            attention_mask=attn_mask,
+            position_ids=u_pos_t,
+            past_key_values=pkv,
+            use_cache=True,
+            audio_feats_override=audio_b,
+        )
+        pkv = step_out.past_key_values
+        next_logits = step_out.logits[:, -1, :].float()  # [B, V]
+
+        gen_ids: List[List[int]] = [[] for _ in range(B)]
+        done = [False] * B
+        budgets = [max_speak_tokens] * B
+        step_i = 0
+
+        while not all(done):
+            active_any = False
+            step_toks = torch.full((B, 1), pad_id, dtype=torch.long, device=device)
+            step_mask = torch.zeros((B, 1), dtype=torch.long, device=device)
+            step_pos = torch.zeros((B, 1), dtype=torch.long, device=device)
+
+            log_probs_all = F.log_softmax(next_logits, dim=-1)
+            for b in range(B):
+                if done[b]:
+                    continue
+                if step_i >= budgets[b]:
+                    # Force clean </unit> termination
+                    tok_id = tids.unit_end
+                    done[b] = True
+                else:
+                    if do_sample and temperature > 0.0:
+                        probs = F.softmax(next_logits[b] / temperature, dim=-1)
+                        sp, sidx = torch.sort(probs, descending=True)
+                        cm = torch.cumsum(sp, dim=-1)
+                        sp = sp.masked_fill((cm - sp) > top_p, 0.0)
+                        sp = sp / sp.sum().clamp_min(1e-8)
+                        tok_id = int(sidx[torch.multinomial(sp, 1)].item())
+                    else:
+                        tok_id = int(next_logits[b].argmax(dim=-1).item())
+                    if tok_id == tids.delegate_open:
+                        budgets[b] = max(budgets[b], step_i + max_private_tokens)
+                    elif step_i == 0 and tok_id == tids.listen:
+                        budgets[b] = min(budgets[b], 2)
+                    if tok_id == tids.unit_end or tok_id == tokenizer.eos_token_id:
+                        done[b] = True
+
+                lp = float(log_probs_all[b, tok_id].item())
+                gen_ids[b].append(tok_id)
+                full_ids[b].append(tok_id)
+                action_mask[b].append(True)
+                old_logps[b].append(lp)
+
+                step_toks[b, 0] = tok_id
+                step_mask[b, 0] = 1
+                step_pos[b, 0] = pos_cursor[b]
+                pos_cursor[b] += 1
+                active_any = True
+
+            if not active_any:
+                break
+
+            attn_mask = torch.cat([attn_mask, step_mask], dim=1)
+            dec_out = forward_gemma4_lookback(
+                model,
+                step_toks,
+                attention_mask=attn_mask,
+                position_ids=step_pos,
+                past_key_values=pkv,
+                use_cache=True,
+            )
+            pkv = dec_out.past_key_values
+            next_logits = dec_out.logits[:, -1, :].float()
+            step_i += 1
+
+        # Parse each lane's unit output & submit private actions to its independent sandbox
+        for b in range(B):
+            g_b = gen_ids[b]
+            unit_modes[b].append("listen" if (g_b and g_b[0] == tids.listen) else "speak")
+            raw_s = tokenizer.decode(g_b, skip_special_tokens=False)
+            pub_s, actions, errs = extract_delegate_actions(raw_s, strict=True)
+            public_texts[b].append(pub_s)
+            private_errors[b].extend(errs)
+            for act in actions:
+                try:
+                    sandboxes[b].validate_and_submit(act, latency_units=1)
+                except ToolValidationError as e:
+                    sandboxes[b].enqueue_error(e, call_id=act.get("call_id") if isinstance(act, dict) else None)
+
+    flat_audio_cpu = flat_audio.detach().cpu()
+    return [
+        {
+            "full_ids": full_ids[b],
+            "action_mask": action_mask[b],
+            "old_logps": old_logps[b],
+            "feats_all": feats_all.cpu(),
+            "fmask_all": fmask_all.cpu(),
+            "audio_feats_flat": flat_audio_cpu,
+            "unit_modes": unit_modes[b],
+            "public_texts": public_texts[b],
+            "private_errors": private_errors[b],
+            "accepted_calls": sandboxes[b].accepted_calls,
+            "rejected_calls": sandboxes[b].rejected_calls,
+        }
+        for b in range(B)
+    ]
 
 
 @torch.no_grad()
@@ -408,12 +622,19 @@ def dr_grpo_update_step(
             targets = targets[:n_min]
             old_lp = old_lp[:n_min]
 
-        # Stage-1 SFT reference log-probs via disable_adapter() (0 extra VRAM!)
+        # Stage-1 SFT reference log-probs via disable_adapter() (0 extra VRAM, reuses precomputed audio!)
+        aud_ov = ro.get("audio_feats_flat")
+        if aud_ov is not None:
+            aud_ov = aud_ov.to(device)
         with torch.no_grad(), model.disable_adapter():
-            ref_logits = forward_gemma4_lookback(model, ids, feats, fmask).logits[0, :-1, :][act_mask][: len(targets)]
+            ref_logits = forward_gemma4_lookback(
+                model, ids, feats, fmask, audio_feats_override=aud_ov
+            ).logits[0, :-1, :][act_mask][: len(targets)]
             ref_lp = F.log_softmax(ref_logits.float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1).detach()
 
-        cur_logits = forward_gemma4_lookback(model, ids, feats, fmask).logits[0, :-1, :][act_mask][: len(targets)]
+        cur_logits = forward_gemma4_lookback(
+            model, ids, feats, fmask, audio_feats_override=aud_ov
+        ).logits[0, :-1, :][act_mask][: len(targets)]
         cur_lp = F.log_softmax(cur_logits.float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
 
         log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)
@@ -487,7 +708,10 @@ def main() -> None:
     ap.add_argument("--out-dir", default="saves/duopra_stage2_dr_grpo")
     ap.add_argument("--drive-backup-dir", default="")
     ap.add_argument("--steps", type=int, default=400, help="Number of RL episodes/updates")
-    ap.add_argument("--group-size", type=int, default=8, help="Dr. GRPO group size G (default 8; sequential/micro-batched for 40GB!)")
+    ap.add_argument("--group-size", type=int, default=8, help="Dr. GRPO group size G (default 8)")
+    ap.add_argument("--rollout-batch", type=int, default=8, help="Parallel GPU rollout batch size (8 on 96GB/80GB, 4 on 40GB)")
+    ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable grad checkpointing during RL updates on >=75GB GPUs")
+    ap.add_argument("--optim", choices=["auto", "adamw_8bit", "adamw"], default="auto")
     ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--kl-beta", type=float, default=0.02)
@@ -499,6 +723,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    enable_gpu_fast_math()
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -546,11 +771,19 @@ def main() -> None:
         ),
     )
     trainable = [p for p in model.parameters() if p.requires_grad]
-    try:
-        import bitsandbytes as bnb
-        optimizer = bnb.optim.AdamW8bit(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
-    except Exception:
-        optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    if args.optim in ("auto", "adamw_8bit") and device == "cuda":
+        try:
+            import bitsandbytes as bnb
+            optimizer = bnb.optim.AdamW8bit(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+        except Exception:
+            if args.optim == "adamw_8bit":
+                raise
+            optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01, fused=(device == "cuda"))
+    else:
+        try:
+            optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01, fused=(device == "cuda"))
+        except Exception:
+            optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
 
     # Baseline OOD eval before RL step 1
     base_eval = evaluate_ood_validation(
@@ -570,27 +803,32 @@ def main() -> None:
         if (step - 1) % len(rl_episodes) == 0:
             random.shuffle(rl_episodes)
 
-        # 1) Sample G interactive 1.0s-clock rollouts in eval mode
+        # 1) Sample G interactive 1.0s-clock rollouts in parallel GPU micro-batches (`rollout_batch`!)
         model.eval()
         model.config.use_cache = True
         rollouts: List[Dict[str, Any]] = []
         rewards: List[float] = []
         passes = 0
-        for _ in range(args.group_size):
-            ro = run_interactive_rollout(
+        rem = args.group_size
+        while rem > 0:
+            cur_b = min(rem, max(1, args.rollout_batch))
+            batch_ros = run_batched_interactive_rollouts(
                 model, ep, data_root, catalog, TRAIN_SPLITS, tokenizer, audio_fe, tids,
-                boa_id, audio_soft_id, eoa_id, device,
+                boa_id, audio_soft_id, eoa_id, device, batch_size=cur_b,
                 do_sample=True, temperature=args.temperature,
             )
-            r, diag = compute_episode_reward(ep, ro)
-            rollouts.append(ro)
-            rewards.append(r)
-            passes += int(diag["tool_pass"])
+            for ro in batch_ros:
+                r, diag = compute_episode_reward(ep, ro)
+                rollouts.append(ro)
+                rewards.append(r)
+                passes += int(diag["tool_pass"])
+            rem -= cur_b
 
-        # 2) Dr. GRPO gradient update (gradient checkpointing on for 40GB safety!)
+        # 2) Dr. GRPO gradient update (skips grad checkpointing on >=75GB GPUs for +33% speed!)
         model.train()
         model.config.use_cache = False
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if not args.no_grad_ckpt:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         optimizer.zero_grad(set_to_none=True)
         stats = dr_grpo_update_step(
             model, rollouts, rewards, device, clip_eps=args.clip_eps, kl_beta=args.kl_beta
@@ -598,7 +836,8 @@ def main() -> None:
         if stats["skipped_zero_adv"] < 0.5:
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             optimizer.step()
-        model.gradient_checkpointing_disable()
+        if not args.no_grad_ckpt:
+            model.gradient_checkpointing_disable()
 
         if step % 5 == 0 or step == 1:
             peak_gb = (torch.cuda.max_memory_allocated() / (1024**3)) if device == "cuda" else 0.0

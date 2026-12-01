@@ -21,6 +21,18 @@ import torch
 from .protocol import LOOKBACK_SAMPLES, SR_16K, UNIT_AUDIO_TOKENS, UNIT_SAMPLES, WINDOW_SAMPLES
 
 
+def enable_gpu_fast_math() -> None:
+    """Enable TF32 Tensor Cores & high-throughput matmul on Ampere / Hopper / Blackwell GPUs."""
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+
 def unwrap_gemma4_base(model: Any) -> Any:
     """Return the underlying `Gemma4Model` whether `model` is raw or PEFT-wrapped."""
     base = model
@@ -92,30 +104,37 @@ def encode_lookback_audio_tokens(
 ) -> torch.Tensor:
     """Run batched Gemma-4 USM Conformer on `[N, 147, 128]` and keep rightmost `keep_tokens=25` per unit.
 
-    Returns flattened `[N * keep_tokens, hidden_size]`.
+    Automatically runs under `torch.no_grad()` when `audio_tower` & `embed_audio` are frozen,
+    eliminating Conformer activation memory & backward overhead during LLM-only LoRA training.
     """
     g4_base = unwrap_gemma4_base(model)
-    audio_out = g4_base.get_audio_features(input_features, input_features_mask, return_dict=True)
-    pooler = audio_out.pooler_output            # [N, T_soft, H]
-    enc_mask = audio_out.attention_mask         # [N, T_soft] (True = valid OR False = valid depending on version)
+    audio_trainable = any(
+        p.requires_grad
+        for mod in (getattr(g4_base, "audio_tower", None), getattr(g4_base, "embed_audio", None))
+        if mod is not None
+        for p in mod.parameters()
+    )
+    ctx = torch.enable_grad() if audio_trainable else torch.no_grad()
+    with ctx:
+        audio_out = g4_base.get_audio_features(input_features, input_features_mask, return_dict=True)
+        pooler = audio_out.pooler_output            # [N, T_soft, H]
+        enc_mask = audio_out.attention_mask         # [N, T_soft]
 
-    # Handle both transformers boolean mask conventions cleanly by inspecting each unit's valid rows
-    n_units = pooler.shape[0]
-    sliced: List[torch.Tensor] = []
-    for i in range(n_units):
-        row = pooler[i]
-        if enc_mask is not None:
-            m = enc_mask[i].to(row.device)
-            # In transformers 5.17 Gemma4Model.forward: `audio_mask_from_encoder` True = valid
-            valid = row[m] if int(m.sum().item()) >= keep_tokens else row
-        else:
-            valid = row
-        if valid.shape[0] >= keep_tokens:
-            sliced.append(valid[-keep_tokens:])
-        else:
-            pad = torch.zeros((keep_tokens - valid.shape[0], valid.shape[1]), dtype=valid.dtype, device=valid.device)
-            sliced.append(torch.cat([pad, valid], dim=0))
-    return torch.cat(sliced, dim=0)  # [N * keep_tokens, H]
+        n_units = pooler.shape[0]
+        sliced: List[torch.Tensor] = []
+        for i in range(n_units):
+            row = pooler[i]
+            if enc_mask is not None:
+                m = enc_mask[i].to(row.device)
+                valid = row[m] if int(m.sum().item()) >= keep_tokens else row
+            else:
+                valid = row
+            if valid.shape[0] >= keep_tokens:
+                sliced.append(valid[-keep_tokens:])
+            else:
+                pad = torch.zeros((keep_tokens - valid.shape[0], valid.shape[1]), dtype=valid.dtype, device=valid.device)
+                sliced.append(torch.cat([pad, valid], dim=0))
+        return torch.cat(sliced, dim=0)  # [N * keep_tokens, H]
 
 
 def build_lookback_inputs_embeds(
@@ -124,6 +143,7 @@ def build_lookback_inputs_embeds(
     input_features: Optional[torch.Tensor] = None,
     input_features_mask: Optional[torch.Tensor] = None,
     keep_tokens: int = UNIT_AUDIO_TOKENS,
+    audio_feats_override: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Build exact `(inputs_embeds, per_layer_inputs)` with lookback-sliced 25-token audio scattered in.
 
@@ -146,10 +166,13 @@ def build_lookback_inputs_embeds(
         llm_inputs_embeds = torch.where(mm_mask[..., None], pad_emb.view(1, 1, -1), inputs_embeds)
         per_layer_inputs = g4_base.language_model.get_per_layer_inputs(llm_input_ids, llm_inputs_embeds)
 
-    if input_features is not None and input_features_mask is not None and int(audio_mask.sum().item()) > 0:
-        audio_feats = encode_lookback_audio_tokens(model, input_features, input_features_mask, keep_tokens=keep_tokens)
+    n_slots = int(audio_mask.sum().item())
+    if n_slots > 0 and (audio_feats_override is not None or (input_features is not None and input_features_mask is not None)):
+        if audio_feats_override is not None:
+            audio_feats = audio_feats_override
+        else:
+            audio_feats = encode_lookback_audio_tokens(model, input_features, input_features_mask, keep_tokens=keep_tokens)
         audio_feats = audio_feats.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-        n_slots = int(audio_mask.sum().item())
         if audio_feats.shape[0] != n_slots:
             raise ValueError(
                 f"Lookback audio token mismatch: placeholder slots={n_slots}, sliced audio_feats={audio_feats.shape[0]}"
@@ -172,6 +195,7 @@ def forward_gemma4_lookback(
     use_cache: bool = False,
     output_hidden_states: bool = False,
     keep_tokens: int = UNIT_AUDIO_TOKENS,
+    audio_feats_override: Optional[torch.Tensor] = None,
     **kwargs: Any,
 ) -> Any:
     """Unified Gemma-4 forward with exact 1.48s left-lookback -> 25 active USM tokens per unit."""
@@ -181,6 +205,7 @@ def forward_gemma4_lookback(
         input_features=input_features,
         input_features_mask=input_features_mask,
         keep_tokens=keep_tokens,
+        audio_feats_override=audio_feats_override,
     )
     fwd_kwargs: dict[str, Any] = {
         "inputs_embeds": inputs_embeds,

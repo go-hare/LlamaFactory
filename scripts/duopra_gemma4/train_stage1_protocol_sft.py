@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Stage 1: Duopra-on-Gemma-4-E2B Unit-Level (1.0s Clock + 1.48s Lookback) Protocol SFT.
 
-Optimized for BOTH A100 40GB (~24GB peak VRAM) and A100 80GB:
-  - Reads continuous 16kHz `session_wav` + 1.0s units (`obs` `<backend>` + `target` `<unused0>..<unused7>`)
-    produced by Stage 0 (`train.jsonl` / `valid_id.jsonl`).
-  - Slices exact `1.48s` (`0.48s` left lookback + `1.00s` active unit -> 37 USM soft tokens ->
-    rightmost `25` tokens) via `forward_gemma4_lookback()` matching live streaming 1:1!
-  - Trains LLM LoRA (`r=64`, `q/k/v/o/gate/up/down_proj`) + row-masked `embed_tokens[6:14]` ONLY
-    (zero drift on the 262,136 natural-language embeddings; saves lossless 24KB `protocol_embed_rows.pt`!).
-  - Focal 2.5x upweighting on protocol control tokens (`LISTEN`, `SPEAK`, `CHUNK_EOS`, `TURN_EOS`,
-    `DELEGATE_OPEN`, `DELEGATE_CLOSE`) + zero-extra-VRAM KL Anchor (`--kl-beta 0.04`) via
-    `model.disable_adapter()` on spoken content tokens to prevent catastrophic forgetting.
-  - Supports 8-bit AdamW (`--optim adamw_8bit` default when bitsandbytes installed) + gradient
-    checkpointing (`use_reentrant=False`), checkpoint resume, Drive backup, and BF16 `merged/` export!
+Hardware-accelerated for RTX PRO 6000 (96GB Blackwell) / A100 80GB / A100 40GB:
+  - TF32 Tensor Cores (`enable_gpu_fast_math`) + CUDA Fused AdamW (`fused=True`) + BF16 SDPA!
+  - True GPU micro-batching (`--batch-size 4` on >=75GB GPUs, `--batch-size 1` on 40GB) with
+    async multi-worker PyTorch `DataLoader` (`--num-workers 4`, `pin_memory=True`) so WAV I/O
+    and mel feature extraction NEVER stall the GPU!
+  - `--no-grad-ckpt` on >=75GB GPUs (eliminates ~33% backward activation recomputation overhead!).
+  - Frozen USM Conformer executes under `torch.no_grad()` (`encode_lookback_audio_tokens`) slicing
+    exact rightmost `25` tokens (`[-25:]`) from `1.48s` (`0.48s` left lookback + `1.00s` unit).
+  - Trains LLM LoRA (`r=64`, strictly `language_model.layers.*`) + row-masked `embed_tokens[6:14]`
+    ONLY (zero drift on the 262,136 vocab!) + 2.5x focal protocol weighting + `disable_adapter()`
+    zero-extra-VRAM KL anchor (`--kl-beta 0.04`).
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
@@ -47,6 +47,7 @@ from gemma4_duopra import (  # noqa: E402
     SR_16K,
     UNIT_AUDIO_TOKENS,
     DuopraTokenIds,
+    enable_gpu_fast_math,
     forward_gemma4_lookback,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
@@ -58,11 +59,7 @@ IGNORE_INDEX = -100
 
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
-    return rows
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def encode_session_for_sft(
@@ -76,7 +73,7 @@ def encode_session_for_sft(
     eoa_id: int,
     max_seq_len: int = 2304,
 ) -> Optional[Dict[str, Any]]:
-    """Build single-forward multi-unit `(input_ids, labels, input_features[N,147,128], mask)`."""
+    """Build single-session tensors `(input_ids[L], labels[L], input_features[N,147,128], mask[N,147])`."""
     units = sess.get("units") or []
     if not units:
         return None
@@ -90,10 +87,10 @@ def encode_session_for_sft(
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     input_ids: List[int] = bos + enc(sess["system_prompt"]) + enc("<|turn>model\n")
     labels: List[int] = [IGNORE_INDEX] * len(input_ids)
-    mode_positions: List[Tuple[int, int]] = []  # (target_token_pos, true_mode_id)
+    mode_positions: List[Tuple[int, int]] = []
 
     used_units = 0
-    for ui, u in enumerate(units):
+    for u in units:
         obs_ids = enc(u["obs"]) if u.get("obs") else []
         u_in = [tids.unit_start] + obs_ids + [boa_id] + [audio_soft_id] * UNIT_AUDIO_TOKENS + [eoa_id]
         u_out = enc(u["target"])
@@ -113,12 +110,83 @@ def encode_session_for_sft(
 
     f_out = audio_fe(windows[:used_units], sampling_rate=SR_16K, return_tensors="pt")
     return {
-        "input_ids": torch.tensor([input_ids], dtype=torch.long),
-        "labels": torch.tensor([labels], dtype=torch.long),
-        "input_features": f_out["input_features"],            # [used_units, 147, 128]
-        "input_features_mask": f_out["input_features_mask"],  # [used_units, 147]
+        "input_ids": torch.tensor(input_ids, dtype=torch.long),      # [L]
+        "labels": torch.tensor(labels, dtype=torch.long),            # [L]
+        "input_features": f_out["input_features"],                   # [used_units, 147, 128]
+        "input_features_mask": f_out["input_features_mask"],         # [used_units, 147]
         "mode_positions": mode_positions,
         "used_units": used_units,
+    }
+
+
+class DuopraSFTDataset(Dataset):
+    """Async multi-worker Dataset pre-slicing WAVs and computing 1.48s mel spectrograms on CPU."""
+
+    def __init__(
+        self,
+        rows: List[Dict[str, Any]],
+        data_root: Path,
+        tokenizer_name_or_path: str,
+        tids: DuopraTokenIds,
+        boa_id: int,
+        audio_soft_id: int,
+        eoa_id: int,
+        max_seq_len: int,
+    ) -> None:
+        self.rows = rows
+        self.data_root = data_root
+        self.tok_path = tokenizer_name_or_path
+        self.tids = tids
+        self.boa_id = boa_id
+        self.audio_soft_id = audio_soft_id
+        self.eoa_id = eoa_id
+        self.max_seq_len = max_seq_len
+        self._tok = None
+        self._fe = None
+
+    def _ensure_worker_init(self) -> None:
+        if self._tok is None:
+            self._tok = AutoTokenizer.from_pretrained(self.tok_path)
+            self._fe = Gemma4AudioFeatureExtractor()
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, idx: int) -> Optional[Dict[str, Any]]:
+        self._ensure_worker_init()
+        return encode_session_for_sft(
+            self.rows[idx], self.data_root, self._tok, self._fe,
+            self.tids, self.boa_id, self.audio_soft_id, self.eoa_id,
+            max_seq_len=self.max_seq_len,
+        )
+
+
+def collate_sft_batch(items: List[Optional[Dict[str, Any]]], pad_id: int) -> Optional[Dict[str, Any]]:
+    """Right-pad `[B, L_max]` sequences and concatenate `[sum_units, 147, 128]` audio in exact row order."""
+    valid = [x for x in items if x is not None]
+    if not valid:
+        return None
+    B = len(valid)
+    max_len = max(int(x["input_ids"].shape[0]) for x in valid)
+    input_ids = torch.full((B, max_len), pad_id, dtype=torch.long)
+    labels = torch.full((B, max_len), IGNORE_INDEX, dtype=torch.long)
+    attention_mask = torch.zeros((B, max_len), dtype=torch.long)
+
+    for i, x in enumerate(valid):
+        L = int(x["input_ids"].shape[0])
+        input_ids[i, :L] = x["input_ids"]
+        labels[i, :L] = x["labels"]
+        attention_mask[i, :L] = 1
+
+    feats = torch.cat([x["input_features"] for x in valid], dim=0)
+    fmask = torch.cat([x["input_features_mask"] for x in valid], dim=0)
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "attention_mask": attention_mask,
+        "input_features": feats,
+        "input_features_mask": fmask,
+        "mode_positions": [x["mode_positions"] for x in valid],
     }
 
 
@@ -130,13 +198,12 @@ def compute_duopra_sft_loss(
     kl_beta: float,
     protocol_weight: float = 2.5,
 ) -> Tuple[torch.Tensor, float, float]:
-    """Focal protocol CE loss + optional KL anchor on non-control spoken content tokens."""
+    """Focal protocol CE loss + optional KL anchor on non-control spoken content tokens (supports B>=1)."""
     shift_logits = logits[:, :-1, :].contiguous()
     shift_labels = labels[:, 1:].contiguous()
     valid_mask = shift_labels != IGNORE_INDEX
     if not bool(valid_mask.any()):
-        z = logits.sum() * 0.0
-        return z, 0.0, 0.0
+        return logits.sum() * 0.0, 0.0, 0.0
 
     flat_logits = shift_logits[valid_mask]     # [M, V]
     flat_labels = shift_labels[valid_mask]     # [M]
@@ -158,9 +225,7 @@ def compute_duopra_sft_loss(
         if bool(content_mask.any()):
             cur_lp = F.log_softmax(flat_logits[content_mask].float(), dim=-1)
             ref_lp = F.log_softmax(ref_logits[:, :-1, :].contiguous()[valid_mask][content_mask].float(), dim=-1)
-            # KL(ref || cur) anchors model distribution cleanly toward untouched Gemma-4
-            kl = F.kl_div(cur_lp, ref_lp.exp(), reduction="batchmean")
-            kl = kl.clamp(max=10.0)
+            kl = F.kl_div(cur_lp, ref_lp.exp(), reduction="batchmean").clamp(max=10.0)
             total_loss = ce_loss + kl_beta * kl
             kl_val = float(kl.detach().item())
 
@@ -200,7 +265,9 @@ def export_merged_bf16(model, tokenizer, emb_w: torch.nn.Parameter, merged_dir: 
         w = g4_base.get_input_embeddings().weight
         w[6:14].copy_(saved_rows.to(device=w.device, dtype=w.dtype))
         if hasattr(merged, "lm_head") and merged.lm_head.weight.data_ptr() != w.data_ptr():
-            merged.lm_head.weight[6:14].copy_(saved_rows.to(device=merged.lm_head.weight.device, dtype=merged.lm_head.weight.dtype))
+            merged.lm_head.weight[6:14].copy_(
+                saved_rows.to(device=merged.lm_head.weight.device, dtype=merged.lm_head.weight.dtype)
+            )
     merged_dir.mkdir(parents=True, exist_ok=True)
     merged.save_pretrained(str(merged_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(merged_dir))
@@ -210,17 +277,10 @@ def export_merged_bf16(model, tokenizer, emb_w: torch.nn.Parameter, merged_dir: 
 @torch.no_grad()
 def evaluate_valid_id(
     model,
-    valid_rows: List[Dict[str, Any]],
-    data_root: Path,
-    tokenizer,
-    audio_fe: Gemma4AudioFeatureExtractor,
+    valid_loader: DataLoader,
     tids: DuopraTokenIds,
-    boa_id: int,
-    audio_soft_id: int,
-    eoa_id: int,
     device: str,
-    max_samples: int = 80,
-    max_seq_len: int = 2304,
+    max_batches: int = 24,
 ) -> Dict[str, float]:
     model.eval()
     losses: List[float] = []
@@ -228,34 +288,33 @@ def evaluate_valid_id(
     speak_ok = speak_tot = 0
     del_ok = del_tot = 0
 
-    for sess in valid_rows[:max_samples]:
-        item = encode_session_for_sft(
-            sess, data_root, tokenizer, audio_fe, tids, boa_id, audio_soft_id, eoa_id, max_seq_len=max_seq_len
-        )
-        if item is None:
+    for bi, batch in enumerate(valid_loader):
+        if bi >= max_batches:
+            break
+        if batch is None:
             continue
-        ids = item["input_ids"].to(device)
-        lbl = item["labels"].to(device)
-        feats = item["input_features"].to(device)
-        fmask = item["input_features_mask"].to(device)
+        ids = batch["input_ids"].to(device, non_blocking=True)
+        lbl = batch["labels"].to(device, non_blocking=True)
+        amask = batch["attention_mask"].to(device, non_blocking=True)
+        feats = batch["input_features"].to(device, non_blocking=True)
+        fmask = batch["input_features_mask"].to(device, non_blocking=True)
 
-        out = forward_gemma4_lookback(model, ids, feats, fmask)
+        out = forward_gemma4_lookback(model, ids, feats, fmask, attention_mask=amask)
         _, ce_v, _ = compute_duopra_sft_loss(out.logits, lbl, tids, None, 0.0)
         losses.append(ce_v)
 
-        preds = out.logits[0, :-1, :].argmax(dim=-1).cpu()
-        # Mode accuracy (LISTEN vs SPEAK at start of each unit output)
-        for pos, true_m in item["mode_positions"]:
-            if pos - 1 < len(preds):
-                pm = int(preds[pos - 1].item())
-                if true_m == tids.listen:
-                    listen_tot += 1
-                    listen_ok += int(pm == tids.listen)
-                elif true_m == tids.speak:
-                    speak_tot += 1
-                    speak_ok += int(pm == tids.speak)
-        # Delegate open/close accuracy
-        shift_lbl = lbl[0, 1:].cpu()
+        preds = out.logits[:, :-1, :].argmax(dim=-1).cpu()
+        shift_lbl = lbl[:, 1:].cpu()
+        for row_i, m_list in enumerate(batch["mode_positions"]):
+            for pos, true_m in m_list:
+                if pos - 1 < preds.shape[1]:
+                    pm = int(preds[row_i, pos - 1].item())
+                    if true_m == tids.listen:
+                        listen_tot += 1
+                        listen_ok += int(pm == tids.listen)
+                    elif true_m == tids.speak:
+                        speak_tot += 1
+                        speak_ok += int(pm == tids.speak)
         d_mask = (shift_lbl == tids.delegate_open) | (shift_lbl == tids.delegate_close)
         if bool(d_mask.any()):
             del_tot += int(d_mask.sum().item())
@@ -274,15 +333,18 @@ def evaluate_valid_id(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data-dir", required=True, help="Stage-0C final dir containing train.jsonl & valid_id.jsonl")
+    ap.add_argument("--data-dir", required=True)
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
     ap.add_argument("--out-dir", default="saves/duopra_stage1_sft")
-    ap.add_argument("--drive-backup-dir", default="", help="Optional Google Drive path to mirror best checkpoints")
+    ap.add_argument("--drive-backup-dir", default="")
     ap.add_argument("--epochs", type=float, default=2.0)
-    ap.add_argument("--max-steps", type=int, default=0, help="Override total optimizer steps (0 = use epochs)")
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--batch-size", type=int, default=1, help="GPU micro-batch size (4 on 96GB PRO 6000 / 80GB A100!)")
     ap.add_argument("--grad-accum", type=int, default=16)
+    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable grad checkpointing on >=75GB GPUs (+33% faster!)")
     ap.add_argument("--lr", type=float, default=1.5e-4)
-    ap.add_argument("--embed-lr", type=float, default=6e-4, help="Higher LR strictly on the 8 new <unused0..7> rows")
+    ap.add_argument("--embed-lr", type=float, default=6e-4)
     ap.add_argument("--lora-r", type=int, default=64)
     ap.add_argument("--lora-alpha", type=int, default=128)
     ap.add_argument("--kl-beta", type=float, default=0.04)
@@ -295,6 +357,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    enable_gpu_fast_math()
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -305,23 +368,24 @@ def main() -> None:
 
     train_rows = _load_jsonl(data_root / "train.jsonl")
     valid_rows = _load_jsonl(data_root / "valid_id.jsonl")
-    print(f"📚 Stage-1 Protocol SFT dataset: train={len(train_rows)} | valid_id={len(valid_rows)}", flush=True)
+    print(
+        f"📚 Stage-1 Protocol SFT: train={len(train_rows)} | valid_id={len(valid_rows)} | "
+        f"bs={args.batch_size} × accum={args.grad_accum} (eff_bs={args.batch_size * args.grad_accum}) | "
+        f"grad_ckpt={not args.no_grad_ckpt} | workers={args.num_workers}",
+        flush=True,
+    )
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
 
     tokenizer = AutoTokenizer.from_pretrained(args.base_model)
-    audio_fe = Gemma4AudioFeatureExtractor()
     tids = resolve_duopra_token_ids(tokenizer)
 
     print(f"🚀 Loading {args.base_model} ({dtype}) on {device}...", flush=True)
-    model = Gemma4ForConditionalGeneration.from_pretrained(
-        args.base_model,
-        dtype=dtype,
-    ).to(device)
+    model = Gemma4ForConditionalGeneration.from_pretrained(args.base_model, dtype=dtype).to(device)
     boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tokenizer, model.config)
+    pad_id = int(unwrap_gemma4_base(model).config.get_text_config().pad_token_id)
 
-    # Freeze audio_tower + embed_audio for clean 40GB footprint & stable acoustic front-end
     g4_base = unwrap_gemma4_base(model)
     if getattr(g4_base, "audio_tower", None) is not None:
         g4_base.audio_tower.requires_grad_(False)
@@ -329,7 +393,8 @@ def main() -> None:
         g4_base.embed_audio.requires_grad_(False)
 
     model.config.use_cache = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if not args.no_grad_ckpt:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     from peft import LoraConfig, get_peft_model
 
@@ -338,38 +403,65 @@ def main() -> None:
         lora_alpha=args.lora_alpha,
         lora_dropout=0.05,
         bias="none",
-        # Target strictly LLM nn.Linear layers (audio_tower uses Gemma4ClippableLinear!)
         target_modules=r".*language_model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)$",
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_cfg)
     emb_w = install_protocol_row_mask_hook(model, list(range(6, 14)))
 
-    lora_params = [p for n, p in model.named_parameters() if p.requires_grad and p is not emb_w]
+    lora_params = [p for p in model.parameters() if p.requires_grad and p is not emb_w]
     param_groups = [
         {"params": lora_params, "lr": args.lr, "weight_decay": 0.01},
         {"params": [emb_w], "lr": args.embed_lr, "weight_decay": 0.0},
     ]
 
-    use_8bit = False
+    opt_label = "AdamW"
     if args.optim in ("auto", "adamw_8bit") and device == "cuda":
         try:
             import bitsandbytes as bnb
-
             optimizer = bnb.optim.AdamW8bit(param_groups, betas=(0.9, 0.95))
-            use_8bit = True
-        except Exception as e:
+            opt_label = "AdamW8bit"
+        except Exception:
             if args.optim == "adamw_8bit":
                 raise
-            print(f"⚠️ bitsandbytes unavailable ({e}); using standard AdamW", flush=True)
-            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(device == "cuda"))
+            opt_label = "AdamW(fused)" if device == "cuda" else "AdamW"
     else:
-        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
+        try:
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(device == "cuda"))
+            opt_label = "AdamW(fused)" if device == "cuda" else "AdamW"
+        except Exception:
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
 
     n_train_trainable = sum(p.numel() for p in lora_params) + 8 * emb_w.shape[1]
-    print(f"🔧 Trainable params: {n_train_trainable/1e6:.2f}M (LoRA r={args.lora_r} + 8 embed rows) | 8bit_opt={use_8bit}", flush=True)
+    print(f"🔧 Trainable params: {n_train_trainable/1e6:.2f}M (LoRA r={args.lora_r} + 8 embed rows) | optim={opt_label}", flush=True)
 
-    steps_per_epoch = max(1, len(train_rows) // max(1, args.grad_accum))
+    train_ds = DuopraSFTDataset(train_rows, data_root, args.base_model, tids, boa_id, audio_soft_id, eoa_id, args.max_seq_len)
+    valid_ds = DuopraSFTDataset(valid_rows, data_root, args.base_model, tids, boa_id, audio_soft_id, eoa_id, args.max_seq_len)
+    collate_fn = lambda items: collate_sft_batch(items, pad_id=pad_id)
+
+    nw = max(0, int(args.num_workers))
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=nw,
+        pin_memory=(device == "cuda"),
+        collate_fn=collate_fn,
+        persistent_workers=(nw > 0),
+        prefetch_factor=2 if nw > 0 else None,
+    )
+    valid_loader = DataLoader(
+        valid_ds,
+        batch_size=max(1, args.batch_size),
+        shuffle=False,
+        num_workers=min(2, nw),
+        pin_memory=(device == "cuda"),
+        collate_fn=collate_fn,
+    )
+
+    eff_bs = args.batch_size * args.grad_accum
+    steps_per_epoch = max(1, len(train_rows) // max(1, eff_bs))
     total_steps = args.max_steps if args.max_steps > 0 else max(1, int(math.ceil(steps_per_epoch * args.epochs)))
     warmup_steps = max(10, int(0.05 * total_steps))
 
@@ -387,6 +479,7 @@ def main() -> None:
     ce_buf: List[float] = []
     kl_buf: List[float] = []
     t0 = time.time()
+    step_t0 = time.time()
     history: List[Dict[str, Any]] = []
 
     model.train()
@@ -395,29 +488,24 @@ def main() -> None:
     epoch_idx = 0
     while global_step < total_steps:
         epoch_idx += 1
-        order = list(train_rows)
-        random.shuffle(order)
-        for sess in order:
+        for batch in train_loader:
             if global_step >= total_steps:
                 break
-            item = encode_session_for_sft(
-                sess, data_root, tokenizer, audio_fe, tids, boa_id, audio_soft_id, eoa_id, max_seq_len=args.max_seq_len
-            )
-            if item is None:
+            if batch is None:
                 continue
 
-            ids = item["input_ids"].to(device)
-            lbl = item["labels"].to(device)
-            feats = item["input_features"].to(device)
-            fmask = item["input_features_mask"].to(device)
+            ids = batch["input_ids"].to(device, non_blocking=True)
+            lbl = batch["labels"].to(device, non_blocking=True)
+            amask = batch["attention_mask"].to(device, non_blocking=True)
+            feats = batch["input_features"].to(device, non_blocking=True)
+            fmask = batch["input_features_mask"].to(device, non_blocking=True)
 
-            # Reference logits via disable_adapter() (0 extra model VRAM!)
             ref_logits = None
             if args.kl_beta > 0.0:
                 with torch.no_grad(), model.disable_adapter():
-                    ref_logits = forward_gemma4_lookback(model, ids, feats, fmask).logits.detach()
+                    ref_logits = forward_gemma4_lookback(model, ids, feats, fmask, attention_mask=amask).logits.detach()
 
-            out = forward_gemma4_lookback(model, ids, feats, fmask)
+            out = forward_gemma4_lookback(model, ids, feats, fmask, attention_mask=amask)
             loss, ce_v, kl_v = compute_duopra_sft_loss(
                 out.logits, lbl, tids, ref_logits, args.kl_beta, args.protocol_weight
             )
@@ -437,21 +525,23 @@ def main() -> None:
                 if global_step % 10 == 0 or global_step == 1:
                     peak_gb = (torch.cuda.max_memory_allocated() / (1024**3)) if device == "cuda" else 0.0
                     elapsed = time.time() - t0
+                    dt_s = max(0.01, time.time() - step_t0)
+                    sps = (10 if global_step > 1 else 1) * eff_bs / dt_s
+                    eta_m = (total_steps - global_step) * (dt_s / (10 if global_step > 1 else 1)) / 60.0
+                    step_t0 = time.time()
                     cur_lr = scheduler.get_last_lr()[0]
                     print(
                         f"  [Step {global_step:4d}/{total_steps}] ep={epoch_idx} "
                         f"ce={np.mean(ce_buf):.4f} kl={np.mean(kl_buf):.4f} "
-                        f"lr={cur_lr:.2e} vram={peak_gb:.1f}GB ({elapsed/60:.1f}m)",
+                        f"lr={cur_lr:.2e} {sps:.1f} sess/s vram={peak_gb:.1f}GB "
+                        f"({elapsed/60:.1f}m | ETA {eta_m:.1f}m)",
                         flush=True,
                     )
                     ce_buf.clear()
                     kl_buf.clear()
 
                 if global_step % args.eval_steps == 0 or global_step == total_steps:
-                    metrics = evaluate_valid_id(
-                        model, valid_rows, data_root, tokenizer, audio_fe, tids,
-                        boa_id, audio_soft_id, eoa_id, device, max_seq_len=args.max_seq_len,
-                    )
+                    metrics = evaluate_valid_id(model, valid_loader, tids, device)
                     metrics["step"] = global_step
                     history.append(metrics)
                     print(f"📊 Eval @ step {global_step}: {json.dumps(metrics)}", flush=True)
@@ -467,7 +557,6 @@ def main() -> None:
     (out_dir / "stage1_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
     if not args.skip_merge:
-        # Load best adapter weights if available before merging!
         best_p = out_dir / "best_adapter"
         if (best_p / "protocol_embed_rows.pt").is_file():
             from peft import PeftModel

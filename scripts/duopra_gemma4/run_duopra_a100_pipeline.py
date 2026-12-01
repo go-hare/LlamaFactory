@@ -54,7 +54,9 @@ def main() -> None:
 
     vram_gb = (torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() else 0.0
     is_40g = (0.0 < vram_gb < 60.0)
-    print(f"🖥️  Detected GPU VRAM: {vram_gb:.1f} GiB -> profile={'A100-40GB' if is_40g else 'A100-80GB/CPU'}", flush=True)
+    is_turbo = (vram_gb >= 75.0)  # RTX PRO 6000 96GB Blackwell / A100-80GB / H100-80GB
+    profile = "TURBO-96G/80G" if is_turbo else ("A100-40GB" if is_40g else "STANDARD")
+    print(f"🖥️  Detected GPU VRAM: {vram_gb:.1f} GiB -> profile={profile}", flush=True)
 
     work = Path(args.work_dir).resolve()
     s1_dir = work / "stage1_sft"
@@ -73,13 +75,17 @@ def main() -> None:
             "--out-dir", str(s1_dir),
             "--epochs", str(args.s1_epochs),
             "--max-steps", str(args.s1_max_steps),
-            "--grad-accum", "16" if is_40g else "8",
-            "--max-seq-len", "2048" if is_40g else "2304",
+            "--batch-size", "4" if is_turbo else "1",
+            "--grad-accum", "4" if is_turbo else ("16" if is_40g else "8"),
+            "--num-workers", "4" if is_turbo else "2",
+            "--max-seq-len", "2304" if not is_40g else "2048",
             "--optim", "adamw_8bit" if is_40g else "adamw",
         ]
+        if is_turbo:
+            cmd1.append("--no-grad-ckpt")
         if drv:
             cmd1 += ["--drive-backup-dir", str(drv / "stage1_sft")]
-        _run(cmd1, "Stage 1: Full-Duplex Protocol SFT (1.48s Lookback + KL Anchor)")
+        _run(cmd1, f"Stage 1: Full-Duplex Protocol SFT ({profile}, 1.48s Lookback + KL Anchor)")
 
     if not args.skip_stage2:
         cmd2 = [
@@ -90,10 +96,14 @@ def main() -> None:
             "--out-dir", str(s2_dir),
             "--steps", str(args.s2_steps),
             "--group-size", str(args.s2_group_size),
+            "--rollout-batch", "8" if is_turbo else "4",
+            "--optim", "adamw_8bit" if is_40g else "adamw",
         ]
+        if is_turbo:
+            cmd2.append("--no-grad-ckpt")
         if drv:
             cmd2 += ["--drive-backup-dir", str(drv / "stage2_dr_grpo")]
-        _run(cmd2, "Stage 2: Interactive 1.0s-Clock Full-Duplex Dr. GRPO (OOD Valid Selection)")
+        _run(cmd2, f"Stage 2: Batched Interactive Dr. GRPO ({profile}, OOD Valid Selection)")
 
     rl_thinker = s2_dir / "merged_rl" if (s2_dir / "merged_rl").is_dir() else (s1_dir / "merged")
 
