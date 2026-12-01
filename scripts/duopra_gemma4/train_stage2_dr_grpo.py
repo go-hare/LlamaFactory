@@ -81,7 +81,7 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 
 def _args_match(pred: Dict[str, Any], gold: Dict[str, Any]) -> float:
-    """Normalized soft+exact argument match in [0, 1] for deterministic RL reward."""
+    """Normalized soft+exact argument match in [0, 1] (uses bigram F1 for free-text `task` field)."""
     if not gold:
         return 1.0
     hits = 0.0
@@ -92,7 +92,13 @@ def _args_match(pred: Dict[str, Any], gold: Dict[str, Any]) -> float:
         if pv == gv:
             hits += 1.0
         elif str(pv).strip().lower() == str(gv).strip().lower():
-            hits += 0.9
+            hits += 0.95
+        elif k == "task" and isinstance(pv, str) and isinstance(gv, str) and len(pv.strip()) >= 6:
+            # Free-text background delegation task: score by Chinese bigram / keyword overlap
+            ps = {pv[i : i + 2] for i in range(max(1, len(pv) - 1))}
+            gs = {gv[i : i + 2] for i in range(max(1, len(gv) - 1))}
+            ov = len(ps & gs) / max(1, min(len(ps), len(gs)))
+            hits += min(1.0, ov * 1.4)
     return hits / float(len(gold))
 
 

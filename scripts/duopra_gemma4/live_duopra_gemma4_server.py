@@ -142,11 +142,14 @@ class DuopraLiveEngine:
                         thinker_hidden_size=int(self.model.config.get_text_config().hidden_size),
                         torch_dtype=self.dtype,
                     ).to(self.device).eval()
+                self.talker.prosody_gate_cap = 0.15
                 if self.device == "cuda":
                     self.talker.init_cuda_graph()
 
                 print("🚀 [3/3] Loading CosyVoice2 24kHz Streaming Flow-HiFT Vocoder...", flush=True)
                 self.vocoder = Cosy2StreamingVocoder(device=self.device, use_zero_shot_prompt=False)
+                if self.device == "cuda":
+                    self.vocoder.init_first_chunk_cuda_graph()
             except Exception as e:
                 print(f"⚠️ Talker/Vocoder disabled ({e}); running in text+tool full-duplex mode.", flush=True)
                 self.talker = None
@@ -171,15 +174,19 @@ class DuopraLiveEngine:
         )
         masker = PrivateSpeechMasker(self.tids, tokenizer=self.tokenizer)
         talker_sess = None
+        voc_sess = None
         if self.talker is not None:
             from gemma4_omni_route2.talker import TalkerStreamSession
             talker_sess = TalkerStreamSession()
+        if self.vocoder is not None:
+            voc_sess = self.vocoder.init_session()
 
         return {
             "sys_prompt": sys_prompt,
             "sandbox": sandbox,
             "masker": masker,
             "talker_sess": talker_sess,
+            "voc_sess": voc_sess,
             "pkv": None,
             "lookback_buf": np.zeros(LOOKBACK_SAMPLES, dtype=np.float32),
             "unit_idx": 0,
@@ -332,6 +339,9 @@ class DuopraLiveEngine:
                 sess["masker"].reset()
                 if sess["talker_sess"] is not None:
                     sess["talker_sess"].reset()
+                if self.vocoder is not None and sess["voc_sess"] is not None:
+                    self.vocoder.abort_session(sess["voc_sess"])
+                    sess["voc_sess"] = self.vocoder.init_session()
                 sess["speaking"] = False
 
             public_items, mask_diag = sess["masker"].filter_unit(stream_items, unit_first_token=gen_ids[0])
@@ -362,25 +372,49 @@ class DuopraLiveEngine:
 
             # Talker + CosyVoice2 24kHz audio synthesis STRICTLY from `public_items`!
             pcm24_b64 = ""
-            if self.talker is not None and self.vocoder is not None and public_items and not mask_diag["mute_only"]:
-                try:
-                    pub_ids = [x[0] for x in public_items]
-                    pub_hids = torch.stack([x[1] for x in public_items], dim=0)
-                    units_25hz = self.talker.stream_step(
-                        gemma_tokenizer=self.tokenizer,
-                        new_token_ids=pub_ids,
-                        new_hiddens=pub_hids,
-                        session=sess["talker_sess"],
-                        is_final=mask_diag["saw_turn_eos"],
-                    )
-                    if units_25hz:
-                        wav24 = self.vocoder.decode_units(units_25hz)
-                        pcm16 = np.clip(wav24 * 32767.0, -32768, 32767).astype(np.int16)
-                        pcm24_b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
-                    if mask_diag["saw_turn_eos"]:
-                        sess["talker_sess"].reset()
-                except Exception:
-                    pcm24_b64 = ""
+            if self.talker is not None and self.vocoder is not None and sess["talker_sess"] is not None:
+                should_flush_prev = bool(mask_diag["saw_turn_eos"]) and (
+                    sess["talker_sess"].spoken_char_count > 0 or bool(sess["talker_sess"].buffered_tts_ids)
+                )
+                if public_items or should_flush_prev:
+                    try:
+                        new_units: List[int] = []
+                        for tid, hid, _ in public_items:
+                            new_units.extend(
+                                self.talker.step_gemma_token(
+                                    self.tokenizer,
+                                    int(tid),
+                                    hid,
+                                    sess["talker_sess"],
+                                    is_turn_end=False,
+                                )
+                            )
+                        if mask_diag["saw_turn_eos"]:
+                            flush_h = public_items[-1][1] if public_items else last_hid
+                            new_units.extend(
+                                self.talker.step_gemma_token(
+                                    self.tokenizer,
+                                    int(self.tids.turn_eos),
+                                    flush_h,
+                                    sess["talker_sess"],
+                                    is_turn_end=True,
+                                )
+                            )
+                        wav24 = self.vocoder.push_units(
+                            new_units,
+                            sess["voc_sess"],
+                            finalize=bool(mask_diag["saw_turn_eos"]),
+                        )
+                        if len(wav24) > 0:
+                            pcm16 = np.clip(wav24 * 32767.0, -32768, 32767).astype(np.int16)
+                            pcm24_b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
+                        if mask_diag["saw_turn_eos"]:
+                            sess["talker_sess"].reset()
+                            self.vocoder.abort_session(sess["voc_sess"])
+                            sess["voc_sess"] = self.vocoder.init_session()
+                    except Exception as e:
+                        print(f"⚠️ Talker/Vocoder step error: {e}", flush=True)
+                        pcm24_b64 = ""
 
         return {
             "type": "unit_result",
@@ -484,14 +518,28 @@ document.getElementById("btnStart").onclick = async () => {
     document.getElementById("btnStop").disabled = false;
     ws.send(JSON.stringify({type: "authorize_personal", allowed: document.getElementById("chkAuth").checked}));
     mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, sampleRate: 16000}});
-    audioCtx = new AudioContext({sampleRate: 16000});
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+    const inRate = audioCtx.sampleRate || 16000;
     const src = audioCtx.createMediaStreamSource(mediaStream);
     processor = audioCtx.createScriptProcessor(4096, 1, 1);
     src.connect(processor);
     processor.connect(audioCtx.destination);
     processor.onaudioprocess = (ev) => {
       const ch = ev.inputBuffer.getChannelData(0);
-      for (let i = 0; i < ch.length; i++) pcmBuf.push(ch[i]);
+      if (inRate === 16000) {
+        for (let i = 0; i < ch.length; i++) pcmBuf.push(ch[i]);
+      } else {
+        const ratio = inRate / 16000;
+        const outLen = Math.floor(ch.length / ratio);
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = ch[idx] || 0;
+          const s1 = ch[Math.min(idx + 1, ch.length - 1)] || s0;
+          pcmBuf.push(s0 + frac * (s1 - s0));
+        }
+      }
       while (pcmBuf.length >= 16000) {
         const unit = new Float32Array(pcmBuf.splice(0, 16000));
         const i16 = new Int16Array(16000);
@@ -554,7 +602,16 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
                 msg = json.loads(raw)
                 mtype = msg.get("type")
                 if mtype == "authorize_personal":
-                    sess["sandbox"].authorize_personal(bool(msg.get("allowed", False)))
+                    allowed = bool(msg.get("allowed", False))
+                    sess["sandbox"].authorize_personal(allowed)
+                    if sess["pkv"] is None:
+                        sess["sys_prompt"] = build_duopra_system_prompt(
+                            engine.catalog.format_initial_tools_json(
+                                list(engine.default_hot_tools), include_discover=True, include_harness=True
+                            ),
+                            session_date=time.strftime("%Y-%m-%d"),
+                            personal_authorized=allowed,
+                        )
                     continue
                 if mtype == "audio_1s":
                     pcm_bytes = base64.b64decode(msg["pcm16_b64"])
