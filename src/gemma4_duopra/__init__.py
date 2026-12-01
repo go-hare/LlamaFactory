@@ -10,10 +10,12 @@ natively on `google/gemma-4-E2B-it` + 25Hz Talker + CosyVoice2:
 """
 
 from .audio_window import (
+    apply_gemma4_lm_head,
     build_lookback_inputs_embeds,
     enable_gpu_fast_math,
     encode_lookback_audio_tokens,
     forward_gemma4_lookback,
+    forward_gemma4_lookback_selected_logits,
     resolve_audio_special_ids,
     slice_lookback_windows,
     unwrap_gemma4_base,
@@ -64,10 +66,12 @@ from .tools import (
 __all__ = [
     "BACKEND_CLOSE",
     "BACKEND_OPEN",
+    "apply_gemma4_lm_head",
     "build_lookback_inputs_embeds",
     "enable_gpu_fast_math",
     "encode_lookback_audio_tokens",
     "forward_gemma4_lookback",
+    "forward_gemma4_lookback_selected_logits",
     "resolve_audio_special_ids",
     "slice_lookback_windows",
     "unwrap_gemma4_base",

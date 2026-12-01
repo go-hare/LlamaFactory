@@ -64,6 +64,7 @@ from gemma4_duopra import (  # noqa: E402
     encode_lookback_audio_tokens,
     extract_delegate_actions,
     forward_gemma4_lookback,
+    forward_gemma4_lookback_selected_logits,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
     slice_lookback_windows,
@@ -272,7 +273,9 @@ def run_batched_interactive_rollouts(
     pos_cursor = torch.full((B,), L0, dtype=torch.long, device=device)
     pos_0 = torch.arange(L0, dtype=torch.long, device=device).unsqueeze(0).expand(B, L0)
 
-    p0 = forward_gemma4_lookback(model, pref_t, attention_mask=attn_mask, position_ids=pos_0, use_cache=True)
+    p0 = forward_gemma4_lookback(
+        model, pref_t, attention_mask=attn_mask, position_ids=pos_0, use_cache=True, logits_to_keep=1
+    )
     pkv = p0.past_key_values
 
     full_ids: List[List[int]] = [list(prefix_ids) for _ in range(B)]
@@ -319,6 +322,7 @@ def run_batched_interactive_rollouts(
             past_key_values=pkv,
             use_cache=True,
             audio_feats_override=audio_b,
+            logits_to_keep=1,
         )
         pkv = step_out.past_key_values
         next_logits = step_out.logits[:, -1, :].float()  # [B, V]
@@ -622,19 +626,20 @@ def dr_grpo_update_step(
             targets = targets[:n_min]
             old_lp = old_lp[:n_min]
 
-        # Stage-1 SFT reference log-probs via disable_adapter() (0 extra VRAM, reuses precomputed audio!)
+        # Stage-1 SFT reference log-probs via disable_adapter() (valid-only lm_head -> ~95% less VRAM!)
         aud_ov = ro.get("audio_feats_flat")
         if aud_ov is not None:
             aud_ov = aud_ov.to(device)
+        act_mask_2d = act_mask.unsqueeze(0)
         with torch.no_grad(), model.disable_adapter():
-            ref_logits = forward_gemma4_lookback(
-                model, ids, feats, fmask, audio_feats_override=aud_ov
-            ).logits[0, :-1, :][act_mask][: len(targets)]
+            ref_logits = forward_gemma4_lookback_selected_logits(
+                model, ids, act_mask_2d, feats, fmask, audio_feats_override=aud_ov
+            )[: len(targets)]
             ref_lp = F.log_softmax(ref_logits.float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1).detach()
 
-        cur_logits = forward_gemma4_lookback(
-            model, ids, feats, fmask, audio_feats_override=aud_ov
-        ).logits[0, :-1, :][act_mask][: len(targets)]
+        cur_logits = forward_gemma4_lookback_selected_logits(
+            model, ids, act_mask_2d, feats, fmask, audio_feats_override=aud_ov
+        )[: len(targets)]
         cur_lp = F.log_softmax(cur_logits.float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
 
         log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)

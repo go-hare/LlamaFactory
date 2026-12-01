@@ -183,6 +183,54 @@ def build_lookback_inputs_embeds(
     return inputs_embeds, per_layer_inputs
 
 
+def apply_gemma4_lm_head(model: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Apply Gemma-4 `lm_head` + `final_logit_softcapping` strictly to selected hidden states `[..., H]`."""
+    root = model.get_base_model() if hasattr(model, "get_base_model") else model
+    logits = root.lm_head(hidden_states)
+    cap = getattr(root.config.get_text_config(), "final_logit_softcapping", None)
+    if cap is not None:
+        logits = torch.tanh(logits / cap) * cap
+    return logits
+
+
+def forward_gemma4_lookback_selected_logits(
+    model: Any,
+    input_ids: torch.Tensor,
+    pos_mask: torch.Tensor,
+    input_features: Optional[torch.Tensor] = None,
+    input_features_mask: Optional[torch.Tensor] = None,
+    *,
+    attention_mask: Optional[torch.Tensor] = None,
+    audio_feats_override: Optional[torch.Tensor] = None,
+    keep_tokens: int = UNIT_AUDIO_TOKENS,
+) -> torch.Tensor:
+    """Compute Gemma-4 logits ONLY at `pos_mask` (`[B, L-1]` shifted positions), slashing 262k-vocab VRAM by ~95%!
+
+    Returns `[M, vocab_size]` where `M = int(pos_mask.sum())`, mathematically identical to
+    `forward_gemma4_lookback(...).logits[:, :-1, :][pos_mask]`.
+    """
+    inputs_embeds, per_layer_inputs = build_lookback_inputs_embeds(
+        model,
+        input_ids=input_ids,
+        input_features=input_features,
+        input_features_mask=input_features_mask,
+        keep_tokens=keep_tokens,
+        audio_feats_override=audio_feats_override,
+    )
+    g4_base = unwrap_gemma4_base(model)
+    fwd_kwargs: dict[str, Any] = {
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "use_cache": False,
+        "return_dict": True,
+    }
+    if per_layer_inputs is not None:
+        fwd_kwargs["per_layer_inputs"] = per_layer_inputs
+    base_out = g4_base(**fwd_kwargs)
+    sel_h = base_out.last_hidden_state[:, :-1, :][pos_mask]  # [M, H]
+    return apply_gemma4_lm_head(model, sel_h)
+
+
 def forward_gemma4_lookback(
     model: Any,
     input_ids: torch.Tensor,
@@ -196,6 +244,7 @@ def forward_gemma4_lookback(
     output_hidden_states: bool = False,
     keep_tokens: int = UNIT_AUDIO_TOKENS,
     audio_feats_override: Optional[torch.Tensor] = None,
+    logits_to_keep: int | torch.Tensor = 0,
     **kwargs: Any,
 ) -> Any:
     """Unified Gemma-4 forward with exact 1.48s left-lookback -> 25 active USM tokens per unit."""
@@ -214,6 +263,7 @@ def forward_gemma4_lookback(
         "position_ids": position_ids,
         "use_cache": use_cache,
         "output_hidden_states": output_hidden_states,
+        "logits_to_keep": logits_to_keep,
         "return_dict": True,
         **kwargs,
     }
