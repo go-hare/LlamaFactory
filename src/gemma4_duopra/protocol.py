@@ -138,21 +138,22 @@ def strict_json_loads(raw: str) -> Any:
     return json.loads(raw, object_pairs_hook=_no_dups, parse_constant=_no_const)
 
 
+_DUOPRA_SPLIT_RE = re.compile("(" + "|".join(re.escape(v) for v in DUOPRA_TOKENS.values()) + ")")
+
+
 def resolve_duopra_token_ids(tokenizer) -> DuopraTokenIds:
-    """Resolve exact atomic single-token IDs for all 8 Duopra control tokens on Gemma-4."""
-    missing = [t for t in DUOPRA_TOKENS.values() if tokenizer.encode(t, add_special_tokens=False) == []]
-    if missing:
-        tokenizer.add_tokens(list(DUOPRA_TOKENS.values()), special_tokens=True)
+    """Resolve exact atomic single-token IDs (`6..13`) for all 8 Duopra control tokens on Gemma-4."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
 
     def _id(name: str) -> int:
         tok_s = DUOPRA_TOKENS[name]
+        tid = tokenizer.convert_tokens_to_ids(tok_s)
+        if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+            return int(tid)
         ids = tokenizer.encode(tok_s, add_special_tokens=False)
-        if len(ids) != 1:
-            tid = tokenizer.convert_tokens_to_ids(tok_s)
-            if tid is not None and tid >= 0:
-                return int(tid)
-            raise ValueError(f"Expected single token ID for {name}={tok_s!r}, got {ids}")
-        return int(ids[0])
+        if len(ids) == 1:
+            return int(ids[0])
+        raise ValueError(f"Expected single atomic token ID for {name}={tok_s!r}, got tid={tid}, ids={ids}")
 
     return DuopraTokenIds(
         unit_start=_id("unit_start"),
@@ -164,6 +165,38 @@ def resolve_duopra_token_ids(tokenizer) -> DuopraTokenIds:
         delegate_open=_id("delegate_open"),
         delegate_close=_id("delegate_close"),
     )
+
+
+def encode_duopra_text(tokenizer, text: str, tids: DuopraTokenIds) -> List[int]:
+    """Encode text mapping `<unused0>..<unused7>` strictly to atomic IDs 6..13 (never BPE-split!).
+
+    In Gemma-4's tokenizer, `<unused0>..<unused7>` exist in vocab at IDs 6..13 but are NOT in
+    `added_tokens`, so plain `tokenizer.encode("<unused2><unused1>")` would split them into 7
+    ASCII subwords `['<','unused','2','><','unused','1','>']`. This helper guarantees exact 1-token
+    atomic IDs everywhere (system prompts, targets, observations) with ZERO vocab resize!
+    """
+    if not text:
+        return []
+    tok_to_id = {
+        DUOPRA_TOKENS["unit_start"]: tids.unit_start,
+        DUOPRA_TOKENS["unit_end"]: tids.unit_end,
+        DUOPRA_TOKENS["listen"]: tids.listen,
+        DUOPRA_TOKENS["speak"]: tids.speak,
+        DUOPRA_TOKENS["chunk_eos"]: tids.chunk_eos,
+        DUOPRA_TOKENS["turn_eos"]: tids.turn_eos,
+        DUOPRA_TOKENS["delegate_open"]: tids.delegate_open,
+        DUOPRA_TOKENS["delegate_close"]: tids.delegate_close,
+    }
+    out: List[int] = []
+    for part in _DUOPRA_SPLIT_RE.split(text):
+        if not part:
+            continue
+        tid = tok_to_id.get(part)
+        if tid is not None:
+            out.append(tid)
+        else:
+            out.extend(tokenizer.encode(part, add_special_tokens=False))
+    return out
 
 
 def build_duopra_system_prompt(

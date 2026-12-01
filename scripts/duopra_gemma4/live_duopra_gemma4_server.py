@@ -58,6 +58,7 @@ from gemma4_duopra import (  # noqa: E402
     ToolValidationError,
     build_duopra_system_prompt,
     default_registry_path,
+    encode_duopra_text,
     extract_delegate_actions,
     forward_gemma4_lookback,
     resolve_audio_special_ids,
@@ -189,7 +190,7 @@ class DuopraLiveEngine:
         }
 
     def _prefill_system(self, sess: Dict[str, Any]) -> None:
-        enc = lambda s: self.tokenizer.encode(s, add_special_tokens=False)
+        enc = lambda s: encode_duopra_text(self.tokenizer, s, self.tids)
         bos = [int(self.tokenizer.bos_token_id)] if self.tokenizer.bos_token_id is not None else []
         summary_txt = ""
         if sess["recent_summary"]:
@@ -256,7 +257,7 @@ class DuopraLiveEngine:
             feats = f_out["input_features"].to(self.device)
             fmask = f_out["input_features_mask"].to(self.device)
 
-            enc = lambda s: self.tokenizer.encode(s, add_special_tokens=False)
+            enc = lambda s: encode_duopra_text(self.tokenizer, s, self.tids)
             obs_ids = enc(obs_str) if obs_str else []
             u_in = [self.tids.unit_start] + obs_ids + [self.boa_id] + [self.audio_soft_id] * UNIT_AUDIO_TOKENS + [self.eoa_id]
 

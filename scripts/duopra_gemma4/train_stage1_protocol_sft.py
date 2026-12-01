@@ -48,6 +48,7 @@ from gemma4_duopra import (  # noqa: E402
     UNIT_AUDIO_TOKENS,
     DuopraTokenIds,
     enable_gpu_fast_math,
+    encode_duopra_text,
     forward_gemma4_lookback_selected_logits,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
@@ -83,7 +84,7 @@ def encode_session_for_sft(
     wav, _ = sf.read(str(wav_p), dtype="float32")
     windows = slice_lookback_windows(wav, len(units))
 
-    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    enc = lambda s: encode_duopra_text(tokenizer, s, tids)
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     input_ids: List[int] = bos + enc(sess["system_prompt"]) + enc("<|turn>model\n")
     labels: List[int] = [IGNORE_INDEX] * len(input_ids)
@@ -407,6 +408,10 @@ def main() -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(args.base_model)
     tids = resolve_duopra_token_ids(tokenizer)
+    assert encode_duopra_text(tokenizer, "<unused2><unused1>", tids) == [tids.listen, tids.unit_end], (
+        "Atomic protocol token encoding check failed!"
+    )
+    print(f"🔑 Atomic Duopra token IDs verified: {tids}", flush=True)
 
     print(f"🚀 Loading {args.base_model} ({dtype}) on {device}...", flush=True)
     model = Gemma4ForConditionalGeneration.from_pretrained(args.base_model, dtype=dtype).to(device)

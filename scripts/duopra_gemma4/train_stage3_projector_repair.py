@@ -48,6 +48,7 @@ from gemma4_duopra import (  # noqa: E402
     UNIT_AUDIO_TOKENS,
     DuopraTokenIds,
     PrivateSpeechMasker,
+    encode_duopra_text,
     forward_gemma4_lookback,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
@@ -79,7 +80,7 @@ def build_calib_sample(
     wav, _ = sf.read(str(wav_p), dtype="float32")
     windows = slice_lookback_windows(wav, len(units))
 
-    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    enc = lambda s: encode_duopra_text(tokenizer, s, tids)
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     input_ids: List[int] = bos + enc(row["system_prompt"]) + enc("<|turn>model\n")
     public_pred_positions: List[int] = []  # `pos - 1` predicts public spoken token at `pos`

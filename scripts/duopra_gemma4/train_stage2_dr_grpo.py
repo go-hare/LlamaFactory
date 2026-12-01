@@ -61,6 +61,7 @@ from gemma4_duopra import (  # noqa: E402
     ToolValidationError,
     default_registry_path,
     enable_gpu_fast_math,
+    encode_duopra_text,
     encode_lookback_audio_tokens,
     extract_delegate_actions,
     forward_gemma4_lookback,
@@ -263,7 +264,7 @@ def run_batched_interactive_rollouts(
         for _ in range(B)
     ]
 
-    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    enc = lambda s: encode_duopra_text(tokenizer, s, tids)
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     prefix_ids = bos + enc(episode["system_prompt"]) + enc("<|turn>model\n")
     L0 = len(prefix_ids)
@@ -471,7 +472,7 @@ def run_interactive_rollout(
         fixture_overrides=overrides,
     )
 
-    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    enc = lambda s: encode_duopra_text(tokenizer, s, tids)
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     prefix_ids = bos + enc(episode["system_prompt"]) + enc("<|turn>model\n")
 
