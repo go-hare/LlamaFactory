@@ -120,7 +120,7 @@ class DuopraLiveEngine:
         self.audio_fe = Gemma4AudioFeatureExtractor()
         self.tids: DuopraTokenIds = resolve_duopra_token_ids(self.tokenizer)
         self.model = Gemma4ForConditionalGeneration.from_pretrained(
-            thinker_path, dtype=self.dtype, attn_implementation="sdpa"
+            thinker_path, dtype=self.dtype
         ).to(self.device).eval()
         self.boa_id, self.audio_soft_id, self.eoa_id = resolve_audio_special_ids(self.tokenizer, self.model.config)
 

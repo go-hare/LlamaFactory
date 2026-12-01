@@ -318,7 +318,6 @@ def main() -> None:
     model = Gemma4ForConditionalGeneration.from_pretrained(
         args.base_model,
         dtype=dtype,
-        attn_implementation="sdpa",
     ).to(device)
     boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tokenizer, model.config)
 

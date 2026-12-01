@@ -521,7 +521,7 @@ def main() -> None:
 
     print(f"🚀 Loading Stage-1 merged Thinker from {args.stage1_model}...", flush=True)
     model = Gemma4ForConditionalGeneration.from_pretrained(
-        args.stage1_model, dtype=dtype, attn_implementation="sdpa"
+        args.stage1_model, dtype=dtype
     ).to(device)
     boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tokenizer, model.config)
 

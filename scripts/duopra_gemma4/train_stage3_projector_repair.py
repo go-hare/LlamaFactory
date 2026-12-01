@@ -127,7 +127,7 @@ def extract_hidden_bank(
 ) -> torch.Tensor:
     """Extract float32 `[N_tokens, hidden_size]` spoken predicting hidden states from `model_path`."""
     print(f"🔎 [{label}] Loading {model_path} on {device} to extract aligned spoken hidden states...", flush=True)
-    model = Gemma4ForConditionalGeneration.from_pretrained(model_path, dtype=dtype, attn_implementation="sdpa").to(device).eval()
+    model = Gemma4ForConditionalGeneration.from_pretrained(model_path, dtype=dtype).to(device).eval()
     model.requires_grad_(False)
 
     vecs: List[torch.Tensor] = []

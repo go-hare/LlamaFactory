@@ -149,7 +149,7 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     audio_fe = Gemma4AudioFeatureExtractor()
     tids = resolve_duopra_token_ids(tokenizer)
-    model = Gemma4ForConditionalGeneration.from_pretrained(args.model_path, dtype=dtype, attn_implementation="sdpa").to(device).eval()
+    model = Gemma4ForConditionalGeneration.from_pretrained(args.model_path, dtype=dtype).to(device).eval()
     boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tokenizer, model.config)
 
     split_map = {
