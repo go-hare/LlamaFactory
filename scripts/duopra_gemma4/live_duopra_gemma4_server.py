@@ -260,10 +260,11 @@ class DuopraLiveEngine:
         raw_rms = float(np.sqrt(np.mean(chunk**2) + 1e-12))
         mic_dbfs = round(20.0 * float(np.log10(max(raw_rms, 1e-6))), 1)
 
-        # Gentle AGC to match training loudness (~0.09 RMS / -21 dBFS) without boosting dead room noise
+        # CRITICAL: NEVER amplify room noise floor! Preserving the 25-35 dB speech-vs-silence contrast
+        # is how zero-VAD Gemma-4 knows when the user finishes speaking. Only gently boost real speech (>= -32 dB).
         gain = 1.0
-        if raw_rms >= 0.0045:
-            gain = min(8.0, max(1.0, 0.09 / raw_rms))
+        if raw_rms >= 0.025:
+            gain = min(2.2, max(1.0, 0.09 / raw_rms))
             chunk = np.clip(chunk * gain, -0.95, 0.95).astype(np.float32)
 
         # Save rolling 30s live mic debug recording on server for instant troubleshooting
@@ -276,14 +277,14 @@ class DuopraLiveEngine:
         except Exception:
             pass
 
-        # Idle leading-silence guard: do NOT pollute KV with empty pre-speech room noise before Unit #0!
-        # Lookback buffer still captures the 0.48s pre-roll so the first spoken syllable is 100% intact.
-        if sess["pkv"] is None and raw_rms < 0.0055:
+        # Idle leading-silence guard: do NOT pollute KV with pre-speech ambient noise (< -36.5 dBFS) before Unit #0!
+        if sess["pkv"] is None and raw_rms < 0.015:
             sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
             return {
                 "type": "unit_result",
                 "unit_idx": 0,
                 "mode": "idle",
+                "p_speak": 0.0,
                 "barge_stop": False,
                 "public_text": "",
                 "actions": [],
@@ -351,6 +352,8 @@ class DuopraLiveEngine:
             pkv = out.past_key_values
             next_logits = out.logits[0, -1, :].float()
             last_hid = out.hidden_states[-1][0, -1, :].detach()
+            mode_pair = torch.stack([next_logits[self.tids.listen], next_logits[self.tids.speak]])
+            p_speak = round(float(F.softmax(mode_pair, dim=-1)[1].item()) * 100.0, 1)
 
             gen_ids: List[int] = []
             stream_items: List[Tuple[int, torch.Tensor, bool]] = []
@@ -502,11 +505,11 @@ class DuopraLiveEngine:
                 sess["turn_completed"] = True
                 sess["quiet_after_turn"] = 0
             elif sess["turn_completed"]:
-                if raw_rms < 0.0055 and mode == "listen" and not has_pending:
+                if raw_rms < 0.015 and mode == "listen" and not has_pending:
                     sess["quiet_after_turn"] += 1
                     if sess["quiet_after_turn"] >= 2:
                         self._reset_dialogue_kv(sess)
-                elif raw_rms >= 0.0055:
+                elif raw_rms >= 0.015:
                     sess["turn_completed"] = False
                     sess["quiet_after_turn"] = 0
 
@@ -514,6 +517,7 @@ class DuopraLiveEngine:
             "type": "unit_result",
             "unit_idx": u_idx,
             "mode": mode,
+            "p_speak": p_speak,
             "barge_stop": barge_stop,
             "public_text": pub_text,
             "actions": submitted_events,
@@ -640,7 +644,7 @@ document.getElementById("btnStart").onclick = async () => {
   // Use OS native AudioContext sampleRate (fixes macOS/Chrome -70dB silence bug when forcing 16000Hz!)
   const devId = document.getElementById("micSelect").value;
   try {
-    const audioConstraint = {echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1};
+    const audioConstraint = {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1};
     if (devId) audioConstraint.deviceId = {exact: devId};
     mediaStream = await navigator.mediaDevices.getUserMedia({audio: audioConstraint});
     await refreshMics(mediaStream.getAudioTracks()[0]?.getSettings()?.deviceId || devId);
@@ -708,7 +712,7 @@ document.getElementById("btnStart").onclick = async () => {
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "unit_result") {
-      document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} | ${msg.latency_ms}ms | AGC x${msg.agc_gain ?? 1}`;
+      document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} (P_spk=${msg.p_speak ?? 0}%) | ${msg.latency_ms}ms | AGC x${msg.agc_gain ?? 1}`;
       if (msg.barge_stop) stopPlayback();
       if (msg.public_text) addLog("speechLog", "speak", `[#${msg.unit_idx}] ${msg.public_text}`);
       if (msg.actions && msg.actions.length) addLog("toolLog", "tool", `[#${msg.unit_idx} ACTION] ` + JSON.stringify(msg.actions));
