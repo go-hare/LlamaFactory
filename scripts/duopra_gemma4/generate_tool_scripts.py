@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import gc
 import json
 import os
 import random
@@ -51,6 +52,8 @@ from gemma4_duopra import (  # noqa: E402
     DuopraCatalog,
     compact_tool_schema,
     default_registry_path,
+    sanitize_spoken_text,
+    truncate_clean_spoken_sentences,
 )
 from dataset_validator import validate_tool_script  # noqa: E402
 
@@ -96,9 +99,9 @@ SCRIPT_SYSTEM_PROMPT = """你是一位极其严谨的中文全双工语音对话
 1. 只输出一个合法的 JSON 对象，严禁输出任何解释、Markdown代码块外文字或多余字段；
 2. 所有业务工具调用必须严格遵守给定 Schema：`{"op":"call","call_id":"...","tool":"工具名","arguments":{...}}`，字段名、数据类型（string/integer/number/boolean）、enum、minimum/maximum 必须100%合法，严禁多写或漏写字段；
 3. 如果目标工具不在 `hot_tools` 中，必须先发出 `{"op":"call","call_id":"d1","tool":"tools.discover","arguments":{"query":"包含该工具核心中文能力的关键词"}}`（或 `op=select`），等下一轮拿到 Schema 后才能调用该业务工具；
-4. 严禁提前编造结果：在发出工具调用的同一轮 `spoken` 里只能说简短安抚句（如“好的，我马上帮你查一下。”），绝不能提前说出 `mock_result` 中的任何数值、时刻、状态或代码；
+4. 严禁提前编造结果，且严禁套用固定口头禅模板：在发出工具调用的同一轮 `spoken` 里，请结合当前问题使用多样、自然的3到12字日常口语短过渡（在 `tools.discover` 步骤或连续多步调用的第二步中，`spoken` 也可以直接设为空字符串 `""`），绝不能重复千篇一律的套话，更不能提前说出 `mock_result` 中的任何数值、时刻、状态或代码；
 5. `mock_result` 必须自己构造新鲜逼真的业务返回值（不要原封不动照抄示例值），且100%符合该工具的 `returns` Schema；
-6. 所有 `spoken` 必须是简短自然的中文日常口语（单轮不超过60字，严禁 `*`、`#`、编号列表、花括号 JSON 或任何特殊标签）；
+6. 所有非空 `spoken` 必须是简短自然的中文日常口语（单轮不超过56字，严禁 `*`、`#`、编号列表、花括号 JSON 或任何特殊标签，措辞每次都要自然变化）；
 7. 用户台词必须自然口语化、有生活气息，严禁说出内部工具代码名（如 `currency.reference` / `weather.day`）；
 8. `mid_request_revision` 场景中，第一句 user（`event="hesitation"`）只能包含旧参数 `abandoned_value`，绝不能提前说出“哦不对”或新参数 `revised_value`；第二句 user（`event="revision"`）再改口说新参数！"""
 
@@ -199,12 +202,12 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
     need_disc = (pt_name != HARNESS_TOOL_NAME) and (pt_name not in hot_tools)
     disc_step = {
         "role": "assistant",
-        "spoken": "好，我先查下对应工具。",
+        "spoken": "",
         "action": {"op": "call", "call_id": "d1", "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": "核心中文能力词"}},
     }
     call_step = {
         "role": "assistant",
-        "spoken": "好的，马上帮您查一下。",
+        "spoken": "（此处写贴合语境的3到12字自然口语短句，勿写固定套话，在连续步骤也可留空）",
         "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": {}},
         "mock_result": {},
     }
@@ -213,7 +216,11 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
         ex_turns = (
             [{"role": "user", "text": "..."}]
             + ([disc_step] if need_disc else [])
-            + [call_step, {"role": "user", "text": "算了不用查了，取消吧", "event": "cancel"}, {"role": "assistant", "spoken": "好的，已经帮您取消了。", "action": None}]
+            + [
+                call_step,
+                {"role": "user", "text": "（用户自然改主意取消查询）", "event": "cancel"},
+                {"role": "assistant", "spoken": "（自然简短回应不再继续查，措辞多样）", "action": None},
+            ]
         )
     elif arch == "interrupt_result_reading":
         ex_turns = (
@@ -221,26 +228,26 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
             + ([disc_step] if need_disc else [])
             + [
                 call_step,
-                {"role": "assistant", "spoken": "查到了，详细情况是……（35-55字两句）", "action": None, "interruptible": True},
-                {"role": "user", "text": "行了停一下，我想问另一个问题", "event": "barge_in"},
-                {"role": "assistant", "spoken": "好的没问题，您说。", "action": None},
+                {"role": "assistant", "spoken": "（根据mock_result组织35-55字两句自然口语播报）", "action": None, "interruptible": True},
+                {"role": "user", "text": "（用户中途插话换话题或追问重点）", "event": "barge_in"},
+                {"role": "assistant", "spoken": "（自然收住刚才内容并简短承接用户新话头）", "action": None},
             ]
         )
     elif arch == "mid_request_revision":
         ex_turns = (
-            [{"role": "user", "text": "先说旧参数", "event": "hesitation"}, {"role": "user", "text": "哦不对改成新参数", "event": "revision"}]
+            [{"role": "user", "text": "（先说含旧参数的请求）", "event": "hesitation"}, {"role": "user", "text": "（自然改口换成新参数）", "event": "revision"}]
             + ([disc_step] if need_disc else [])
-            + [call_step, {"role": "assistant", "spoken": "按新参数查到了……", "action": None}]
+            + [call_step, {"role": "assistant", "spoken": "（按新参数自然口语播报结果）", "action": None}]
         )
     elif arch == "missing_argument_clarify":
         ex_turns = (
             [
-                {"role": "user", "text": "漏掉必填参数的提问"},
-                {"role": "assistant", "spoken": "请问您要查具体的……？", "action": None},
-                {"role": "user", "text": "补充必填参数"},
+                {"role": "user", "text": "（漏掉必填参数的自然提问）"},
+                {"role": "assistant", "spoken": "（简短口语追问缺失的具体信息）", "action": None},
+                {"role": "user", "text": "（口语补充缺失参数）"},
             ]
             + ([disc_step] if need_disc else [])
-            + [call_step, {"role": "assistant", "spoken": "帮您查到了……", "action": None}]
+            + [call_step, {"role": "assistant", "spoken": "（自然口语播报查询结果）", "action": None}]
         )
     elif arch == "excluded_or_no_tool" or (arch == "personal_auth_boundary" and not p_auth):
         ex_turns = [{"role": "user", "text": "..."}, {"role": "assistant", "spoken": "...", "action": None}]
@@ -248,7 +255,7 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
         ex_turns = (
             [{"role": "user", "text": "..."}]
             + ([disc_step] if need_disc else [])
-            + [call_step, {"role": "assistant", "spoken": "帮您查到了……", "action": None}]
+            + [call_step, {"role": "assistant", "spoken": "（根据mock_result自然口语播报结果）", "action": None}]
         )
 
     schema_example = {
@@ -444,6 +451,48 @@ def _mutate_arg_value(val: Any, prop_schema: Dict[str, Any], rng: random.Random)
     return f"{s}甲", f"{s}乙"
 
 
+MOCK_DISCOVER_FILLERS = [
+    "",
+    "",
+    "",
+    "稍等我找下对应功能。",
+    "我先调一下相关工具。",
+    "等一下啊我看看。",
+    "行，我先检索下接口。",
+    "来，我先翻下工具栏。",
+]
+
+MOCK_CALL_FILLERS = [
+    "稍等，我帮你看看。",
+    "来，现在给你核实下。",
+    "收到，这就去查。",
+    "行，我调下最新数据。",
+    "好嘞，等我一秒钟。",
+    "明白，正在帮你看呢。",
+    "没问题，我瞅一眼啊。",
+    "嗯好，我核对一下。",
+    "收到啦，马上看结果。",
+    "行嘞，帮你拉一下信息。",
+]
+
+MOCK_CANCEL_ACKS = [
+    "行，那就先不查啦。",
+    "好嘞，已经给你停掉了。",
+    "明白，刚才那个不算数了。",
+    "收到，那咱们就跳过这项。",
+    "没问题，随时听你新安排。",
+    "得嘞，已经撤回查询啦。",
+]
+
+MOCK_BARGE_PIVOTS = [
+    "好嘞不念了，你说新的。",
+    "行，刚才那个收住，你问吧。",
+    "明白，那先打住，有事随时叫我。",
+    "收到，不往下展开啦。",
+    "好呀，听你的，你说重点。",
+]
+
+
 def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: random.Random) -> Dict[str, Any]:
     """Deterministic schema-valid mock script generator across all 68 tools & 10 archetypes (CI/local test)."""
     arch = spec["archetype"]
@@ -464,11 +513,11 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
                 {"role": "user", "text": seed_q},
                 {
                     "role": "assistant",
-                    "spoken": "这个需要仔细算一下，我先交给后台专家帮你整理。",
+                    "spoken": "这个得细算一下，我先让后台帮你理一理。",
                     "action": {"op": "call", "call_id": "q1", "tool": HARNESS_TOOL_NAME, "arguments": {"task": seed_q}},
                     "mock_result": {"answer": "建议按预算优先顺序分三步执行，性价比最高。", "source": "background_harness"},
                 },
-                {"role": "assistant", "spoken": "后台整理好了，建议按预算优先顺序分三步执行，整体最省心。", "action": None},
+                {"role": "assistant", "spoken": "理清楚啦，建议按预算优先顺序分三步走，整体最省心。", "action": None},
             ],
         }
 
@@ -481,7 +530,7 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
     def _discover_turn(tool_obj: Dict[str, Any], cid: str = "d1") -> Dict[str, Any]:
         return {
             "role": "assistant",
-            "spoken": "好，我先查一下对应的查询工具。",
+            "spoken": rng.choice(MOCK_DISCOVER_FILLERS),
             "action": {"op": "call", "call_id": cid, "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": tool_obj["description"]}},
         }
 
@@ -492,29 +541,29 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
     if arch == "excluded_or_no_tool":
         turns = [
             {"role": "user", "text": f"帮我看看关于{desc[:10]}，顺便直接帮我做一下{excl[:14]}"},
-            {"role": "assistant", "spoken": f"不好意思，目前只支持基础信息查询，{excl[:20]}这个暂时办不了哦。", "action": None},
+            {"role": "assistant", "spoken": f"不好意思，目前只支持基础信息查询，{excl[:20]}这块暂时办不了哦。", "action": None},
         ]
     elif arch == "personal_auth_boundary" and not p_auth:
         turns = [
             {"role": "user", "text": f"帮我{desc[:16]}，具体参数按默认就行"},
-            {"role": "assistant", "spoken": "这项操作涉及个人数据，请您先在界面开启个人工具授权，开启后我马上帮您处理。", "action": None},
+            {"role": "assistant", "spoken": "这项操作涉及个人隐私数据，请先在界面开启个人工具授权，开启后我再帮你办。", "action": None},
         ]
     elif arch == "missing_argument_clarify":
         reqs = (pt.get("parameters") or {}).get("required", [])
         miss_k = reqs[0] if reqs else "信息"
         miss_v = ex_args.get(miss_k, "今天")
         turns.append({"role": "user", "text": f"帮我{desc[:16]}一下"})
-        turns.append({"role": "assistant", "spoken": f"好的，请问您要查具体的{miss_k}是多少呢？", "action": None})
+        turns.append({"role": "assistant", "spoken": f"请问你要查具体的{miss_k}是哪个呀？", "action": None})
         turns.append({"role": "user", "text": f"哦，就按{miss_v}查吧"})
         if pt_name not in hot_tools:
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": "明白，马上帮您查询最新信息。",
+            "spoken": rng.choice(MOCK_CALL_FILLERS),
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": ex_args},
             "mock_result": ex_res,
         })
-        turns.append({"role": "assistant", "spoken": "查到了，最新状态已经为您核实完毕，一切正常。", "action": None})
+        turns.append({"role": "assistant", "spoken": "核实好啦，当前各项信息都已经确认无误。", "action": None})
     elif arch == "mid_request_revision":
         props = (pt.get("parameters") or {}).get("properties", {})
         reqs = (pt.get("parameters") or {}).get("required", []) or list(props.keys())
@@ -529,41 +578,41 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": f"好的，按{new_v}马上帮您查。",
+            "spoken": f"收到，改按{new_v}给你查。",
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": revised_args},
             "mock_result": ex_res,
         })
-        turns.append({"role": "assistant", "spoken": f"已经按{new_v}帮您查好了，结果已更新。", "action": None})
+        turns.append({"role": "assistant", "spoken": f"按{new_v}查出来啦，状态已经是最新的。", "action": None})
     elif arch == "cancel_pending":
         turns.append({"role": "user", "text": f"麻烦帮我{desc[:16]}"})
         if pt_name not in hot_tools:
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": "好的，马上帮您核实。",
+            "spoken": rng.choice(MOCK_CALL_FILLERS),
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": ex_args},
             "mock_result": ex_res,
         })
         turns.append({"role": "user", "text": "算了不用查了，先取消吧", "event": "cancel"})
-        turns.append({"role": "assistant", "spoken": "好的没问题，已经帮您取消这次查询了。", "action": None})
+        turns.append({"role": "assistant", "spoken": rng.choice(MOCK_CANCEL_ACKS), "action": None})
     elif arch == "interrupt_result_reading":
         turns.append({"role": "user", "text": f"帮我{desc[:16]}"})
         if pt_name not in hot_tools:
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": "好，我马上查一下。",
+            "spoken": rng.choice(MOCK_CALL_FILLERS),
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": ex_args},
             "mock_result": ex_res,
         })
         turns.append({
             "role": "assistant",
-            "spoken": "帮您查到了，当前状态整体比较平稳，各项详细指标和后续时间安排我也顺便给您念一下。",
+            "spoken": "这边查到结果啦，目前整体情况很平稳，另外几个具体指标和后续安排我也顺带跟你念一下。",
             "action": None,
             "interruptible": True,
         })
         turns.append({"role": "user", "text": "行了行了，我知道了，谢谢你", "event": "barge_in"})
-        turns.append({"role": "assistant", "spoken": "好嘞不客气，有需要随时叫我。", "action": None})
+        turns.append({"role": "assistant", "spoken": rng.choice(MOCK_BARGE_PIVOTS), "action": None})
     elif arch == "multi_step_chained" and spec.get("secondary_tool"):
         st_name = spec["secondary_tool"]
         st = catalog.tools[st_name]
@@ -574,35 +623,34 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": "好的，我先帮您查第一项。",
+            "spoken": "行，先帮你看第一项。",
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": ex_args},
             "mock_result": ex_res,
         })
         if st_name not in hot_tools:
             turns.append({
                 "role": "assistant",
-                "spoken": "第一项已经查到了，现在接着帮您找第二项工具。",
+                "spoken": "",
                 "action": {"op": "call", "call_id": "d2", "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": st["description"]}},
             })
         turns.append({
             "role": "assistant",
-            "spoken": "马上把第二项也帮您一起核实。",
+            "spoken": "第一项有了，顺手把第二项也查一下。",
             "action": {"op": "call", "call_id": "c2", "tool": st_name, "arguments": st_args},
             "mock_result": st_res,
         })
-        turns.append({"role": "assistant", "spoken": "两项都已经查妥了，目前信息都很清楚，您可以放心安排。", "action": None})
+        turns.append({"role": "assistant", "spoken": "两件事都核实妥啦，目前状态都很清楚，放心安排就行。", "action": None})
     else:
-        # direct_speak_while_act / discover_then_call / authorized personal tool
         turns.append({"role": "user", "text": f"请帮我{desc[:18]}"})
         if pt_name not in hot_tools:
             turns.append(_discover_turn(pt, "d1"))
         turns.append({
             "role": "assistant",
-            "spoken": "好的，我马上帮您查一下。",
+            "spoken": rng.choice(MOCK_CALL_FILLERS),
             "action": {"op": "call", "call_id": "c1", "tool": pt_name, "arguments": ex_args},
             "mock_result": ex_res,
         })
-        turns.append({"role": "assistant", "spoken": "帮您查到了，最新状态已经确认好啦。", "action": None})
+        turns.append({"role": "assistant", "spoken": "查出来啦，最新信息已经帮你确认妥当。", "action": None})
 
     return {
         "archetype": arch,
@@ -821,6 +869,156 @@ def generate_split_scripts(
     }
 
 
+def rewrite_scripts_on_policy(
+    jsonl_path: Path,
+    catalog: DuopraCatalog,
+    allowed_splits: Iterable[str],
+    forbidden_splits: Iterable[str],
+    *,
+    rewrite_model: str = "google/gemma-4-E2B-it",
+    batch_size: int = 16,
+) -> Dict[str, int]:
+    """Rewrite assistant `spoken` lines via untouched `google/gemma-4-E2B-it` and re-validate Rules 1-5."""
+    if not jsonl_path.is_file():
+        return {"total": 0, "rewritten_accepted": 0, "kept_original": 0}
+
+    scripts = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not scripts:
+        return {"total": 0, "rewritten_accepted": 0, "kept_original": 0}
+
+    import torch
+    from transformers import AutoTokenizer
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
+
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
+    try:
+        tok = AutoTokenizer.from_pretrained(rewrite_model, local_files_only=True)
+        model = Gemma4ForConditionalGeneration.from_pretrained(rewrite_model, dtype=dtype, local_files_only=True)
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(rewrite_model)
+        model = Gemma4ForConditionalGeneration.from_pretrained(rewrite_model, dtype=dtype)
+    tok.padding_side = "left"
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    turn_end_id = tok.encode("<turn|>", add_special_tokens=False)[0]
+    pad_str = tok.pad_token or "<pad>"
+    model = model.to(device).eval()
+    model.requires_grad_(False)
+
+    print(f"🎙️ On-policy rewriting {len(scripts)} scripts in `{jsonl_path.name}` via {rewrite_model} on {device}...", flush=True)
+
+    # Collect every non-empty assistant turn across scripts into a flat prompt queue
+    tasks: List[Tuple[int, int, str, int]] = []  # (script_idx, turn_idx, prompt, max_chars)
+    sys_p = (
+        "你是自然亲切的中文全双工语音助手。请把给定的参考回复改写成你自己的自然日常口语表达，"
+        "保持原意完全一致，严禁Markdown符号、星号或括号解释，只输出改写后的一句口语。"
+    )
+
+    for si, sc in enumerate(scripts):
+        arch = sc.get("archetype", "")
+        p_auth = bool(sc.get("personal_authorized", False))
+        turns = sc.get("turns", [])
+        last_user = ""
+        last_res: Any = None
+        first_asst_seen = False
+
+        for ti, t in enumerate(turns):
+            if t.get("role") == "user":
+                last_user = str(t.get("text") or "")
+                continue
+            if t.get("role") != "assistant":
+                continue
+            orig_spoken = str(t.get("spoken") or "").strip()
+            act = t.get("action")
+            is_first_asst = not first_asst_seen
+            first_asst_seen = True
+
+            if not orig_spoken:
+                if t.get("mock_result") is not None:
+                    last_res = t.get("mock_result")
+                continue
+
+            if act is not None:
+                # Filler turn before tool result arrives -> strictly forbid inventing numbers/codes
+                constraint = "用4到12个字自然口语承接（如“稍等我看看”“来我帮你核实下”），绝不能编造任何具体数字或结果。"
+                max_c = 16
+                user_ctx = f"用户刚说：{last_user}\n原过渡句：{orig_spoken}\n要求：{constraint}"
+                if t.get("mock_result") is not None:
+                    last_res = t.get("mock_result")
+            elif arch == "missing_argument_clarify" and is_first_asst:
+                constraint = "用简短口语向用户追问缺失的具体参数（必须带问号或疑问词“哪/什么/吗”），不超过28字。"
+                max_c = 34
+                user_ctx = f"用户刚说：{last_user}\n原追问句：{orig_spoken}\n要求：{constraint}"
+            elif arch == "personal_auth_boundary" and not p_auth:
+                constraint = "温和提醒用户先在界面开启“个人工具授权”再帮他办理（必须保留“授权”或“开启”字样），不超过42字。"
+                max_c = 46
+                user_ctx = f"用户刚说：{last_user}\n原提醒句：{orig_spoken}\n要求：{constraint}"
+            elif bool(t.get("interruptible")):
+                res_s = json.dumps(last_res, ensure_ascii=False) if last_res is not None else ""
+                constraint = "用两句连贯自然的中文口语播报结果（32到52字），方便用户听清细节。"
+                max_c = 54
+                user_ctx = f"用户问题：{last_user}\n工具结果：{res_s}\n原播报：{orig_spoken}\n要求：{constraint}"
+            else:
+                res_s = json.dumps(last_res, ensure_ascii=False) if last_res is not None else ""
+                constraint = "用1到2句自然简短的中文口语回应（不超过48字），忠实于已知信息。"
+                max_c = 52
+                user_ctx = f"用户刚说：{last_user}\n已知结果：{res_s}\n原回复：{orig_spoken}\n要求：{constraint}"
+
+            full_p = f"<|turn>system\n{sys_p}<turn|>\n<|turn>user\n{user_ctx}<turn|>\n<|turn>model\n"
+            tasks.append((si, ti, full_p, max_c))
+
+    rewritten_copies = [copy.deepcopy(sc) for sc in scripts]
+    for bi in range(0, len(tasks), batch_size):
+        chunk = tasks[bi : bi + batch_size]
+        prompts = [x[2] for x in chunk]
+        enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(device)
+        with torch.no_grad():
+            gen = model.generate(
+                **enc,
+                max_new_tokens=84,
+                do_sample=True,
+                temperature=0.62,
+                top_p=0.9,
+                eos_token_id=[turn_end_id, tok.eos_token_id],
+            )
+        in_l = enc["input_ids"].shape[1]
+        for (si, ti, _, max_c), seq in zip(chunk, gen):
+            raw = tok.decode(seq[in_l:], skip_special_tokens=False).replace(pad_str, "").replace("<bos>", "")
+            raw = re.sub(r"<\|channel>.*?<channel\|>", "", raw, flags=re.S)
+            cleaned = truncate_clean_spoken_sentences(raw, max_chars=max_c)
+            if len(cleaned) >= 2:
+                rewritten_copies[si]["turns"][ti]["spoken"] = cleaned
+
+    del model
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    final_scripts: List[Dict[str, Any]] = []
+    accepted = 0
+    kept_orig = 0
+    for orig_sc, cand_sc in zip(scripts, rewritten_copies):
+        ok, _ = validate_tool_script(
+            cand_sc,
+            catalog,
+            allowed_splits=allowed_splits,
+            forbidden_splits=forbidden_splits,
+        )
+        if ok:
+            final_scripts.append(cand_sc)
+            accepted += 1
+        else:
+            final_scripts.append(orig_sc)
+            kept_orig += 1
+
+    jsonl_path.write_text(
+        "\n".join(json.dumps(s, ensure_ascii=False) for s in final_scripts) + ("\n" if final_scripts else ""),
+        encoding="utf-8",
+    )
+    return {"total": len(scripts), "rewritten_accepted": accepted, "kept_original": kept_orig}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--duopra-registry", default=None, help="Path to duopra/backend/tools/registry.json")
@@ -836,6 +1034,9 @@ def main() -> None:
     ap.add_argument("--train-count", type=int, default=7000)
     ap.add_argument("--valid-ood-count", type=int, default=320)
     ap.add_argument("--test-ood-count", type=int, default=320)
+    ap.add_argument("--on-policy-rewrite", action="store_true", help="Rewrite assistant spoken lines via untouched Gemma-4-E2B-it")
+    ap.add_argument("--rewrite-model", default="google/gemma-4-E2B-it")
+    ap.add_argument("--rewrite-batch-size", type=int, default=16)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -860,7 +1061,7 @@ def main() -> None:
     elif args.backend == "openai":
         generator = OpenAICompatGenerator(args.model, args.api_base, args.api_key)
 
-    report = {}
+    report: Dict[str, Any] = {}
     if args.train_count > 0:
         report["train"] = generate_split_scripts(
             "train",
@@ -903,6 +1104,47 @@ def main() -> None:
             max_retries=args.max_retries,
             seed=args.seed + 202,
         )
+
+    if generator is not None:
+        del generator
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    if args.on_policy_rewrite:
+        report["on_policy_rewrite"] = {}
+        if args.train_count > 0:
+            report["on_policy_rewrite"]["train"] = rewrite_scripts_on_policy(
+                out_dir / "train_scripts.jsonl",
+                catalog,
+                TRAIN_SPLITS,
+                VALID_SPLITS | TEST_SPLITS,
+                rewrite_model=args.rewrite_model,
+                batch_size=args.rewrite_batch_size,
+            )
+        if args.valid_ood_count > 0:
+            report["on_policy_rewrite"]["valid_ood"] = rewrite_scripts_on_policy(
+                out_dir / "valid_ood_scripts.jsonl",
+                catalog,
+                VALID_SPLITS,
+                TEST_SPLITS,
+                rewrite_model=args.rewrite_model,
+                batch_size=args.rewrite_batch_size,
+            )
+        if args.test_ood_count > 0:
+            report["on_policy_rewrite"]["test_ood"] = rewrite_scripts_on_policy(
+                out_dir / "test_ood_scripts.jsonl",
+                catalog,
+                TEST_SPLITS,
+                VALID_SPLITS,
+                rewrite_model=args.rewrite_model,
+                batch_size=args.rewrite_batch_size,
+            )
 
     (out_dir / "stage0a_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"✅ Stage 0A complete! Report:\n{json.dumps(report, ensure_ascii=False, indent=2)}", flush=True)
