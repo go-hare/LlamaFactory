@@ -17,6 +17,7 @@ Hardware-accelerated for RTX PRO 6000 (96GB Blackwell) / A100 80GB / A100 40GB:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -58,9 +59,105 @@ from gemma4_duopra import (  # noqa: E402
 
 IGNORE_INDEX = -100
 
+STAGE1_PRESETS: Dict[str, Dict[str, Any]] = {
+    "custom": {},
+    "duplex_base": {
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "lr": 8e-5,
+        "embed_lr": 4e-4,
+        "epochs": 1.5,
+        "kl_beta": 0.05,
+        "protocol_weight": 2.0,
+        "kl_include_speak_first": False,
+    },
+    "pilot_tool": {
+        "lora_r": 32,
+        "lora_alpha": 64,
+        "lr": 5e-5,
+        "embed_lr": 1e-4,
+        "max_steps": 180,
+        "eval_steps": 60,
+        "kl_beta": 0.08,
+        "protocol_weight": 2.0,
+        "kl_include_speak_first": True,
+    },
+    "full_tool": {
+        "lora_r": 48,
+        "lora_alpha": 96,
+        "lr": 6e-5,
+        "embed_lr": 1.5e-4,
+        "epochs": 1.5,
+        "kl_beta": 0.06,
+        "protocol_weight": 2.0,
+        "kl_include_speak_first": True,
+    },
+}
+
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def build_public_spoken_kl_mask(
+    labels_1d: torch.Tensor,
+    tids: DuopraTokenIds,
+    *,
+    include_speak_first: bool = False,
+) -> torch.Tensor:
+    """Build exact per-token KL anchor mask (`bool` tensor matching `labels_1d`).
+
+    `True` ONLY on valid supervised (`labels != -100`) public spoken tokens:
+      - `False` on all 8 control IDs (`tids.control_ids`),
+      - `False` on ALL tokens inside `<unused6>...<unused7>` (including unclosed spans until `unit_end`/`turn_eos`),
+      - `False` on the very first token right after `<unused3>` (`tids.speak`) when `not include_speak_first`
+        (raw half-duplex Gemma-4 has never seen `<unused3>`), and `True` when `include_speak_first=True`.
+    """
+    if labels_1d.ndim != 1:
+        raise ValueError(f"Expected 1D labels tensor, got shape {tuple(labels_1d.shape)}")
+    vals = labels_1d.detach().cpu().tolist()
+    controls = tids.control_ids
+    reset_delegate_ids = {tids.unit_end, tids.turn_eos, tids.unit_start, tids.listen}
+
+    mask_list: List[bool] = [False] * len(vals)
+    inside_delegate = False
+    prev_was_speak = False
+
+    for idx, raw_tok in enumerate(vals):
+        tok = int(raw_tok)
+        if tok == IGNORE_INDEX or tok < 0:
+            inside_delegate = False
+            prev_was_speak = False
+            continue
+        if tok == tids.delegate_open:
+            inside_delegate = True
+            prev_was_speak = False
+            continue
+        if tok == tids.delegate_close:
+            inside_delegate = False
+            prev_was_speak = False
+            continue
+        if tok == tids.speak:
+            inside_delegate = False
+            prev_was_speak = True
+            continue
+        if tok in reset_delegate_ids:
+            inside_delegate = False
+            prev_was_speak = False
+            continue
+        if tok in controls:
+            prev_was_speak = False
+            continue
+
+        first_after_speak = prev_was_speak
+        prev_was_speak = False
+        if inside_delegate:
+            continue
+        if first_after_speak and not include_speak_first:
+            continue
+        mask_list[idx] = True
+
+    return torch.tensor(mask_list, dtype=torch.bool, device=labels_1d.device)
 
 
 def encode_session_for_sft(
@@ -73,8 +170,10 @@ def encode_session_for_sft(
     audio_soft_id: int,
     eoa_id: int,
     max_seq_len: int = 2304,
+    *,
+    include_speak_first: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Build single-session tensors `(input_ids[L], labels[L], input_features[N,147,128], mask[N,147])`."""
+    """Build single-session tensors `(input_ids[L], labels[L], kl_mask[L], input_features[N,147,128], mask[N,147])`."""
     units = sess.get("units") or []
     if not units:
         return None
@@ -109,10 +208,13 @@ def encode_session_for_sft(
     if used_units == 0:
         return None
 
+    labels_t = torch.tensor(labels, dtype=torch.long)
+    kl_mask_t = build_public_spoken_kl_mask(labels_t, tids, include_speak_first=include_speak_first)
     f_out = audio_fe(windows[:used_units], sampling_rate=SR_16K, return_tensors="pt")
     return {
         "input_ids": torch.tensor(input_ids, dtype=torch.long),      # [L]
-        "labels": torch.tensor(labels, dtype=torch.long),            # [L]
+        "labels": labels_t,                                          # [L]
+        "kl_mask": kl_mask_t,                                        # [L]
         "input_features": f_out["input_features"],                   # [used_units, 147, 128]
         "input_features_mask": f_out["input_features_mask"],         # [used_units, 147]
         "mode_positions": mode_positions,
@@ -133,6 +235,8 @@ class DuopraSFTDataset(Dataset):
         audio_soft_id: int,
         eoa_id: int,
         max_seq_len: int,
+        *,
+        include_speak_first: bool = False,
     ) -> None:
         self.rows = rows
         self.data_root = data_root
@@ -142,6 +246,7 @@ class DuopraSFTDataset(Dataset):
         self.audio_soft_id = audio_soft_id
         self.eoa_id = eoa_id
         self.max_seq_len = max_seq_len
+        self.include_speak_first = include_speak_first
         self._tok = None
         self._fe = None
 
@@ -159,10 +264,17 @@ class DuopraSFTDataset(Dataset):
             self.rows[idx], self.data_root, self._tok, self._fe,
             self.tids, self.boa_id, self.audio_soft_id, self.eoa_id,
             max_seq_len=self.max_seq_len,
+            include_speak_first=self.include_speak_first,
         )
 
 
-def collate_sft_batch(items: List[Optional[Dict[str, Any]]], pad_id: int) -> Optional[Dict[str, Any]]:
+def collate_sft_batch(
+    items: List[Optional[Dict[str, Any]]],
+    pad_id: int,
+    *,
+    tids: Optional[DuopraTokenIds] = None,
+    include_speak_first: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Right-pad `[B, L_max]` sequences and concatenate `[sum_units, 147, 128]` audio in exact row order."""
     valid = [x for x in items if x is not None]
     if not valid:
@@ -171,12 +283,19 @@ def collate_sft_batch(items: List[Optional[Dict[str, Any]]], pad_id: int) -> Opt
     max_len = max(int(x["input_ids"].shape[0]) for x in valid)
     input_ids = torch.full((B, max_len), pad_id, dtype=torch.long)
     labels = torch.full((B, max_len), IGNORE_INDEX, dtype=torch.long)
+    kl_mask = torch.zeros((B, max_len), dtype=torch.bool)
     attention_mask = torch.zeros((B, max_len), dtype=torch.long)
 
     for i, x in enumerate(valid):
         L = int(x["input_ids"].shape[0])
         input_ids[i, :L] = x["input_ids"]
         labels[i, :L] = x["labels"]
+        if "kl_mask" in x:
+            kl_mask[i, :L] = x["kl_mask"].to(dtype=torch.bool)
+        elif tids is not None:
+            kl_mask[i, :L] = build_public_spoken_kl_mask(
+                x["labels"], tids, include_speak_first=include_speak_first
+            )
         attention_mask[i, :L] = 1
 
     feats = torch.cat([x["input_features"] for x in valid], dim=0)
@@ -184,6 +303,7 @@ def collate_sft_batch(items: List[Optional[Dict[str, Any]]], pad_id: int) -> Opt
     return {
         "input_ids": input_ids,
         "labels": labels,
+        "kl_mask": kl_mask,
         "attention_mask": attention_mask,
         "input_features": feats,
         "input_features_mask": fmask,
@@ -198,17 +318,17 @@ def compute_selected_sft_loss(
     ref_flat_logits: Optional[torch.Tensor],
     kl_beta: float,
     protocol_weight: float = 2.5,
+    flat_kl_mask: Optional[torch.Tensor] = None,
+    *,
+    include_speak_first: bool = False,
 ) -> Tuple[torch.Tensor, float, float]:
-    """Focal protocol CE loss + optional KL anchor operating ONLY on valid `[M, V]` logits (~95% less VRAM!)."""
+    """Focal protocol CE loss + public-spoken KL anchor operating ONLY on valid `[M, V]` logits."""
     if flat_labels.numel() == 0:
         return flat_logits.sum() * 0.0, 0.0, 0.0
 
     per_tok_ce = F.cross_entropy(flat_logits.float(), flat_labels, reduction="none")
 
-    ctrl_ids = [
-        tids.listen, tids.speak, tids.chunk_eos, tids.turn_eos,
-        tids.delegate_open, tids.delegate_close, tids.unit_end,
-    ]
+    ctrl_ids = sorted(tids.control_ids)
     ctrl_t = torch.tensor(ctrl_ids, device=flat_labels.device, dtype=flat_labels.dtype)
     is_ctrl = torch.isin(flat_labels, ctrl_t)
     weights = torch.where(is_ctrl, torch.full_like(per_tok_ce, protocol_weight), torch.ones_like(per_tok_ce))
@@ -217,11 +337,14 @@ def compute_selected_sft_loss(
     kl_val = 0.0
     total_loss = ce_loss
     if ref_flat_logits is not None and kl_beta > 0.0:
-        content_mask = ~is_ctrl
-        if bool(content_mask.any()):
-            cur_lp = F.log_softmax(flat_logits[content_mask].float(), dim=-1)
-            ref_lp = F.log_softmax(ref_flat_logits[content_mask].float(), dim=-1)
-            kl = F.kl_div(cur_lp, ref_lp.exp(), reduction="batchmean").clamp(max=10.0)
+        if flat_kl_mask is not None:
+            kl_m = flat_kl_mask.to(device=flat_labels.device, dtype=torch.bool)
+        else:
+            kl_m = build_public_spoken_kl_mask(flat_labels, tids, include_speak_first=include_speak_first)
+        if bool(kl_m.any()):
+            cur_lp = F.log_softmax(flat_logits[kl_m].float(), dim=-1)
+            ref_lp = F.log_softmax(ref_flat_logits[kl_m].float(), dim=-1)
+            kl = F.kl_div(cur_lp, ref_lp, reduction="batchmean", log_target=True).clamp(min=0.0, max=10.0)
             total_loss = ce_loss + kl_beta * kl
             kl_val = float(kl.detach().item())
 
@@ -235,16 +358,35 @@ def compute_duopra_sft_loss(
     ref_logits: Optional[torch.Tensor],
     kl_beta: float,
     protocol_weight: float = 2.5,
+    kl_mask: Optional[torch.Tensor] = None,
+    *,
+    include_speak_first: bool = False,
 ) -> Tuple[torch.Tensor, float, float]:
     """Backward-compatible wrapper over `compute_selected_sft_loss` for full `[B, L, V]` logits."""
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != IGNORE_INDEX
     if not bool(valid_mask.any()):
         return logits.sum() * 0.0, 0.0, 0.0
+    if kl_mask is None:
+        kl_rows = [
+            build_public_spoken_kl_mask(labels[row_i], tids, include_speak_first=include_speak_first)
+            for row_i in range(labels.shape[0])
+        ]
+        kl_mask = torch.stack(kl_rows, dim=0)
     flat_logits = logits[:, :-1, :][valid_mask]
     flat_labels = shift_labels[valid_mask]
+    flat_kl_mask = kl_mask[:, 1:][valid_mask]
     ref_flat = ref_logits[:, :-1, :][valid_mask] if ref_logits is not None else None
-    return compute_selected_sft_loss(flat_logits, flat_labels, tids, ref_flat, kl_beta, protocol_weight)
+    return compute_selected_sft_loss(
+        flat_logits,
+        flat_labels,
+        tids,
+        ref_flat,
+        kl_beta,
+        protocol_weight,
+        flat_kl_mask=flat_kl_mask,
+        include_speak_first=include_speak_first,
+    )
 
 
 def install_protocol_row_mask_hook(model, control_ids: List[int]) -> torch.nn.Parameter:
@@ -289,6 +431,29 @@ def export_merged_bf16(model, tokenizer, emb_w: torch.nn.Parameter, merged_dir: 
     print(f"✅ Merged BF16 Thinker saved at {merged_dir}", flush=True)
 
 
+@contextlib.contextmanager
+def reference_forward_context(
+    model,
+    emb_w: Optional[torch.nn.Parameter] = None,
+    orig_ctrl_rows: Optional[torch.Tensor] = None,
+) -> Iterator[None]:
+    """Disable LoRA adapter and temporarily swap `embed_tokens[6:14]` back to `orig_ctrl_rows`."""
+    saved_ctrl: Optional[torch.Tensor] = None
+    with torch.no_grad():
+        if emb_w is not None and orig_ctrl_rows is not None:
+            saved_ctrl = emb_w.data[6:14].clone()
+            emb_w.data[6:14].copy_(orig_ctrl_rows.to(device=emb_w.device, dtype=emb_w.dtype))
+        try:
+            if hasattr(model, "disable_adapter"):
+                with model.disable_adapter():
+                    yield
+            else:
+                yield
+        finally:
+            if emb_w is not None and saved_ctrl is not None:
+                emb_w.data[6:14].copy_(saved_ctrl)
+
+
 @torch.no_grad()
 def evaluate_valid_id(
     model,
@@ -296,9 +461,15 @@ def evaluate_valid_id(
     tids: DuopraTokenIds,
     device: str,
     max_batches: int = 24,
+    *,
+    emb_w: Optional[torch.nn.Parameter] = None,
+    orig_ctrl_rows: Optional[torch.Tensor] = None,
+    protocol_weight: float = 2.5,
+    include_speak_first: bool = False,
 ) -> Dict[str, float]:
     model.eval()
     losses: List[float] = []
+    kl_losses: List[float] = []
     listen_ok = listen_tot = 0
     speak_ok = speak_tot = 0
     del_ok = del_tot = 0
@@ -318,12 +489,33 @@ def evaluate_valid_id(
         valid_mask = shift_lbl != IGNORE_INDEX
         if not bool(valid_mask.any()):
             continue
+
+        ref_flat_logits = None
+        if hasattr(model, "disable_adapter"):
+            with reference_forward_context(model, emb_w, orig_ctrl_rows):
+                ref_flat_logits = forward_gemma4_lookback_selected_logits(
+                    model, ids, valid_mask, feats, fmask, attention_mask=amask
+                ).detach()
+
         flat_logits = forward_gemma4_lookback_selected_logits(
             model, ids, valid_mask, feats, fmask, attention_mask=amask
         )
         flat_lbl = shift_lbl[valid_mask]
-        _, ce_v, _ = compute_selected_sft_loss(flat_logits, flat_lbl, tids, None, 0.0)
+        flat_kl_mask = None
+        if "kl_mask" in batch:
+            flat_kl_mask = batch["kl_mask"].to(device, non_blocking=True)[:, 1:][valid_mask]
+        _, ce_v, kl_v = compute_selected_sft_loss(
+            flat_logits,
+            flat_lbl,
+            tids,
+            ref_flat_logits,
+            1.0 if ref_flat_logits is not None else 0.0,
+            protocol_weight=protocol_weight,
+            flat_kl_mask=flat_kl_mask,
+            include_speak_first=include_speak_first,
+        )
         losses.append(ce_v)
+        kl_losses.append(kl_v)
 
         flat_preds = flat_logits.argmax(dim=-1).cpu()
         flat_lbl_cpu = flat_lbl.cpu()
@@ -352,6 +544,7 @@ def evaluate_valid_id(
     tot_m = listen_tot + speak_tot
     return {
         "val_ce": round(float(np.mean(losses)) if losses else 9.9, 4),
+        "val_kl": round(float(np.mean(kl_losses)) if kl_losses else 0.0, 4),
         "mode_acc": round((listen_ok + speak_ok) / max(1, tot_m), 4),
         "listen_acc": round(listen_ok / max(1, listen_tot), 4),
         "speak_acc": round(speak_ok / max(1, speak_tot), 4),
@@ -359,8 +552,18 @@ def evaluate_valid_id(
     }
 
 
-def main() -> None:
+def resolve_sft_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--preset", choices=list(STAGE1_PRESETS.keys()), default="custom")
+    pre_args, _ = pre.parse_known_args(argv)
+
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--preset",
+        choices=list(STAGE1_PRESETS.keys()),
+        default="custom",
+        help="Low-drift hyperparameter preset (overridden by explicit CLI flags)",
+    )
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
     ap.add_argument("--out-dir", default="saves/duopra_stage1_sft")
@@ -377,13 +580,27 @@ def main() -> None:
     ap.add_argument("--lora-alpha", type=int, default=128)
     ap.add_argument("--kl-beta", type=float, default=0.04)
     ap.add_argument("--protocol-weight", type=float, default=2.5)
+    ap.add_argument(
+        "--kl-include-speak-first",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include token immediately after <unused3> in KL mask (False for raw Gemma-4, True on Duplex-Base)",
+    )
     ap.add_argument("--max-seq-len", type=int, default=2304)
     ap.add_argument("--eval-steps", type=int, default=100)
     ap.add_argument("--save-steps", type=int, default=200)
     ap.add_argument("--optim", choices=["auto", "adamw_8bit", "adamw"], default="auto")
     ap.add_argument("--skip-merge", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
+
+    preset_defaults = STAGE1_PRESETS.get(pre_args.preset, {})
+    if preset_defaults:
+        ap.set_defaults(**preset_defaults)
+    return ap.parse_args(argv)
+
+
+def main() -> None:
+    args = resolve_sft_args()
 
     enable_gpu_fast_math()
     random.seed(args.seed)
@@ -397,8 +614,10 @@ def main() -> None:
     train_rows = _load_jsonl(data_root / "train.jsonl")
     valid_rows = _load_jsonl(data_root / "valid_id.jsonl")
     print(
-        f"📚 Stage-1 Protocol SFT: train={len(train_rows)} | valid_id={len(valid_rows)} | "
+        f"📚 Stage-1 Protocol SFT [preset={args.preset}]: train={len(train_rows)} | valid_id={len(valid_rows)} | "
         f"bs={args.batch_size} × accum={args.grad_accum} (eff_bs={args.batch_size * args.grad_accum}) | "
+        f"lr={args.lr:.2e} embed_lr={args.embed_lr:.2e} r={args.lora_r}/{args.lora_alpha} "
+        f"kl_beta={args.kl_beta} spk_first_kl={args.kl_include_speak_first} | "
         f"grad_ckpt={not args.no_grad_ckpt} | workers={args.num_workers}",
         flush=True,
     )
@@ -440,6 +659,7 @@ def main() -> None:
     )
     model = get_peft_model(model, lora_cfg)
     emb_w = install_protocol_row_mask_hook(model, list(range(6, 14)))
+    orig_ctrl_rows = emb_w.detach()[6:14].clone()
 
     lora_params = [p for p in model.parameters() if p.requires_grad and p is not emb_w]
     param_groups = [
@@ -468,9 +688,34 @@ def main() -> None:
     n_train_trainable = sum(p.numel() for p in lora_params) + 8 * emb_w.shape[1]
     print(f"🔧 Trainable params: {n_train_trainable/1e6:.2f}M (LoRA r={args.lora_r} + 8 embed rows) | optim={opt_label}", flush=True)
 
-    train_ds = DuopraSFTDataset(train_rows, data_root, args.base_model, tids, boa_id, audio_soft_id, eoa_id, args.max_seq_len)
-    valid_ds = DuopraSFTDataset(valid_rows, data_root, args.base_model, tids, boa_id, audio_soft_id, eoa_id, args.max_seq_len)
-    collate_fn = lambda items: collate_sft_batch(items, pad_id=pad_id)
+    train_ds = DuopraSFTDataset(
+        train_rows,
+        data_root,
+        args.base_model,
+        tids,
+        boa_id,
+        audio_soft_id,
+        eoa_id,
+        args.max_seq_len,
+        include_speak_first=args.kl_include_speak_first,
+    )
+    valid_ds = DuopraSFTDataset(
+        valid_rows,
+        data_root,
+        args.base_model,
+        tids,
+        boa_id,
+        audio_soft_id,
+        eoa_id,
+        args.max_seq_len,
+        include_speak_first=args.kl_include_speak_first,
+    )
+    collate_fn = lambda items: collate_sft_batch(
+        items,
+        pad_id=pad_id,
+        tids=tids,
+        include_speak_first=args.kl_include_speak_first,
+    )
 
     nw = max(0, int(args.num_workers))
     train_loader = DataLoader(
@@ -537,11 +782,12 @@ def main() -> None:
             if not bool(valid_mask.any()):
                 continue
             flat_lbl = shift_lbl[valid_mask]
+            flat_kl_mask = batch["kl_mask"].to(device, non_blocking=True)[:, 1:][valid_mask]
 
             # Valid-only `lm_head`: computes 262k-vocab projection ONLY on ~6% valid reply tokens (~20GB VRAM saved!)
             ref_flat_logits = None
             if args.kl_beta > 0.0:
-                with torch.no_grad(), model.disable_adapter():
+                with reference_forward_context(model, emb_w, orig_ctrl_rows):
                     ref_flat_logits = forward_gemma4_lookback_selected_logits(
                         model, ids, valid_mask, feats, fmask, attention_mask=amask
                     ).detach()
@@ -550,7 +796,14 @@ def main() -> None:
                 model, ids, valid_mask, feats, fmask, attention_mask=amask
             )
             loss, ce_v, kl_v = compute_selected_sft_loss(
-                cur_flat_logits, flat_lbl, tids, ref_flat_logits, args.kl_beta, args.protocol_weight
+                cur_flat_logits,
+                flat_lbl,
+                tids,
+                ref_flat_logits,
+                args.kl_beta,
+                args.protocol_weight,
+                flat_kl_mask=flat_kl_mask,
+                include_speak_first=args.kl_include_speak_first,
             )
             (loss / float(args.grad_accum)).backward()
 
@@ -584,7 +837,16 @@ def main() -> None:
                     kl_buf.clear()
 
                 if global_step % args.eval_steps == 0 or global_step == total_steps:
-                    metrics = evaluate_valid_id(model, valid_loader, tids, device)
+                    metrics = evaluate_valid_id(
+                        model,
+                        valid_loader,
+                        tids,
+                        device,
+                        emb_w=emb_w,
+                        orig_ctrl_rows=orig_ctrl_rows,
+                        protocol_weight=args.protocol_weight,
+                        include_speak_first=args.kl_include_speak_first,
+                    )
                     metrics["step"] = global_step
                     history.append(metrics)
                     print(f"📊 Eval @ step {global_step}: {json.dumps(metrics)}", flush=True)

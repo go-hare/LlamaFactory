@@ -31,7 +31,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -74,6 +74,7 @@ from gemma4_duopra import (  # noqa: E402
 
 IGNORE_INDEX = -100
 _MARKDOWN_BAD_RE = re.compile(r"(\*\*|__|```|<\|channel>|\{\s*\"op\")")
+_BACKCHANNEL_LOOP_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对)+[。！？!?]?$")
 
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -129,9 +130,14 @@ def compute_episode_reward(
         "cut_in": False,
         "private_violation": len(private_errors) > 0,
         "false_call": False,
+        "false_speak_on_idle": False,
+        "missed_speak": False,
+        "timely_speak": False,
+        "speak_delay_units": None,
+        "degenerate_speech": False,
     }
 
-    # 1. Hard speech-gate & format discipline
+    # 1. Hard speech-gate, format discipline & anti-loop / anti-prompt-echo check
     if private_errors:
         r -= 1.0
     for pt in public_texts:
@@ -139,9 +145,55 @@ def compute_episode_reward(
             r -= 0.4
             break
 
-    # 2. Tool execution accuracy vs hallucinated / rejected calls
+    has_prompt_echo = any((pt and ("口语内容" in pt or "单个完整JSON" in pt)) for pt in public_texts)
+    spoken_nonempty = [
+        pt.strip()
+        for idx, pt in enumerate(public_texts)
+        if pt and pt.strip() and (idx >= len(unit_modes) or unit_modes[idx] == "speak")
+    ]
+    has_bc_loop = any(
+        bool(_BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k]))
+        and bool(_BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k + 1]))
+        for k in range(len(spoken_nonempty) - 1)
+    )
+    if has_prompt_echo or has_bc_loop:
+        diag["degenerate_speech"] = True
+        r -= 1.0
+
     biz_calls = [c for c in accepted if c["op"] == "call"]
     disc_calls = [c for c in accepted if c["op"] == "select"]
+
+    gold_listen_units = [
+        i for i, u in enumerate(gold_units)
+        if str(u.get("target") or "").startswith(DUOPRA_TOKENS["listen"])
+    ]
+    gold_speak_units = [
+        i for i, u in enumerate(gold_units)
+        if str(u.get("target") or "").startswith(DUOPRA_TOKENS["speak"])
+    ]
+
+    # 1b. Idle / pure-silence episodes (`not expected_calls` and zero gold `<unused3>` units)
+    is_idle_episode = (
+        not expected_calls
+        and len(gold_speak_units) == 0
+        and (len(gold_units) > 0 or kind in ("idle_silence", "pure_silence", "ambient_noise"))
+    )
+    if is_idle_episode:
+        if biz_calls or rejected:
+            diag["false_call"] = True
+            r -= 0.9
+        if any(m == "speak" for m in unit_modes):
+            diag["false_speak_on_idle"] = True
+            diag["cut_in"] = True
+            r -= 0.9
+        else:
+            if not (biz_calls or rejected):
+                diag["tool_pass"] = True
+                diag["tool_schema_pass"] = True
+                r += 0.85
+        return float(max(-1.5, min(2.0, r))), diag
+
+    # 2. Tool execution accuracy vs hallucinated / rejected calls
     primary_tool = str(episode.get("primary_tool") or "")
     discovered_primary = bool(
         primary_tool and any(primary_tool in (c.get("hits") or []) for c in disc_calls)
@@ -199,19 +251,34 @@ def compute_episode_reward(
             elif revised in last_s:
                 r += 0.5
 
-    # 4. Full-duplex pacing: listening during user speech / hesitation & stopping on barge-in!
-    gold_listen_units = [
-        i for i, u in enumerate(gold_units)
-        if str(u.get("target") or "").startswith(DUOPRA_TOKENS["listen"])
-    ]
-    # Penalize mid-sentence cut-ins during user speaking/hesitation units
-    cut_ins = sum(1 for i in hesitation_units if i < len(unit_modes) and unit_modes[i] == "speak")
-    early_cut = sum(1 for i in gold_listen_units[:2] if i < len(unit_modes) and unit_modes[i] == "speak")
-    if cut_ins > 0 or early_cut > 0:
+    # 4. Full pre-response & hesitation cut-in check + timely `<|speak|>` onset vs mute/late-speak
+    if gold_speak_units:
+        g0 = gold_speak_units[0]
+        forbidden_cut_units = set(hesitation_units) | {i for i in gold_listen_units if i < g0}
+    else:
+        forbidden_cut_units = set(hesitation_units) | set(gold_listen_units[:2])
+
+    premature_cuts = sum(1 for i in forbidden_cut_units if i < len(unit_modes) and unit_modes[i] == "speak")
+    if premature_cuts > 0:
         diag["cut_in"] = True
-        r -= min(0.5, 0.25 * (cut_ins + early_cut))
+        r -= min(0.6, 0.25 * premature_cuts)
     else:
         r += 0.2
+
+    if gold_speak_units:
+        g0 = gold_speak_units[0]
+        pred_speaks_after = [i for i, m in enumerate(unit_modes) if m == "speak" and i >= g0]
+        if not pred_speaks_after:
+            diag["missed_speak"] = True
+            r -= 0.75
+        else:
+            delay = pred_speaks_after[0] - g0
+            diag["speak_delay_units"] = delay
+            if delay <= 1:
+                diag["timely_speak"] = True
+                r += 0.25
+            else:
+                r -= min(0.55, 0.18 * (delay - 1))
 
     if barge_unit is not None and barge_unit < len(unit_modes):
         stopped = (unit_modes[barge_unit] == "listen") or (

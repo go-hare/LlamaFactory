@@ -57,6 +57,7 @@ from gemma4_duopra import (  # noqa: E402
     PrivateSpeechMasker,
     ToolValidationError,
     build_duopra_system_prompt,
+    build_duplex_base_system_prompt,
     default_registry_path,
     enable_gpu_fast_math,
     encode_duopra_text,
@@ -105,20 +106,35 @@ class DuopraLiveEngine:
     def __init__(
         self,
         thinker_path: str,
-        registry_path: Path,
+        registry_path: Optional[Path] = None,
         talker_ckpt: str = "",
         enable_audio_out: bool = True,
         default_hot_tools: Tuple[str, ...] = ("weather.day", "currency.reference", "calendar.agenda"),
+        mode: str = "duopra",
     ) -> None:
+        if mode not in ("duopra", "duplex_base"):
+            raise ValueError(f"Unsupported mode {mode!r}; expected 'duopra' or 'duplex_base'")
         enable_gpu_fast_math()
+        self.mode = mode
         self.device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="duopra-tool")
-        self.catalog = DuopraCatalog(registry_path)
-        self.default_hot_tools = [t for t in default_hot_tools if t in self.catalog.tools]
+        self.catalog: Optional[DuopraCatalog] = None
+        if registry_path is not None:
+            self.catalog = DuopraCatalog(registry_path)
+        elif mode == "duopra":
+            self.catalog = DuopraCatalog(default_registry_path())
+        else:
+            try:
+                self.catalog = DuopraCatalog(default_registry_path())
+            except FileNotFoundError:
+                self.catalog = None
+        self.default_hot_tools = (
+            [t for t in default_hot_tools if t in self.catalog.tools] if self.catalog is not None else []
+        )
 
-        print(f"🚀 [1/3] Loading Duopra Gemma-4 Thinker from {thinker_path} on {self.device}...", flush=True)
+        print(f"🚀 [1/3] Loading Gemma-4 Thinker (mode={self.mode}) from {thinker_path} on {self.device}...", flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(thinker_path)
         self.audio_fe = Gemma4AudioFeatureExtractor()
         self.tids: DuopraTokenIds = resolve_duopra_token_ids(self.tokenizer)
@@ -157,23 +173,37 @@ class DuopraLiveEngine:
                 self.talker = None
                 self.vocoder = None
 
-    def new_session(self, hot_tools: Optional[List[str]] = None, personal_authorized: bool = False) -> Dict[str, Any]:
+    def new_session(
+        self,
+        hot_tools: Optional[List[str]] = None,
+        personal_authorized: bool = False,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sess_mode = mode or self.mode
+        if sess_mode not in ("duopra", "duplex_base"):
+            raise ValueError(f"Unsupported session mode {sess_mode!r}")
         hot = hot_tools if hot_tools is not None else list(self.default_hot_tools)
         today = time.strftime("%Y-%m-%d")
-        sys_prompt = build_duopra_system_prompt(
-            self.catalog.format_initial_tools_json(hot, include_discover=True, include_harness=True),
-            session_date=today,
-            personal_authorized=personal_authorized,
-        )
-        sandbox = DuopraSandboxSession(
-            self.catalog,
-            hot_tools=hot,
-            allowed_splits=None,  # All 68 tools discoverable in live serving!
-            personal_authorized=personal_authorized,
-            top_k=3,
-            include_discover=True,
-            include_harness=True,
-        )
+        if sess_mode == "duplex_base":
+            sys_prompt = build_duplex_base_system_prompt(session_date=today)
+            sandbox = None
+        else:
+            if self.catalog is None:
+                raise RuntimeError("Duopra mode requires a loaded DuopraCatalog registry")
+            sys_prompt = build_duopra_system_prompt(
+                self.catalog.format_initial_tools_json(hot, include_discover=True, include_harness=True),
+                session_date=today,
+                personal_authorized=personal_authorized,
+            )
+            sandbox = DuopraSandboxSession(
+                self.catalog,
+                hot_tools=hot,
+                allowed_splits=None,  # All 68 tools discoverable in live serving!
+                personal_authorized=personal_authorized,
+                top_k=3,
+                include_discover=True,
+                include_harness=True,
+            )
         masker = PrivateSpeechMasker(self.tids, tokenizer=self.tokenizer)
         talker_sess = None
         voc_sess = None
@@ -184,6 +214,7 @@ class DuopraLiveEngine:
             voc_sess = self.vocoder.init_session()
 
         return {
+            "mode": sess_mode,
             "sys_prompt": sys_prompt,
             "sandbox": sandbox,
             "masker": masker,
@@ -194,7 +225,8 @@ class DuopraLiveEngine:
             "unit_idx": 0,
             "speaking": False,
             "recent_summary": [],
-            "max_kv_units": 20,
+            "max_kv_units": 36,
+            "post_turn_reset_sec": 6,
             "pending_futures": [],
             "turn_completed": False,
             "quiet_after_turn": 0,
@@ -202,17 +234,18 @@ class DuopraLiveEngine:
         }
 
     def _reset_dialogue_kv(self, sess: Dict[str, Any]) -> None:
-        """Reset KV cache & sandbox unit clock cleanly between turns (keeps summary & auth)."""
-        allowed = sess["sandbox"].personal_authorized
-        sess["sandbox"] = DuopraSandboxSession(
-            self.catalog,
-            hot_tools=list(self.default_hot_tools),
-            allowed_splits=None,
-            personal_authorized=allowed,
-            top_k=3,
-            include_discover=True,
-            include_harness=True,
-        )
+        """Reset KV cache & sandbox unit clock cleanly between turns (keeps auth)."""
+        if sess.get("mode") != "duplex_base" and sess.get("sandbox") is not None and self.catalog is not None:
+            allowed = sess["sandbox"].personal_authorized
+            sess["sandbox"] = DuopraSandboxSession(
+                self.catalog,
+                hot_tools=list(self.default_hot_tools),
+                allowed_splits=None,
+                personal_authorized=allowed,
+                top_k=3,
+                include_discover=True,
+                include_harness=True,
+            )
         sess["masker"].reset()
         if sess["talker_sess"] is not None:
             sess["talker_sess"].reset()
@@ -230,9 +263,6 @@ class DuopraLiveEngine:
         enc = lambda s: encode_duopra_text(self.tokenizer, s, self.tids)
         bos = [int(self.tokenizer.bos_token_id)] if self.tokenizer.bos_token_id is not None else []
         sys_p = sess["sys_prompt"]
-        if sess["recent_summary"]:
-            note = "\n[近期对话摘要] " + " | ".join(sess["recent_summary"][-6:])
-            sys_p = sys_p.replace("<turn|>\n", note + "<turn|>\n", 1) if "<turn|>\n" in sys_p else (sys_p + note)
         ids = bos + enc(sys_p) + enc("<|turn>model\n")
         out = forward_gemma4_lookback(
             self.model, torch.tensor([ids], dtype=torch.long, device=self.device), use_cache=True, logits_to_keep=1
@@ -249,6 +279,8 @@ class DuopraLiveEngine:
         top_p: float = 0.9,
         max_speak_tokens: int = 26,
         max_private_tokens: int = 136,
+        speak_bias: float = 0.0,
+        enable_idle_rms_guard: bool = True,
     ) -> Dict[str, Any]:
         """Run ONE exact 1.00-second full-duplex Thinker -> PrivateMask -> Talker -> Vocoder tick."""
         t_start = time.time()
@@ -278,7 +310,7 @@ class DuopraLiveEngine:
             pass
 
         # Idle leading-silence guard: do NOT pollute KV with pre-speech ambient noise (< -36.5 dBFS) before Unit #0!
-        if sess["pkv"] is None and raw_rms < 0.015:
+        if enable_idle_rms_guard and sess["pkv"] is None and raw_rms < 0.015:
             sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
             return {
                 "type": "unit_result",
@@ -301,30 +333,32 @@ class DuopraLiveEngine:
         window_148 = np.concatenate([sess["lookback_buf"], chunk]).astype(np.float32)
         sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
 
-        sandbox: DuopraSandboxSession = sess["sandbox"]
+        sandbox: Optional[DuopraSandboxSession] = sess.get("sandbox")
         u_idx = int(sess["unit_idx"])
         sess["unit_idx"] = u_idx + 1
 
         # Harvest completed background `assistant.query` futures into sandbox outbox
-        still_running = []
-        for fut, call_id, gen in sess["pending_futures"]:
-            if fut.done():
-                if gen == sandbox.generation:
-                    try:
-                        res = fut.result()
-                        sandbox.outbox.append({
-                            "deliver_at": u_idx,
-                            "generation": gen,
-                            "kind": "call",
-                            "value": {"call_id": call_id, "payload": {"result": res, "source": res.get("source", "harness")}},
-                        })
-                    except Exception as e:
-                        sandbox.enqueue_error(ToolValidationError("harness_failed", str(e)), call_id=call_id)
-            else:
-                still_running.append((fut, call_id, gen))
-        sess["pending_futures"] = still_running
-
-        obs_str = sandbox.before_unit_text(u_idx)
+        if sandbox is not None:
+            still_running = []
+            for fut, call_id, gen in sess["pending_futures"]:
+                if fut.done():
+                    if gen == sandbox.generation:
+                        try:
+                            res = fut.result()
+                            sandbox.outbox.append({
+                                "deliver_at": u_idx,
+                                "generation": gen,
+                                "kind": "call",
+                                "value": {"call_id": call_id, "payload": {"result": res, "source": res.get("source", "harness")}},
+                            })
+                        except Exception as e:
+                            sandbox.enqueue_error(ToolValidationError("harness_failed", str(e)), call_id=call_id)
+                else:
+                    still_running.append((fut, call_id, gen))
+            sess["pending_futures"] = still_running
+            obs_str = sandbox.before_unit_text(u_idx) if sess.get("mode") != "duplex_base" else ""
+        else:
+            obs_str = ""
 
         with self.lock:
             # Attention Sink sliding window reset when KV exceeds max_kv_units
@@ -351,6 +385,9 @@ class DuopraLiveEngine:
             )
             pkv = out.past_key_values
             next_logits = out.logits[0, -1, :].float()
+            if speak_bias != 0.0:
+                next_logits = next_logits.clone()
+                next_logits[self.tids.speak] += float(speak_bias)
             last_hid = out.hidden_states[-1][0, -1, :].detach()
             mode_pair = torch.stack([next_logits[self.tids.listen], next_logits[self.tids.speak]])
             p_speak = round(float(F.softmax(mode_pair, dim=-1)[1].item()) * 100.0, 1)
@@ -411,7 +448,9 @@ class DuopraLiveEngine:
             mode = "listen" if gen_ids[0] == self.tids.listen else "speak"
             barge_stop = sess["speaking"] and mode == "listen"
             if barge_stop:
-                sandbox.cancel("user_barge_in")
+                if sandbox is not None:
+                    sandbox.cancel("user_barge_in")
+                sess["pending_futures"] = []
                 sess["masker"].reset()
                 if sess["talker_sess"] is not None:
                     sess["talker_sess"].reset()
@@ -424,9 +463,14 @@ class DuopraLiveEngine:
             raw_unit_str = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
             pub_text, actions, priv_errs = extract_delegate_actions(raw_unit_str, strict=True)
 
+            # Cancel pending calls if user spoke/cancelled and model acknowledges cancellation
+            has_inflight = bool(sess["pending_futures"]) or bool(sandbox is not None and sandbox.outbox)
+            if has_inflight and pub_text and any(k in pub_text for k in ("取消", "不用查", "先停下")):
+                if sandbox is not None:
+                    sandbox.cancel("user_cancel")
+                sess["pending_futures"] = []
+
             # Flush & reset Talker/Vocoder cleanly on BOTH turn_eos AND <delegate> action units!
-            # Prevents (1) false barge-in cancel when entering <listen> while awaiting tools,
-            # (2) truncated filler audio, and (3) Talker KV bloat / tail cutoff on final answers.
             finalize_speech = bool(mask_diag["saw_turn_eos"]) or bool(actions)
             if mode == "speak" and public_items:
                 sess["speaking"] = not finalize_speech
@@ -437,20 +481,23 @@ class DuopraLiveEngine:
 
             # Execute private actions asynchronously / causally for unit `u_idx + 1`
             submitted_events: List[Dict[str, Any]] = []
-            for act in actions:
-                try:
-                    if act.get("op") == "call" and act.get("tool") == HARNESS_TOOL_NAME:
-                        cid = str(act.get("call_id", f"q{u_idx}"))
-                        task_s = str((act.get("arguments") or {}).get("task", ""))
-                        fut = self.pool.submit(_call_live_harness_backend, task_s)
-                        sess["pending_futures"].append((fut, cid, sandbox.generation))
-                        submitted_events.append({"op": "call", "tool": HARNESS_TOOL_NAME, "call_id": cid, "arguments": {"task": task_s}})
-                    else:
-                        rec = sandbox.validate_and_submit(act, latency_units=1)
-                        submitted_events.append(rec)
-                except ToolValidationError as e:
-                    sandbox.enqueue_error(e, call_id=act.get("call_id") if isinstance(act, dict) else None)
-                    submitted_events.append({"error": e.code, "message": str(e)})
+            if sandbox is not None and sess.get("mode") != "duplex_base":
+                for act in actions:
+                    try:
+                        if act.get("op") == "call" and act.get("tool") == HARNESS_TOOL_NAME:
+                            cid = str(act.get("call_id", f"q{u_idx}"))
+                            task_s = str((act.get("arguments") or {}).get("task", ""))
+                            fut = self.pool.submit(_call_live_harness_backend, task_s)
+                            sess["pending_futures"].append((fut, cid, sandbox.generation))
+                            submitted_events.append({"op": "call", "tool": HARNESS_TOOL_NAME, "call_id": cid, "arguments": {"task": task_s}})
+                        else:
+                            rec = sandbox.validate_and_submit(act, latency_units=1)
+                            submitted_events.append(rec)
+                    except ToolValidationError as e:
+                        sandbox.enqueue_error(e, call_id=act.get("call_id") if isinstance(act, dict) else None)
+                        submitted_events.append({"error": e.code, "message": str(e)})
+            elif actions:
+                submitted_events.extend(actions)
 
             # Talker + CosyVoice2 24kHz audio synthesis STRICTLY from `public_items`!
             pcm24_b64 = ""
@@ -498,16 +545,15 @@ class DuopraLiveEngine:
                         print(f"⚠️ Talker/Vocoder step error: {e}", flush=True)
                         pcm24_b64 = ""
 
-            # Post-turn idle auto-reset: after a finished reply + 2s of silence, reset KV cleanly
-            # so multi-turn live calls stay inside the trained 6-15s sweet spot (never drifting to "对" loops!)
-            has_pending = bool(sandbox.outbox) or bool(sess["pending_futures"]) or bool(actions)
+            # Post-turn idle auto-reset: retain multi-turn KV across up to `post_turn_reset_sec` (default 6s) of quiet!
+            has_pending = bool(sandbox is not None and sandbox.outbox) or bool(sess["pending_futures"]) or bool(actions)
             if mask_diag["saw_turn_eos"] and not has_pending:
                 sess["turn_completed"] = True
                 sess["quiet_after_turn"] = 0
             elif sess["turn_completed"]:
                 if raw_rms < 0.015 and mode == "listen" and not has_pending:
                     sess["quiet_after_turn"] += 1
-                    if sess["quiet_after_turn"] >= 2:
+                    if sess["quiet_after_turn"] >= int(sess.get("post_turn_reset_sec", 6)):
                         self._reset_dialogue_kv(sess)
                 elif raw_rms >= 0.015:
                     sess["turn_completed"] = False
@@ -741,7 +787,7 @@ document.getElementById("btnStop").onclick = () => {
 """
 
 
-def build_app(engine: DuopraLiveEngine) -> FastAPI:
+def build_app(engine: DuopraLiveEngine, *, speak_bias: float = 0.0) -> FastAPI:
     app = FastAPI(title="Gemma-4 Duopra 1.0s Live Full-Duplex Server")
 
     @app.get("/", response_class=HTMLResponse)
@@ -750,7 +796,13 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
-        return {"ok": True, "device": engine.device, "tools": len(engine.catalog.tools), "audio_out": engine.talker is not None}
+        return {
+            "ok": True,
+            "mode": engine.mode,
+            "device": engine.device,
+            "tools": len(engine.catalog.tools) if engine.catalog is not None else 0,
+            "audio_out": engine.talker is not None,
+        }
 
     @app.get("/debug_mic.wav")
     async def debug_mic_wav():
@@ -773,6 +825,8 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
                         engine._reset_dialogue_kv(sess)
                     continue
                 if mtype == "authorize_personal":
+                    if sess.get("mode") == "duplex_base" or sess.get("sandbox") is None or engine.catalog is None:
+                        continue
                     allowed = bool(msg.get("allowed", False))
                     prev_allowed = bool(sess["sandbox"].personal_authorized)
                     if sess["pkv"] is None:
@@ -791,7 +845,12 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
                 if mtype == "audio_1s":
                     pcm_bytes = base64.b64decode(msg["pcm16_b64"])
                     wav_1s = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-                    res = await asyncio.to_thread(engine.step_1s_unit, sess, wav_1s)
+                    res = await asyncio.to_thread(
+                        engine.step_1s_unit,
+                        sess,
+                        wav_1s,
+                        speak_bias=speak_bias,
+                    )
                     await ws.send_text(json.dumps(res, ensure_ascii=False))
         except WebSocketDisconnect:
             pass
@@ -801,24 +860,27 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--thinker-path", required=True, help="Path to Stage-2 merged_rl/ (or Stage-1 merged/) Gemma-4 Thinker")
+    ap.add_argument("--thinker-path", required=True, help="Path to Stage-2 merged_rl/, Stage-1 merged/, or Stage-0.5 Duplex-Base")
+    ap.add_argument("--mode", choices=["duopra", "duplex_base"], default="duopra", help="Protocol mode ('duopra' with 68 tools or 'duplex_base' conversational)")
     ap.add_argument("--duopra-registry", default=None)
     ap.add_argument("--talker-ckpt", default="", help="Path to Stage-3 repaired Talker checkpoint")
     ap.add_argument("--no-audio-out", action="store_true", help="Serve text + private tools only (skips Talker/Vocoder)")
+    ap.add_argument("--speak-bias", type=float, default=0.0, help="Optional additive logit bias on <unused3> (<|speak|>)")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
 
     import uvicorn
 
-    reg = Path(args.duopra_registry).resolve() if args.duopra_registry else default_registry_path()
+    reg = Path(args.duopra_registry).resolve() if args.duopra_registry else None
     engine = DuopraLiveEngine(
         thinker_path=args.thinker_path,
         registry_path=reg,
         talker_ckpt=args.talker_ckpt,
         enable_audio_out=not args.no_audio_out,
+        mode=args.mode,
     )
-    app = build_app(engine)
+    app = build_app(engine, speak_bias=args.speak_bias)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

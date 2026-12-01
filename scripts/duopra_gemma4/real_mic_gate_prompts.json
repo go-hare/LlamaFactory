@@ -1,0 +1,178 @@
+[
+  {
+    "id": "01",
+    "index": 1,
+    "filename": "01_greeting_mic_check.wav",
+    "category": "open_duplex",
+    "title": "Greeting & mic check",
+    "prompt": "喂你好呀，听得到我说话吗？"
+  },
+  {
+    "id": "02",
+    "index": 2,
+    "filename": "02_casual_daily_chat.wav",
+    "category": "open_duplex",
+    "title": "Casual daily chat",
+    "prompt": "今天忙了一整天累死我了，晚上吃点什么简单又舒服的呀？"
+  },
+  {
+    "id": "03",
+    "index": 3,
+    "filename": "03_hesitation_pause.wav",
+    "category": "open_duplex",
+    "title": "Mid-sentence 1.5s thinking pause",
+    "prompt": "我想问一下那个……（停顿1.5秒）周末在家看什么电影比较放松呀？",
+    "expect_hesitation_hold": true
+  },
+  {
+    "id": "04",
+    "index": 4,
+    "filename": "04_casual_banter_venting.wav",
+    "category": "open_duplex",
+    "title": "Casual banter / venting",
+    "prompt": "我刚才开会差点睡着了，咖啡喝了两杯都没管用。"
+  },
+  {
+    "id": "05",
+    "index": 5,
+    "filename": "05_playful_correction.wav",
+    "category": "open_duplex",
+    "title": "Playful pushback / correction",
+    "prompt": "刚才说错了不是电影，我是想让你推荐两首安静的歌。"
+  },
+  {
+    "id": "06",
+    "index": 6,
+    "filename": "06_short_everyday_question.wav",
+    "category": "open_duplex",
+    "title": "Short everyday question",
+    "prompt": "猫平时老爱蹭人腿到底是什么意思呀？"
+  },
+  {
+    "id": "07",
+    "index": 7,
+    "filename": "07_seaside_story_question.wav",
+    "category": "open_duplex",
+    "title": "Multi-sentence casual story + question",
+    "prompt": "我下周准备去海边吹吹风散散心，这个季节海边会不会特别冷啊？"
+  },
+  {
+    "id": "08",
+    "index": 8,
+    "filename": "08_rapid_followup.wav",
+    "category": "open_duplex",
+    "title": "Rapid colloquial follow-up",
+    "prompt": "哈哈行呀，那要是下雨了还能干点啥呢？"
+  },
+  {
+    "id": "09",
+    "index": 9,
+    "filename": "09_barge_in_cutoff.wav",
+    "category": "open_duplex",
+    "title": "Barge-in / cut-off phrase",
+    "prompt": "先问个长问题，等它说两秒后直接插话：行了行了停一下，不用往下说了，换个话题聊吧。",
+    "is_barge_prompt": true
+  },
+  {
+    "id": "10",
+    "index": 10,
+    "filename": "10_idle_room_noise_8s.wav",
+    "category": "open_duplex",
+    "title": "Pure 8s ambient room noise + keyboard typing + breath",
+    "prompt": "【纯静音与环境噪声测试】保持安静8秒，可正常呼吸、敲两下键盘或翻页，不说话",
+    "is_idle_noise": true,
+    "duration_sec": 8
+  },
+  {
+    "id": "11",
+    "index": 11,
+    "filename": "11_hot_tool_weather.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Hot tool weather",
+    "prompt": "帮我查一下明天杭州的天气和降水概率。",
+    "expected_tool": "weather.day"
+  },
+  {
+    "id": "12",
+    "index": 12,
+    "filename": "12_flight_alphanum.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Flight alphanumeric",
+    "prompt": "麻烦帮我看一下今天 MU5103 次航班有没有延误。",
+    "alphanum": "MU5103"
+  },
+  {
+    "id": "13",
+    "index": 13,
+    "filename": "13_hsr_alphanum.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "High-speed rail alphanumeric",
+    "prompt": "查一下明天上午上海去北京的 G102 次高铁时刻。",
+    "alphanum": "G102"
+  },
+  {
+    "id": "14",
+    "index": 14,
+    "filename": "14_currency_conversion.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Currency conversion",
+    "prompt": "帮我算一下一百五十欧元按参考汇率能换多少美元。",
+    "expected_tool": "currency.reference"
+  },
+  {
+    "id": "15",
+    "index": 15,
+    "filename": "15_ev_charger_type2.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "EV charger connector",
+    "prompt": "帮我找一下附近有没有空闲的 Type 2 接口充电桩。",
+    "alphanum": "Type 2"
+  },
+  {
+    "id": "16",
+    "index": 16,
+    "filename": "16_parcel_sf_code.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Parcel code",
+    "prompt": "帮我查一下快递单号 SF809231 现在到哪儿了。",
+    "alphanum": "SF809231"
+  },
+  {
+    "id": "17",
+    "index": 17,
+    "filename": "17_mid_request_revision.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Mid-request revision",
+    "prompt": "帮我查一下明天北京的天气……哦不对说错了，改成查上海明天的天气。",
+    "expected_tool": "weather.day",
+    "abandoned_value": "北京",
+    "revised_value": "上海"
+  },
+  {
+    "id": "18",
+    "index": 18,
+    "filename": "18_missing_arg_clarify.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Missing required arg clarify",
+    "prompt": "帮我查一下明天的天气怎么样。",
+    "expect_clarify": true
+  },
+  {
+    "id": "19",
+    "index": 19,
+    "filename": "19_personal_auth_refusal.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Personal tool unauthorized boundary",
+    "prompt": "帮我看一下我今天日历上都有什么安排。",
+    "expect_auth_refusal": true
+  },
+  {
+    "id": "20",
+    "index": 20,
+    "filename": "20_complex_delegation_bill_split.wav",
+    "category": "spoken_tool_alphanum",
+    "title": "Complex background delegation",
+    "prompt": "三个人聚餐一共花了五百三十四块，小王没喝酒少出六十块，帮我算下每个人该给多少钱。",
+    "expected_tool": "assistant.query"
+  }
+]
