@@ -241,10 +241,22 @@ def default_registry_path() -> Path:
     repo_root = Path(__file__).resolve().parent.parent.parent
     candidates = [
         repo_root.parent / "duopra" / "backend" / "tools" / "registry.json",
+    ]
+    git_marker = repo_root / ".git"
+    if git_marker.is_file():
+        txt = git_marker.read_text(encoding="utf-8", errors="ignore").strip()
+        if txt.startswith("gitdir:"):
+            wt_git = Path(txt.split(":", 1)[1].strip())
+            if not wt_git.is_absolute():
+                wt_git = (repo_root / wt_git).resolve()
+            if wt_git.parent.name == "worktrees" and wt_git.parent.parent.name == ".git":
+                main_repo = wt_git.parent.parent.parent
+                candidates.append(main_repo.parent / "duopra" / "backend" / "tools" / "registry.json")
+    candidates.extend([
         Path("/content/duopra/backend/tools/registry.json"),
         Path("/workspace/duopra/backend/tools/registry.json"),
         Path.home() / "duopra" / "backend" / "tools" / "registry.json",
-    ]
+    ])
     for c in candidates:
         if c.is_file():
             return c.resolve()

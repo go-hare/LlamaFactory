@@ -46,23 +46,51 @@ def unwrap_gemma4_base(model: Any) -> Any:
     return base
 
 
-def slice_lookback_windows(session_wav: np.ndarray, n_units: int) -> List[np.ndarray]:
+def slice_lookback_windows(
+    session_wav: np.ndarray,
+    n_units: int,
+    *,
+    zero_pad_t0: bool = False,
+) -> List[np.ndarray]:
     """Slice a continuous 16kHz session waveform into `n_units` overlapping 1.48s windows.
 
-    Unit `t` spans `[t*16000 - 7680, (t+1)*16000]` (left-zero-padded for `t == 0`).
+    Unit `t` spans `[t*16000 - 7680, (t+1)*16000]`. For `t == 0`, smoothly reflects quiet
+    initial ambience (`rms <= 0.03`) or synthesizes a deterministic `0.003`-RMS room floor
+    unless `zero_pad_t0=True`.
     """
-    wav = np.asarray(session_wav, dtype=np.float32)
-    if wav.ndim > 1:
-        wav = wav.mean(axis=-1)
+    raw = np.asarray(session_wav, dtype=np.float32)
+    if raw.ndim > 1:
+        raw = raw.mean(axis=-1)
+    orig_len = len(raw)
     need_len = n_units * UNIT_SAMPLES
-    if len(wav) < need_len:
-        wav = np.concatenate([wav, np.zeros(need_len - len(wav), dtype=np.float32)])
+    if len(raw) < need_len:
+        wav = np.concatenate([raw, np.zeros(need_len - len(raw), dtype=np.float32)])
+    else:
+        wav = raw
     windows: List[np.ndarray] = []
     for t in range(n_units):
         end = (t + 1) * UNIT_SAMPLES
         start = end - WINDOW_SAMPLES
         if start < 0:
-            win = np.concatenate([np.zeros(-start, dtype=np.float32), wav[:end]])
+            pad_len = -start
+            if not zero_pad_t0 and orig_len >= 1600:
+                head = raw[: min(orig_len, LOOKBACK_SAMPLES)]
+                head_rms = float(np.sqrt(np.mean(head**2) + 1e-12))
+                if head_rms <= 0.03:
+                    left_pad = np.pad(head, (pad_len, 0), mode="symmetric")[:pad_len].astype(np.float32)
+                else:
+                    seed = int(abs(float(raw[0])) * 1e6) % 10007
+                    rng_t0 = np.random.RandomState(seed)
+                    floor = np.convolve(
+                        rng_t0.randn(pad_len + 4).astype(np.float32),
+                        np.array([0.55, 0.30, 0.15], dtype=np.float32),
+                        mode="valid",
+                    )[:pad_len]
+                    f_rms = float(np.sqrt(np.mean(floor**2) + 1e-12))
+                    left_pad = (floor * (0.003 / f_rms)).astype(np.float32)
+            else:
+                left_pad = np.zeros(pad_len, dtype=np.float32)
+            win = np.concatenate([left_pad, wav[:end]])
         else:
             win = wav[start:end]
         if len(win) < WINDOW_SAMPLES:

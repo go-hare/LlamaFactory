@@ -61,10 +61,10 @@ DUOPRA_SYSTEM_PROMPT_TEMPLATE = (
     "你是基于Gemma-4的全双工语音行动助手（Duopra 1秒定频协议）。\n"
     "会话日期：{session_date}；个人工具授权：{auth_text}。\n"
     "系统每1秒向你输入1个音频单元（并在单元开头通过 <backend>...</backend> 异步注入工具Schema、执行结果、错误或授权变更）。\n"
-    "你在每个单元内同时输出：\n"
-    "1. 话轮控制：<unused2><unused1>（继续静默倾听）或 <unused3>口语内容（本秒未说完以<unused4><unused1>结尾，整轮说完以<unused5><unused1>结尾）；\n"
-    "2. 自然口语：简短清晰的中文日常口语，严禁Markdown符号、星号、编号列表或念出JSON；\n"
-    "3. 静默行动通道：<unused6>单个完整JSON对象<unused7>（从不出声，保留在上下文记忆中）。\n"
+    "你在每个单元内按如下规则输出：\n"
+    "- 静默倾听：仅输出 <unused2><unused1>。\n"
+    "- 开口说话：以 <unused3> 起头，随后直接输出简短自然的中文日常口语（严禁Markdown符号、星号、编号列表或念出JSON；本秒未说完以 <unused4><unused1> 结束，整轮说完以 <unused5><unused1> 结束）。\n"
+    "- 静默行动通道：用 <unused6> 与 <unused7> 包裹单个完整合法JSON对象（从不出声，保留在上下文记忆中）。\n"
     "行动协议：\n"
     "- 发现工具：可见工具无法满足需求时，先调用 tools.discover（op=call, tool=\"tools.discover\", arguments={{\"query\":\"能力关键词\"}}）或 op=select，待下一秒 <backend> 返回Schema后再调用业务工具；\n"
     "- 调用工具：所有业务工具一律使用 {{\"op\":\"call\",\"call_id\":\"...\",\"tool\":\"工具名\",\"arguments\":{{...}}}}，严格遵守Schema字段与类型，不编造未知字段；\n"
@@ -72,6 +72,15 @@ DUOPRA_SYSTEM_PROMPT_TEMPLATE = (
     "- 全双工纪律：用户句中停顿思考、附和（嗯/对/好）或环境噪声时不抢话；用户打断改口或取消时立刻切回倾听并只执行最新意图；"
     "缺必填参数先简短追问，绝不瞎猜；超出工具excluded范围或个人工具未授权时如实说明且不瞎调用；<backend>结果到达前绝不编造具体数值或宣称成功。\n"
     "当前初始可见工具：\n{tools_json}"
+)
+
+DUOPRA_DUPLEX_BASE_PROMPT_TEMPLATE = (
+    "你是基于Gemma-4的全双工自然语音对话助手（1秒定频双工协议）。\n"
+    "会话日期：{session_date}。\n"
+    "系统每1秒向你输入1个连续音频单元，你在每个单元内实时输出话轮控制与自然回应：\n"
+    "- 静默倾听：当用户正在说话、句中犹豫停顿或仅有环境底噪与杂音时，仅输出 <unused2><unused1>。\n"
+    "- 开口说话：当用户说完且轮到你回应时，以 <unused3> 起头，随后直接输出简短自然的中文日常口语（严禁Markdown符号、星号或编号列表；本秒未说完以 <unused4><unused1> 结束，整轮说完以 <unused5><unused1> 结束）。\n"
+    "- 全双工纪律：你说话期间若用户仅发出简短附和（如嗯、对、好），继续自然说完当前内容；若用户开口打断、插话或改口，立刻停止说话并输出 <unused2><unused1> 转为倾听，待用户说完后再回应最新意图。"
 )
 
 
@@ -102,6 +111,95 @@ class DuopraTokenIds:
 
 def canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+_LEADING_PUNCT_RE = re.compile(r"^[，。；：！？、,.!?;:\s]+")
+_TRAILING_CLAUSE_PUNCT_RE = re.compile(r"[，；、,;:：\s]+$")
+_DANGLING_PARTICLES_RE = re.compile(
+    r"(?:的|了|和|跟|与|或|但|但是|如果|因为|所以|虽然|而且|然后|以及|或者|并且|不过|比如|例如)$"
+)
+_UNUSED_CONTROL_RE = re.compile(r"<unused[0-7]>")
+_SAFE_AFTER_UNUSED_RE = re.compile(r"^(?:<unused\d+>|<turn\|>|[，。；：！？、（）()\s])")
+_TRAP_AFTER_UNUSED_RE = re.compile(r"^([\u4e00-\u9fff]|[A-Za-z0-9\"{\[`'])")
+
+
+def _strip_dangling_tail(fragment: str) -> str:
+    cur = _TRAILING_CLAUSE_PUNCT_RE.sub("", fragment.strip())
+    while len(cur) > 1:
+        nxt = _DANGLING_PARTICLES_RE.sub("", cur)
+        nxt = _TRAILING_CLAUSE_PUNCT_RE.sub("", nxt)
+        if nxt == cur or not nxt:
+            break
+        cur = nxt
+    return cur
+
+
+def truncate_clean_spoken_sentences(text: str, max_chars: int = 58) -> str:
+    """Clean spoken text and truncate strictly on sentence/clause boundaries without mid-word cuts."""
+    if max_chars <= 1:
+        return ""
+    clean = _LEADING_PUNCT_RE.sub("", sanitize_spoken_text(text))
+    if not clean:
+        return ""
+
+    spans = [s.strip() for s in re.findall(r"[^。！？!?]+[。！？!?]*", clean) if s.strip()]
+    if not spans:
+        return ""
+
+    kept: List[str] = []
+    used = 0
+    for sp in spans:
+        if sp[-1] in "。！？!?":
+            if used + len(sp) <= max_chars:
+                kept.append(sp)
+                used += len(sp)
+            else:
+                break
+        else:
+            break
+
+    if kept:
+        return "".join(kept)
+
+    body = re.sub(r"[。！？!?]+$", "", spans[0]).strip()
+    limit = max_chars - 1
+    if len(body) <= limit:
+        prefix = _strip_dangling_tail(body)
+        return f"{prefix}。" if prefix else ""
+
+    window = body[: max_chars]
+    clause_hits = [m.start() for m in re.finditer(r"[，；、,]", window) if 2 <= m.start() <= limit]
+    if clause_hits:
+        prefix = body[: clause_hits[-1]]
+    else:
+        cut = limit
+        if cut < len(body) and body[cut - 1].isascii() and body[cut - 1].isalnum() and body[cut].isascii() and body[cut].isalnum():
+            while cut > 0 and body[cut - 1].isascii() and body[cut - 1].isalnum():
+                cut -= 1
+        prefix = body[:cut] if cut > 0 else body[:limit]
+
+    prefix = _strip_dangling_tail(prefix)
+    if not prefix:
+        prefix = body[:limit].strip()
+    return f"{prefix}。" if prefix else ""
+
+
+def check_prompt_placeholder_trap(prompt_text: str) -> List[str]:
+    """Detect literal CJK/ASCII/JSON placeholders glued directly after `<unused0>..<unused7>`."""
+    if not prompt_text:
+        return []
+    errors: List[str] = []
+    for m in _UNUSED_CONTROL_RE.finditer(prompt_text):
+        tok = m.group(0)
+        rest = prompt_text[m.end() :]
+        if not rest or _SAFE_AFTER_UNUSED_RE.match(rest):
+            continue
+        snippet = rest[:16]
+        if _TRAP_AFTER_UNUSED_RE.match(rest):
+            errors.append(f"placeholder_trap_after_{tok}:{snippet!r}@pos{m.start()}")
+        else:
+            errors.append(f"unsafe_char_after_{tok}:{snippet!r}@pos{m.start()}")
+    return errors
 
 
 def sanitize_spoken_text(text: str) -> str:
@@ -211,6 +309,12 @@ def build_duopra_system_prompt(
         auth_text=auth_text,
         tools_json=tools_json,
     )
+    return f"<|turn>system\n{body}<turn|>\n"
+
+
+def build_duplex_base_system_prompt(*, session_date: str = "2026-11-30") -> str:
+    """Build pure Stage-0.5 conversational full-duplex system prompt (0 tool/delegate schemas)."""
+    body = DUOPRA_DUPLEX_BASE_PROMPT_TEMPLATE.format(session_date=session_date)
     return f"<|turn>system\n{body}<turn|>\n"
 
 
