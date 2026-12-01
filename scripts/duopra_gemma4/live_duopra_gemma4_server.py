@@ -34,7 +34,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from transformers import AutoTokenizer
 from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
@@ -541,7 +541,9 @@ INDEX_HTML = """<!DOCTYPE html>
   button { background:#238636; color:#fff; border:none; padding:9px 16px; border-radius:8px; cursor:pointer; font-weight:600; }
   button.stop { background:#da3633; }
   button.secondary { background:#30363d; }
+  select { background:#161b22; color:#e6edf3; border:1px solid #30363d; padding:7px 10px; border-radius:8px; font-size:13px; max-width:220px; }
   .pill { background:#161b22; border:1px solid #30363d; padding:6px 12px; border-radius:999px; font-size:13px; }
+  a.pill { color:#79c0ff; text-decoration:none; }
   .grid { display:grid; grid-template-columns:1.2fr 1fr; gap:14px; }
   .panel { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:14px; height:430px; overflow:auto; }
   .panel h3 { margin:0 0 10px; font-size:14px; color:#79c0ff; }
@@ -556,6 +558,7 @@ INDEX_HTML = """<!DOCTYPE html>
   <h1>Gemma-4-E2B × Duopra（零 VAD · 1.0s 定频全双工语音行动引擎）</h1>
   <div class="sub">1.48s 左回看 USM Conformer (25Hz) → 静音私密 &lt;delegate&gt; 通道 (68 工具动态发现) → PrivateSpeechMasker → 25Hz Talker + CosyVoice2</div>
   <div class="bar">
+    <select id="micSelect" title="选择麦克风设备"><option value="">默认麦克风（点开始后加载列表）</option></select>
     <button id="btnStart">开始全双工通话</button>
     <button id="btnStop" class="stop" disabled>挂断</button>
     <button id="btnReset" class="secondary" disabled>重置上下文</button>
@@ -563,6 +566,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <span class="pill" id="status">状态：待机</span>
     <span class="pill" id="micPill">Mic: - dB</span>
     <span class="pill" id="clock">Unit: - | Mode: - | Latency: -</span>
+    <a class="pill" href="/debug_mic.wav" target="_blank">试听服务端收音</a>
   </div>
   <div class="grid">
     <div class="panel" id="speechLog"><h3>口语播报流（公开通道）</h3></div>
@@ -572,6 +576,23 @@ INDEX_HTML = """<!DOCTYPE html>
 <script>
 let ws = null, audioCtx = null, mediaStream = null, processor = null;
 let rawBuf = [], pcmBuf = [], playCtx = null, nextPlayTime = 0;
+
+async function refreshMics(selectedId) {
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+    const sel = document.getElementById("micSelect");
+    const cur = selectedId || sel.value;
+    sel.innerHTML = "";
+    devs.forEach((d, idx) => {
+      const opt = document.createElement("option");
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `麦克风 #${idx + 1}`;
+      if (d.deviceId === cur) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  } catch (e) {}
+}
+refreshMics();
 
 function addLog(elId, cls, text) {
   const el = document.getElementById(elId);
@@ -584,7 +605,7 @@ function addLog(elId, cls, text) {
 
 function playPcm24(b64) {
   if (!b64) return;
-  if (!playCtx) { playCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 24000}); nextPlayTime = playCtx.currentTime; }
+  if (!playCtx) { playCtx = new (window.AudioContext || window.webkitAudioContext)(); nextPlayTime = playCtx.currentTime; }
   if (playCtx.state === "suspended") playCtx.resume();
   const bin = atob(b64);
   const i16 = new Int16Array(bin.length / 2);
@@ -616,14 +637,16 @@ document.getElementById("btnReset").onclick = () => {
 };
 
 document.getElementById("btnStart").onclick = async () => {
-  // Synchronously acquire mic & resume AudioContexts inside click gesture (prevents Chrome/Safari silence!)
+  // Use OS native AudioContext sampleRate (fixes macOS/Chrome -70dB silence bug when forcing 16000Hz!)
+  const devId = document.getElementById("micSelect").value;
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}
-    });
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+    const audioConstraint = {echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1};
+    if (devId) audioConstraint.deviceId = {exact: devId};
+    mediaStream = await navigator.mediaDevices.getUserMedia({audio: audioConstraint});
+    await refreshMics(mediaStream.getAudioTracks()[0]?.getSettings()?.deviceId || devId);
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     await audioCtx.resume();
-    playCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 24000});
+    playCtx = new (window.AudioContext || window.webkitAudioContext)();
     await playCtx.resume();
     nextPlayTime = playCtx.currentTime;
   } catch (err) {
@@ -631,7 +654,7 @@ document.getElementById("btnStart").onclick = async () => {
     return;
   }
 
-  const inRate = audioCtx.sampleRate || 16000;
+  const inRate = audioCtx.sampleRate || 48000;
   const ratio = inRate / 16000;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws/duplex`);
@@ -650,6 +673,10 @@ document.getElementById("btnStart").onclick = async () => {
     processor.connect(audioCtx.destination);
     processor.onaudioprocess = (ev) => {
       const ch = ev.inputBuffer.getChannelData(0);
+      let sq = 0;
+      for (let i = 0; i < ch.length; i++) sq += ch[i] * ch[i];
+      const liveDb = (20 * Math.log10(Math.max(Math.sqrt(sq / ch.length), 1e-6))).toFixed(1);
+      document.getElementById("micPill").textContent = `实时Mic: ${liveDb} dB`;
       if (inRate === 16000) {
         for (let i = 0; i < ch.length; i++) pcmBuf.push(ch[i]);
       } else {
@@ -681,8 +708,7 @@ document.getElementById("btnStart").onclick = async () => {
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "unit_result") {
-      document.getElementById("micPill").textContent = `Mic: ${msg.mic_dbfs ?? "-"} dB (x${msg.agc_gain ?? 1})`;
-      document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} | ${msg.latency_ms}ms`;
+      document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} | ${msg.latency_ms}ms | AGC x${msg.agc_gain ?? 1}`;
       if (msg.barge_stop) stopPlayback();
       if (msg.public_text) addLog("speechLog", "speak", `[#${msg.unit_idx}] ${msg.public_text}`);
       if (msg.actions && msg.actions.length) addLog("toolLog", "tool", `[#${msg.unit_idx} ACTION] ` + JSON.stringify(msg.actions));
@@ -721,6 +747,13 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
     @app.get("/health")
     async def health() -> Dict[str, Any]:
         return {"ok": True, "device": engine.device, "tools": len(engine.catalog.tools), "audio_out": engine.talker is not None}
+
+    @app.get("/debug_mic.wav")
+    async def debug_mic_wav():
+        p = Path("/tmp/live_mic_last.wav")
+        if not p.is_file():
+            return Response(status_code=404, content="No live audio recorded yet")
+        return FileResponse(str(p), media_type="audio/wav", filename="live_mic_last.wav")
 
     @app.websocket("/ws/duplex")
     async def ws_duplex(ws: WebSocket) -> None:
