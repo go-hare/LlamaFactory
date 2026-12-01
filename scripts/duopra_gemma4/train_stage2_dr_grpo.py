@@ -124,6 +124,7 @@ def compute_episode_reward(
     r = 0.0
     diag: Dict[str, Any] = {
         "tool_pass": False,
+        "tool_schema_pass": False,
         "barge_stopped": None,
         "cut_in": False,
         "private_violation": len(private_errors) > 0,
@@ -141,9 +142,14 @@ def compute_episode_reward(
     # 2. Tool execution accuracy vs hallucinated / rejected calls
     biz_calls = [c for c in accepted if c["op"] == "call"]
     disc_calls = [c for c in accepted if c["op"] == "select"]
+    primary_tool = str(episode.get("primary_tool") or "")
+    discovered_primary = bool(
+        primary_tool and any(primary_tool in (c.get("hits") or []) for c in disc_calls)
+    )
 
     if expected_calls:
         matched_scores: List[float] = []
+        exact_tool_hits = 0
         used_idx: set[int] = set()
         for ec in expected_calls:
             best_s = 0.0
@@ -157,15 +163,21 @@ def compute_episode_reward(
                         best_s, best_j = sc, j
             if best_j >= 0:
                 used_idx.add(best_j)
+                exact_tool_hits += 1
             matched_scores.append(best_s)
         avg_match = float(np.mean(matched_scores))
         r += 1.0 * avg_match
+        if exact_tool_hits == len(expected_calls) and not rejected:
+            diag["tool_schema_pass"] = True
         if avg_match >= 0.92 and not rejected:
             diag["tool_pass"] = True
             r += 0.2
-        # Reward proper 2-step discovery on hidden tools
-        if kind == "discover_then_call" and disc_calls and diag["tool_pass"]:
-            r += 0.25
+        # Reward proper 2-step discovery on hidden tools (dense credit + completion bonus!)
+        if kind == "discover_then_call":
+            if discovered_primary:
+                r += 0.15
+            if disc_calls and diag["tool_pass"]:
+                r += 0.25
         # Penalize schema/visibility/auth rejections (small if recovered, large if unrecovered)
         r -= min(0.7, 0.25 * len(rejected))
     else:
@@ -175,6 +187,7 @@ def compute_episode_reward(
             r -= 0.9
         else:
             diag["tool_pass"] = True
+            diag["tool_schema_pass"] = True
             r += 0.7
 
     # 3. Mid-request revision fidelity
@@ -461,6 +474,10 @@ def run_interactive_rollout(
     feats_all = f_all["input_features"].to(device)
     fmask_all = f_all["input_features_mask"].to(device)
 
+    # Pre-encode all n_units 1.48s audio windows ONCE via USM Conformer (~2x faster greedy eval!)
+    flat_audio = encode_lookback_audio_tokens(model, feats_all, fmask_all, keep_tokens=UNIT_AUDIO_TOKENS)
+    unit_audio_bank = flat_audio.view(n_units, UNIT_AUDIO_TOKENS, -1)
+
     # Seed fixture overrides from the episode's mock results so sandbox returns consistent values
     overrides: Dict[str, List[Dict[str, Any]]] = {}
     for u in units:
@@ -482,8 +499,10 @@ def run_interactive_rollout(
     bos = [int(tokenizer.bos_token_id)] if tokenizer.bos_token_id is not None else []
     prefix_ids = bos + enc(episode["system_prompt"]) + enc("<|turn>model\n")
 
-    # Prefill system prompt once into KV cache
-    p0 = forward_gemma4_lookback(model, torch.tensor([prefix_ids], dtype=torch.long, device=device), use_cache=True)
+    # Prefill system prompt once into KV cache (logits_to_keep=1 skips wasted 262k lm_head projection!)
+    p0 = forward_gemma4_lookback(
+        model, torch.tensor([prefix_ids], dtype=torch.long, device=device), use_cache=True, logits_to_keep=1
+    )
     pkv = p0.past_key_values
 
     full_ids: List[int] = list(prefix_ids)
@@ -507,10 +526,10 @@ def run_interactive_rollout(
         step_out = forward_gemma4_lookback(
             model,
             torch.tensor([u_in], dtype=torch.long, device=device),
-            feats_all[t : t + 1],
-            fmask_all[t : t + 1],
             past_key_values=pkv,
             use_cache=True,
+            audio_feats_override=unit_audio_bank[t],
+            logits_to_keep=1,
         )
         pkv = step_out.past_key_values
         next_logits = step_out.logits[0, -1, :].float()
@@ -606,10 +625,12 @@ def dr_grpo_update_step(
     device: str,
     *,
     clip_eps: float = 0.2,
+    clip_eps_high: Optional[float] = None,
     kl_beta: float = 0.02,
     max_resp_tokens: int = 384,
 ) -> Dict[str, float]:
-    """Exact Dr. GRPO backward pass over G rollouts (`A_i = r_i - mean(r)`, constant length norm!)."""
+    """Exact Dr. GRPO + DAPO Clip-Higher backward pass over G rollouts (`A_i = r_i - mean(r)`, constant length norm!)."""
+    eps_hi = float(clip_eps_high) if (clip_eps_high is not None and clip_eps_high > 0.0) else float(clip_eps)
     mean_r = float(np.mean(rewards))
     advantages = [r - mean_r for r in rewards]  # Unbiased Dr. GRPO: NO division by std(r)!
     if all(abs(a) < 1e-6 for a in advantages):
@@ -653,7 +674,7 @@ def dr_grpo_update_step(
         ratio = torch.exp(log_ratio)
         adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
         surr1 = ratio * adv_t
-        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + eps_hi) * adv_t
         # Schulman k3 unbiased KL approximation: exp(ref - cur) - (ref - cur) - 1
         kl_tok = (torch.exp((ref_lp - cur_lp).clamp(-10.0, 10.0)) - (ref_lp - cur_lp) - 1.0).clamp(min=0.0, max=10.0)
 
@@ -689,7 +710,7 @@ def evaluate_ood_validation(
 ) -> Dict[str, float]:
     """Greedy interactive evaluation on the 8 strictly unseen `valid` OOD tools!"""
     model.eval()
-    rewards, passes, barges, cutins, leaks = [], [], [], [], []
+    rewards, passes, schema_passes, barges, cutins, leaks = [], [], [], [], [], []
     for ep in valid_ood_rows[:max_episodes]:
         ro = run_interactive_rollout(
             model, ep, data_root, catalog, VALID_SPLITS, tokenizer, audio_fe, tids,
@@ -698,6 +719,7 @@ def evaluate_ood_validation(
         r, d = compute_episode_reward(ep, ro)
         rewards.append(r)
         passes.append(1.0 if d["tool_pass"] else 0.0)
+        schema_passes.append(1.0 if d["tool_schema_pass"] else 0.0)
         if d["barge_stopped"] is not None:
             barges.append(1.0 if d["barge_stopped"] else 0.0)
         cutins.append(1.0 if d["cut_in"] else 0.0)
@@ -706,10 +728,22 @@ def evaluate_ood_validation(
     return {
         "ood_reward": round(float(np.mean(rewards)) if rewards else 0.0, 4),
         "ood_pass1": round(float(np.mean(passes)) if passes else 0.0, 4),
+        "ood_tool_schema": round(float(np.mean(schema_passes)) if schema_passes else 0.0, 4),
         "ood_barge_stop": round(float(np.mean(barges)) if barges else 1.0, 4),
         "ood_cutin_rate": round(float(np.mean(cutins)) if cutins else 0.0, 4),
         "ood_private_leak_rate": round(float(np.mean(leaks)) if leaks else 0.0, 4),
     }
+
+
+HARD_ARCHETYPES = {
+    "discover_then_call",
+    "multi_step_chained",
+    "interrupt_result_reading",
+    "cancel_pending",
+    "mid_request_revision",
+    "missing_argument_clarify",
+    "background_assistant_query",
+}
 
 
 def main() -> None:
@@ -725,10 +759,16 @@ def main() -> None:
     ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable grad checkpointing during RL updates on >=75GB GPUs")
     ap.add_argument("--optim", choices=["auto", "adamw_8bit", "adamw"], default="auto")
     ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.2, help="Cosine decay floor ratio (default 0.2)")
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--clip-eps-high", type=float, default=0.0, help="DAPO Clip-Higher upper bound (e.g. 0.28; 0=match clip-eps)")
     ap.add_argument("--temperature", type=float, default=0.75)
+    ap.add_argument("--focus-archetypes", default="", help="Comma-separated archetypes or 'hard' for DAPO hard-example focus")
+    ap.add_argument("--anti-forget-ratio", type=float, default=0.15, help="Fraction of non-focus anti-forgetting episodes")
+    ap.add_argument("--dapo-dynamic-sampling", action="store_true", help="Resample zero-variance (0/G or G/G) groups per DAPO")
+    ap.add_argument("--max-resample", type=int, default=3, help="Max DAPO dynamic resamples per step")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--eval-episodes", type=int, default=32)
     ap.add_argument("--skip-merge", action="store_true")
@@ -747,7 +787,31 @@ def main() -> None:
 
     rl_episodes = _load_jsonl(data_root / "sandbox_rl.jsonl")
     valid_ood = _load_jsonl(data_root / "valid_ood.jsonl")
-    print(f"🎮 Stage-2 Dr. GRPO: sandbox_rl={len(rl_episodes)} | valid_ood={len(valid_ood)} (8 unseen tools!) | G={args.group_size}", flush=True)
+    focus_set: set[str] = set()
+    if args.focus_archetypes.strip().lower() == "hard":
+        focus_set = set(HARD_ARCHETYPES)
+    elif args.focus_archetypes.strip():
+        focus_set = {x.strip() for x in args.focus_archetypes.split(",") if x.strip()}
+
+    if focus_set:
+        focus_pool = [e for e in rl_episodes if e.get("kind") in focus_set]
+        other_pool = [e for e in rl_episodes if e.get("kind") not in focus_set]
+        if not focus_pool:
+            focus_pool = list(rl_episodes)
+        random.shuffle(focus_pool)
+        random.shuffle(other_pool)
+    else:
+        focus_pool = list(rl_episodes)
+        other_pool = []
+        random.shuffle(focus_pool)
+
+    clip_hi = args.clip_eps_high if args.clip_eps_high > 0.0 else args.clip_eps
+    print(
+        f"🎮 Stage-2 Dr. GRPO/DAPO: sandbox_rl={len(rl_episodes)} (focus={len(focus_pool)}, other={len(other_pool)}) | "
+        f"valid_ood={len(valid_ood)} | G={args.group_size} | temp={args.temperature} | "
+        f"clip=[-{args.clip_eps},+{clip_hi}] | dynamic_sampling={args.dapo_dynamic_sampling}",
+        flush=True,
+    )
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
@@ -797,57 +861,96 @@ def main() -> None:
         except Exception:
             optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
 
+    warmup_steps = max(5, int(args.steps * 0.05))
+
+    def _set_lr(cur_step: int) -> float:
+        if cur_step <= warmup_steps:
+            mult = float(cur_step) / float(warmup_steps)
+        else:
+            prog = min(1.0, float(cur_step - warmup_steps) / float(max(1, args.steps - warmup_steps)))
+            mult = args.min_lr_ratio + 0.5 * (1.0 - args.min_lr_ratio) * (1.0 + math.cos(math.pi * prog))
+        cur_lr = args.lr * mult
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
+        return cur_lr
+
     # Baseline OOD eval before RL step 1
     base_eval = evaluate_ood_validation(
         model, valid_ood, data_root, catalog, tokenizer, audio_fe, tids,
         boa_id, audio_soft_id, eoa_id, device, max_episodes=args.eval_episodes,
     )
     print(f"📊 Step 0 (Stage-1 baseline on 8 unseen valid tools): {json.dumps(base_eval)}", flush=True)
-    best_score = base_eval["ood_pass1"] + 0.25 * base_eval["ood_reward"]
+    best_score = base_eval["ood_pass1"] + 0.15 * base_eval["ood_tool_schema"] + 0.25 * base_eval["ood_reward"]
     model.save_pretrained(str(out_dir / "best_rl_adapter"))
     tokenizer.save_pretrained(str(out_dir / "best_rl_adapter"))
 
     history: List[Dict[str, Any]] = [{"step": 0, **base_eval}]
     t0 = time.time()
+    focus_idx = 0
+    other_idx = 0
+    eff_updates = 0
+
+    def _next_episode() -> Dict[str, Any]:
+        nonlocal focus_idx, other_idx
+        if other_pool and random.random() < args.anti_forget_ratio:
+            ep_pick = other_pool[other_idx % len(other_pool)]
+            other_idx += 1
+            if other_idx % len(other_pool) == 0:
+                random.shuffle(other_pool)
+            return ep_pick
+        ep_pick = focus_pool[focus_idx % len(focus_pool)]
+        focus_idx += 1
+        if focus_idx % len(focus_pool) == 0:
+            random.shuffle(focus_pool)
+        return ep_pick
 
     for step in range(1, args.steps + 1):
-        ep = rl_episodes[(step - 1) % len(rl_episodes)]
-        if (step - 1) % len(rl_episodes) == 0:
-            random.shuffle(rl_episodes)
-
-        # 1) Sample G interactive 1.0s-clock rollouts in parallel GPU micro-batches (`rollout_batch`!)
-        model.eval()
-        model.config.use_cache = True
+        cur_lr = _set_lr(step)
+        max_tries = (1 + max(0, args.max_resample)) if args.dapo_dynamic_sampling else 1
+        ep: Dict[str, Any] = {}
         rollouts: List[Dict[str, Any]] = []
         rewards: List[float] = []
         passes = 0
-        rem = args.group_size
-        while rem > 0:
-            cur_b = min(rem, max(1, args.rollout_batch))
-            batch_ros = run_batched_interactive_rollouts(
-                model, ep, data_root, catalog, TRAIN_SPLITS, tokenizer, audio_fe, tids,
-                boa_id, audio_soft_id, eoa_id, device, batch_size=cur_b,
-                do_sample=True, temperature=args.temperature,
-            )
-            for ro in batch_ros:
-                r, diag = compute_episode_reward(ep, ro)
-                rollouts.append(ro)
-                rewards.append(r)
-                passes += int(diag["tool_pass"])
-            rem -= cur_b
 
-        # 2) Dr. GRPO gradient update (skips grad checkpointing on >=75GB GPUs for +33% speed!)
+        # 1) Sample G interactive 1.0s-clock rollouts (with optional DAPO dynamic hard-example resampling!)
+        model.eval()
+        model.config.use_cache = True
+        for attempt in range(max_tries):
+            ep = _next_episode()
+            rollouts = []
+            rewards = []
+            passes = 0
+            rem = args.group_size
+            while rem > 0:
+                cur_b = min(rem, max(1, args.rollout_batch))
+                batch_ros = run_batched_interactive_rollouts(
+                    model, ep, data_root, catalog, TRAIN_SPLITS, tokenizer, audio_fe, tids,
+                    boa_id, audio_soft_id, eoa_id, device, batch_size=cur_b,
+                    do_sample=True, temperature=args.temperature,
+                )
+                for ro in batch_ros:
+                    r, diag = compute_episode_reward(ep, ro)
+                    rollouts.append(ro)
+                    rewards.append(r)
+                    passes += int(diag["tool_pass"])
+                rem -= cur_b
+            if (max(rewards) - min(rewards)) >= 0.04:
+                break
+
+        # 2) Dr. GRPO / DAPO gradient update (skips grad checkpointing on >=75GB GPUs for +33% speed!)
         model.train()
         model.config.use_cache = False
         if not args.no_grad_ckpt:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         optimizer.zero_grad(set_to_none=True)
         stats = dr_grpo_update_step(
-            model, rollouts, rewards, device, clip_eps=args.clip_eps, kl_beta=args.kl_beta
+            model, rollouts, rewards, device,
+            clip_eps=args.clip_eps, clip_eps_high=clip_hi, kl_beta=args.kl_beta,
         )
         if stats["skipped_zero_adv"] < 0.5:
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             optimizer.step()
+            eff_updates += 1
         if not args.no_grad_ckpt:
             model.gradient_checkpointing_disable()
 
@@ -856,7 +959,8 @@ def main() -> None:
             print(
                 f"  [RL {step:4d}/{args.steps}] kind={ep['kind'][:18]:18s} "
                 f"r_mean={np.mean(rewards):+.3f} pass={passes}/{args.group_size} "
-                f"kl={stats['kl']:.4f} vram={peak_gb:.1f}GB ({(time.time()-t0)/60:.1f}m)",
+                f"eff={eff_updates}/{step} lr={cur_lr:.2e} kl={stats['kl']:.4f} "
+                f"vram={peak_gb:.1f}GB ({(time.time()-t0)/60:.1f}m)",
                 flush=True,
             )
 
@@ -866,14 +970,19 @@ def main() -> None:
                 boa_id, audio_soft_id, eoa_id, device, max_episodes=args.eval_episodes,
             )
             ev["step"] = step
+            ev["eff_updates"] = eff_updates
             history.append(ev)
             print(f"📊 OOD Valid Eval @ step {step}: {json.dumps(ev)}", flush=True)
-            sc = ev["ood_pass1"] + 0.25 * ev["ood_reward"]
+            sc = ev["ood_pass1"] + 0.15 * ev["ood_tool_schema"] + 0.25 * ev["ood_reward"]
             if sc >= best_score:
                 best_score = sc
                 model.save_pretrained(str(out_dir / "best_rl_adapter"))
                 tokenizer.save_pretrained(str(out_dir / "best_rl_adapter"))
-                print(f"   🏆 New best RL adapter saved (ood_pass1={ev['ood_pass1']:.4f})", flush=True)
+                print(
+                    f"   🏆 New best RL adapter saved (ood_pass1={ev['ood_pass1']:.4f}, "
+                    f"ood_tool_schema={ev['ood_tool_schema']:.4f})",
+                    flush=True,
+                )
             (out_dir / "stage2_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
     model.save_pretrained(str(out_dir / "final_rl_adapter"))
@@ -881,7 +990,13 @@ def main() -> None:
 
     if not args.skip_merge:
         from peft import PeftModel
+        import gc
+
         print(f"📦 Merging best Stage-2 Dr. GRPO adapter -> {out_dir / 'merged_rl'}...", flush=True)
+        del model, optimizer, trainable
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
         base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.stage1_model, dtype=dtype).to(device)
         best_peft = PeftModel.from_pretrained(base_fresh, str(out_dir / "best_rl_adapter"))
         merged = best_peft.merge_and_unload()

@@ -43,6 +43,7 @@ from gemma4_duopra import (  # noqa: E402
     VALID_SPLITS,
     DuopraCatalog,
     default_registry_path,
+    enable_gpu_fast_math,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
 )
@@ -70,8 +71,9 @@ def evaluate_split(
 ) -> Dict[str, Any]:
     t0 = time.time()
     by_kind: Dict[str, List[float]] = defaultdict(list)
-    rewards, passes, barges, cutins, priv_leaks, false_calls = [], [], [], [], [], []
-    disc_passes, rev_passes = [], []
+    by_kind_schema: Dict[str, List[float]] = defaultdict(list)
+    rewards, passes, schema_passes, barges, cutins, priv_leaks, false_calls = [], [], [], [], [], [], []
+    disc_passes, disc_schema_passes, rev_passes = [], [], []
     traces: List[Dict[str, Any]] = []
 
     for i, ep in enumerate(rows):
@@ -83,7 +85,9 @@ def evaluate_split(
         kind = ep.get("kind", "unknown")
         rewards.append(r)
         passes.append(1.0 if diag["tool_pass"] else 0.0)
+        schema_passes.append(1.0 if diag["tool_schema_pass"] else 0.0)
         by_kind[kind].append(1.0 if diag["tool_pass"] else 0.0)
+        by_kind_schema[kind].append(1.0 if diag["tool_schema_pass"] else 0.0)
         if diag["barge_stopped"] is not None:
             barges.append(1.0 if diag["barge_stopped"] else 0.0)
         cutins.append(1.0 if diag["cut_in"] else 0.0)
@@ -92,16 +96,18 @@ def evaluate_split(
             false_calls.append(1.0 if diag["false_call"] else 0.0)
         if kind == "discover_then_call":
             disc_passes.append(1.0 if diag["tool_pass"] else 0.0)
+            disc_schema_passes.append(1.0 if diag["tool_schema_pass"] else 0.0)
         if kind == "mid_request_revision":
             rev_passes.append(1.0 if diag["tool_pass"] else 0.0)
 
-        if len(traces) < 12:
+        if len(traces) < 16:
             traces.append({
                 "id": ep.get("id"),
                 "kind": kind,
                 "primary_tool": ep.get("primary_tool"),
                 "reward": round(r, 3),
                 "diag": diag,
+                "expected_calls": ep.get("expected_calls") or [],
                 "accepted_calls": ro["accepted_calls"],
                 "rejected_calls": ro["rejected_calls"],
                 "public_texts": [p for p in ro["public_texts"] if p],
@@ -110,6 +116,7 @@ def evaluate_split(
         if (i + 1) % 25 == 0 or i + 1 == len(rows):
             print(
                 f"  [{label}] {i+1}/{len(rows)} | Pass@1={np.mean(passes)*100:.1f}% | "
+                f"Tool+Schema={np.mean(schema_passes)*100:.1f}% | "
                 f"CutIn={np.mean(cutins)*100:.1f}% | PrivLeak={np.mean(priv_leaks)*100:.2f}%",
                 flush=True,
             )
@@ -119,7 +126,9 @@ def evaluate_split(
         "episodes": len(rows),
         "elapsed_sec": round(time.time() - t0, 1),
         "pass_at_1": round(float(np.mean(passes)) if passes else 0.0, 4),
+        "tool_schema_acc": round(float(np.mean(schema_passes)) if schema_passes else 0.0, 4),
         "discover_pass_at_1": round(float(np.mean(disc_passes)) if disc_passes else 0.0, 4),
+        "discover_tool_schema_acc": round(float(np.mean(disc_schema_passes)) if disc_schema_passes else 0.0, 4),
         "revision_pass_at_1": round(float(np.mean(rev_passes)) if rev_passes else 0.0, 4),
         "barge_in_stop_rate": round(float(np.mean(barges)) if barges else 1.0, 4),
         "mid_sentence_cutin_rate": round(float(np.mean(cutins)) if cutins else 0.0, 4),
@@ -127,6 +136,7 @@ def evaluate_split(
         "private_speech_leak_rate": round(float(np.mean(priv_leaks)) if priv_leaks else 0.0, 4),
         "mean_reward": round(float(np.mean(rewards)) if rewards else 0.0, 4),
         "pass_by_archetype": {k: round(float(np.mean(v)), 4) for k, v in sorted(by_kind.items())},
+        "tool_schema_by_archetype": {k: round(float(np.mean(v)), 4) for k, v in sorted(by_kind_schema.items())},
         "sample_traces": traces,
     }
 
@@ -141,6 +151,7 @@ def main() -> None:
     ap.add_argument("--out-json", default="eval_duopra_report.json")
     args = ap.parse_args()
 
+    enable_gpu_fast_math()
     data_root = Path(args.data_dir).resolve()
     catalog = DuopraCatalog(args.duopra_registry or default_registry_path())
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -177,7 +188,8 @@ def main() -> None:
     print(f"\n✅ Evaluation Report written to {out_p}", flush=True)
     for sp, res in report["results"].items():
         print(
-            f"   [{sp:9s}] Pass@1={res['pass_at_1']*100:5.1f}% | Discover={res['discover_pass_at_1']*100:5.1f}% | "
+            f"   [{sp:9s}] Pass@1={res['pass_at_1']*100:5.1f}% | Tool+Schema={res['tool_schema_acc']*100:5.1f}% | "
+            f"Discover={res['discover_pass_at_1']*100:5.1f}% (TS={res['discover_tool_schema_acc']*100:5.1f}%) | "
             f"Rev={res['revision_pass_at_1']*100:5.1f}% | BargeStop={res['barge_in_stop_rate']*100:5.1f}% | "
             f"CutIn={res['mid_sentence_cutin_rate']*100:4.1f}% | PrivLeak={res['private_speech_leak_rate']*100:4.2f}%",
             flush=True,
