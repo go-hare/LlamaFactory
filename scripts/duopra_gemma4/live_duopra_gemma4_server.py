@@ -136,6 +136,8 @@ class DuopraLiveEngine:
 
         print(f"🚀 [1/3] Loading Gemma-4 Thinker (mode={self.mode}) from {thinker_path} on {self.device}...", flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(thinker_path)
+        eot_ids = self.tokenizer.encode("<turn|>", add_special_tokens=False)
+        self.turn_end_id = int(eot_ids[0]) if len(eot_ids) == 1 else -1
         self.audio_fe = Gemma4AudioFeatureExtractor()
         self.tids: DuopraTokenIds = resolve_duopra_token_ids(self.tokenizer)
         self.model = Gemma4ForConditionalGeneration.from_pretrained(
@@ -408,6 +410,8 @@ class DuopraLiveEngine:
                 else:
                     tok_id = int(next_logits.argmax(dim=-1).item())
 
+                if tok_id == getattr(self, "turn_end_id", -1):
+                    break
                 gen_ids.append(tok_id)
                 if step_i > 0:
                     stream_items.append((tok_id, last_hid, tok_id == self.tids.turn_eos))
