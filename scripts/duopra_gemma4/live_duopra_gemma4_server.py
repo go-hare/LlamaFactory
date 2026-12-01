@@ -466,7 +466,7 @@ class DuopraLiveEngine:
 
             sess["pkv"] = pkv
 
-            mode = "listen" if gen_ids[0] == self.tids.listen else "speak"
+            mode = "speak" if (gen_ids and gen_ids[0] == self.tids.speak) else "listen"
             barge_stop = sess["speaking"] and mode == "listen"
             if barge_stop:
                 if sandbox is not None:

@@ -432,7 +432,10 @@ def run_batched_interactive_rollouts(
                         budgets[b] = max(budgets[b], step_i + max_private_tokens)
                     elif step_i == 0 and tok_id == tids.listen:
                         budgets[b] = min(budgets[b], 2)
-                    if tok_id == tids.unit_end or tok_id == tokenizer.eos_token_id:
+                    if tok_id in (tids.unit_end, tokenizer.eos_token_id) or (
+                        hasattr(tokenizer, "convert_tokens_to_ids")
+                        and tok_id == tokenizer.convert_tokens_to_ids("<turn|>")
+                    ):
                         done[b] = True
 
                 lp = float(log_probs_all[b, tok_id].item())
@@ -615,7 +618,10 @@ def run_interactive_rollout(
             next_logits = dec_out.logits[0, -1, :].float()
             step_i += 1
 
-            if tok_id == tids.unit_end or tok_id == tokenizer.eos_token_id:
+            if tok_id in (tids.unit_end, tokenizer.eos_token_id) or (
+                hasattr(tokenizer, "convert_tokens_to_ids")
+                and tok_id == tokenizer.convert_tokens_to_ids("<turn|>")
+            ):
                 break
 
         if not gen_ids or gen_ids[-1] != tids.unit_end:

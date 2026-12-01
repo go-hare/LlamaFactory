@@ -95,7 +95,7 @@ def main() -> None:
                 "--grad-accum", "8" if is_turbo else ("16" if is_40g else "8"),
                 "--num-workers", "4" if is_turbo else "2",
                 "--max-seq-len", "2304" if not is_40g else "2048",
-                "--optim", "adamw_8bit" if is_40g else "adamw",
+                "--optim", "auto" if is_40g else "adamw",
             ]
             if is_turbo:
                 cmd05.append("--no-grad-ckpt")
@@ -118,9 +118,12 @@ def main() -> None:
         s1_base_model = str(s05_dir / "merged")
 
     if not args.skip_stage1:
+        eff_s1_preset = args.s1_preset
+        if args.duplex_base_data_dir and eff_s1_preset == "custom":
+            eff_s1_preset = "pilot_tool" if (args.s1_max_steps and args.s1_max_steps > 0) else "full_tool"
         cmd1 = [
             py, str(SCRIPTS_DIR / "train_stage1_protocol_sft.py"),
-            "--preset", args.s1_preset,
+            "--preset", eff_s1_preset,
             "--data-dir", str(Path(args.data_dir).resolve()),
             "--base-model", s1_base_model,
             "--out-dir", str(s1_dir),
@@ -128,7 +131,7 @@ def main() -> None:
             "--grad-accum", "8" if is_turbo else ("16" if is_40g else "8"),
             "--num-workers", "4" if is_turbo else "2",
             "--max-seq-len", "2304" if not is_40g else "2048",
-            "--optim", "adamw_8bit" if is_40g else "adamw",
+            "--optim", "auto" if is_40g else "adamw",
         ]
         if args.s1_epochs is not None:
             cmd1 += ["--epochs", str(args.s1_epochs)]
@@ -144,7 +147,7 @@ def main() -> None:
             cmd1.append("--no-grad-ckpt")
         if drv:
             cmd1 += ["--drive-backup-dir", str(drv / "stage1_sft")]
-        _run(cmd1, f"Stage 1: Full-Duplex Protocol SFT ({profile}, preset={args.s1_preset})")
+        _run(cmd1, f"Stage 1: Full-Duplex Protocol SFT ({profile}, preset={eff_s1_preset})")
 
     if mic_dir_resolved and (not args.skip_stage1 or not args.skip_stage2):
         cmd_g1 = [
@@ -169,7 +172,7 @@ def main() -> None:
             "--steps", str(args.s2_steps),
             "--group-size", str(args.s2_group_size),
             "--rollout-batch", "8" if is_turbo else "4",
-            "--optim", "adamw_8bit" if is_40g else "adamw",
+            "--optim", "auto" if is_40g else "adamw",
         ]
         if is_turbo:
             cmd2.append("--no-grad-ckpt")
