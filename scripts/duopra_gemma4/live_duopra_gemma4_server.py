@@ -58,6 +58,7 @@ from gemma4_duopra import (  # noqa: E402
     ToolValidationError,
     build_duopra_system_prompt,
     default_registry_path,
+    enable_gpu_fast_math,
     encode_duopra_text,
     extract_delegate_actions,
     forward_gemma4_lookback,
@@ -109,6 +110,7 @@ class DuopraLiveEngine:
         enable_audio_out: bool = True,
         default_hot_tools: Tuple[str, ...] = ("weather.day", "currency.reference", "calendar.agenda"),
     ) -> None:
+        enable_gpu_fast_math()
         self.device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         self.dtype = torch.bfloat16 if self.device in ("cuda", "mps") else torch.float32
         self.lock = threading.Lock()
@@ -192,17 +194,46 @@ class DuopraLiveEngine:
             "unit_idx": 0,
             "speaking": False,
             "recent_summary": [],
-            "max_kv_units": 22,
+            "max_kv_units": 20,
             "pending_futures": [],
+            "turn_completed": False,
+            "quiet_after_turn": 0,
+            "debug_wav_chunks": [],
         }
+
+    def _reset_dialogue_kv(self, sess: Dict[str, Any]) -> None:
+        """Reset KV cache & sandbox unit clock cleanly between turns (keeps summary & auth)."""
+        allowed = sess["sandbox"].personal_authorized
+        sess["sandbox"] = DuopraSandboxSession(
+            self.catalog,
+            hot_tools=list(self.default_hot_tools),
+            allowed_splits=None,
+            personal_authorized=allowed,
+            top_k=3,
+            include_discover=True,
+            include_harness=True,
+        )
+        sess["masker"].reset()
+        if sess["talker_sess"] is not None:
+            sess["talker_sess"].reset()
+        if self.vocoder is not None and sess["voc_sess"] is not None:
+            self.vocoder.abort_session(sess["voc_sess"])
+            sess["voc_sess"] = self.vocoder.init_session()
+        sess["pkv"] = None
+        sess["unit_idx"] = 0
+        sess["speaking"] = False
+        sess["turn_completed"] = False
+        sess["quiet_after_turn"] = 0
+        sess["pending_futures"] = []
 
     def _prefill_system(self, sess: Dict[str, Any]) -> None:
         enc = lambda s: encode_duopra_text(self.tokenizer, s, self.tids)
         bos = [int(self.tokenizer.bos_token_id)] if self.tokenizer.bos_token_id is not None else []
-        summary_txt = ""
+        sys_p = sess["sys_prompt"]
         if sess["recent_summary"]:
-            summary_txt = "\n[近期对话摘要] " + " | ".join(sess["recent_summary"][-8:]) + "\n"
-        ids = bos + enc(sess["sys_prompt"] + summary_txt) + enc("<|turn>model\n")
+            note = "\n[近期对话摘要] " + " | ".join(sess["recent_summary"][-6:])
+            sys_p = sys_p.replace("<turn|>\n", note + "<turn|>\n", 1) if "<turn|>\n" in sys_p else (sys_p + note)
+        ids = bos + enc(sys_p) + enc("<|turn>model\n")
         out = forward_gemma4_lookback(
             self.model, torch.tensor([ids], dtype=torch.long, device=self.device), use_cache=True, logits_to_keep=1
         )
@@ -214,9 +245,9 @@ class DuopraLiveEngine:
         sess: Dict[str, Any],
         audio_1s: np.ndarray,
         *,
-        temperature: float = 0.55,
+        temperature: float = 0.0,
         top_p: float = 0.9,
-        max_speak_tokens: int = 24,
+        max_speak_tokens: int = 26,
         max_private_tokens: int = 136,
     ) -> Dict[str, Any]:
         """Run ONE exact 1.00-second full-duplex Thinker -> PrivateMask -> Talker -> Vocoder tick."""
@@ -225,6 +256,45 @@ class DuopraLiveEngine:
         if len(chunk) < UNIT_SAMPLES:
             chunk = np.concatenate([chunk, np.zeros(UNIT_SAMPLES - len(chunk), dtype=np.float32)])
         chunk = chunk[:UNIT_SAMPLES]
+
+        raw_rms = float(np.sqrt(np.mean(chunk**2) + 1e-12))
+        mic_dbfs = round(20.0 * float(np.log10(max(raw_rms, 1e-6))), 1)
+
+        # Gentle AGC to match training loudness (~0.09 RMS / -21 dBFS) without boosting dead room noise
+        gain = 1.0
+        if raw_rms >= 0.0045:
+            gain = min(8.0, max(1.0, 0.09 / raw_rms))
+            chunk = np.clip(chunk * gain, -0.95, 0.95).astype(np.float32)
+
+        # Save rolling 30s live mic debug recording on server for instant troubleshooting
+        sess["debug_wav_chunks"].append(chunk.copy())
+        if len(sess["debug_wav_chunks"]) > 30:
+            sess["debug_wav_chunks"].pop(0)
+        try:
+            import soundfile as sf
+            sf.write("/tmp/live_mic_last.wav", np.concatenate(sess["debug_wav_chunks"]), SR_16K)
+        except Exception:
+            pass
+
+        # Idle leading-silence guard: do NOT pollute KV with empty pre-speech room noise before Unit #0!
+        # Lookback buffer still captures the 0.48s pre-roll so the first spoken syllable is 100% intact.
+        if sess["pkv"] is None and raw_rms < 0.0055:
+            sess["lookback_buf"] = chunk[-LOOKBACK_SAMPLES:].copy()
+            return {
+                "type": "unit_result",
+                "unit_idx": 0,
+                "mode": "idle",
+                "barge_stop": False,
+                "public_text": "",
+                "actions": [],
+                "backend_injected": "",
+                "private_errors": [],
+                "mask_diag": {},
+                "pcm24_b64": "",
+                "mic_dbfs": mic_dbfs,
+                "agc_gain": round(gain, 2),
+                "latency_ms": round((time.time() - t_start) * 1000.0, 1),
+            }
 
         # Build exact 1.48s window = 0.48s left lookback + 1.00s active audio
         window_148 = np.concatenate([sess["lookback_buf"], chunk]).astype(np.float32)
@@ -313,6 +383,7 @@ class DuopraLiveEngine:
                     past_key_values=pkv,
                     use_cache=True,
                     output_hidden_states=True,
+                    logits_to_keep=1,
                 )
                 pkv = dec.past_key_values
                 next_logits = dec.logits[0, -1, :].float()
@@ -328,6 +399,7 @@ class DuopraLiveEngine:
                     torch.tensor([[self.tids.unit_end]], dtype=torch.long, device=self.device),
                     past_key_values=pkv,
                     use_cache=True,
+                    logits_to_keep=1,
                 ).past_key_values
 
             sess["pkv"] = pkv
@@ -423,6 +495,21 @@ class DuopraLiveEngine:
                         print(f"⚠️ Talker/Vocoder step error: {e}", flush=True)
                         pcm24_b64 = ""
 
+            # Post-turn idle auto-reset: after a finished reply + 2s of silence, reset KV cleanly
+            # so multi-turn live calls stay inside the trained 6-15s sweet spot (never drifting to "对" loops!)
+            has_pending = bool(sandbox.outbox) or bool(sess["pending_futures"]) or bool(actions)
+            if mask_diag["saw_turn_eos"] and not has_pending:
+                sess["turn_completed"] = True
+                sess["quiet_after_turn"] = 0
+            elif sess["turn_completed"]:
+                if raw_rms < 0.0055 and mode == "listen" and not has_pending:
+                    sess["quiet_after_turn"] += 1
+                    if sess["quiet_after_turn"] >= 2:
+                        self._reset_dialogue_kv(sess)
+                elif raw_rms >= 0.0055:
+                    sess["turn_completed"] = False
+                    sess["quiet_after_turn"] = 0
+
         return {
             "type": "unit_result",
             "unit_idx": u_idx,
@@ -434,6 +521,8 @@ class DuopraLiveEngine:
             "private_errors": priv_errs,
             "mask_diag": mask_diag,
             "pcm24_b64": pcm24_b64,
+            "mic_dbfs": mic_dbfs,
+            "agc_gain": round(gain, 2),
             "latency_ms": round((time.time() - t_start) * 1000.0, 1),
         }
 
@@ -448,9 +537,10 @@ INDEX_HTML = """<!DOCTYPE html>
   .wrap { max-width:980px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 8px; }
   .sub { color:#8b949e; font-size:13px; margin-bottom:16px; }
-  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
-  button { background:#238636; color:#fff; border:none; padding:9px 18px; border-radius:8px; cursor:pointer; font-weight:600; }
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+  button { background:#238636; color:#fff; border:none; padding:9px 16px; border-radius:8px; cursor:pointer; font-weight:600; }
   button.stop { background:#da3633; }
+  button.secondary { background:#30363d; }
   .pill { background:#161b22; border:1px solid #30363d; padding:6px 12px; border-radius:999px; font-size:13px; }
   .grid { display:grid; grid-template-columns:1.2fr 1fr; gap:14px; }
   .panel { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:14px; height:430px; overflow:auto; }
@@ -468,8 +558,10 @@ INDEX_HTML = """<!DOCTYPE html>
   <div class="bar">
     <button id="btnStart">开始全双工通话</button>
     <button id="btnStop" class="stop" disabled>挂断</button>
+    <button id="btnReset" class="secondary" disabled>重置上下文</button>
     <label class="pill"><input type="checkbox" id="chkAuth"/> 开启个人工具授权（日程/待办）</label>
     <span class="pill" id="status">状态：待机</span>
+    <span class="pill" id="micPill">Mic: - dB</span>
     <span class="pill" id="clock">Unit: - | Mode: - | Latency: -</span>
   </div>
   <div class="grid">
@@ -479,7 +571,7 @@ INDEX_HTML = """<!DOCTYPE html>
 </div>
 <script>
 let ws = null, audioCtx = null, mediaStream = null, processor = null;
-let pcmBuf = [], playCtx = null, nextPlayTime = 0;
+let rawBuf = [], pcmBuf = [], playCtx = null, nextPlayTime = 0;
 
 function addLog(elId, cls, text) {
   const el = document.getElementById(elId);
@@ -492,7 +584,8 @@ function addLog(elId, cls, text) {
 
 function playPcm24(b64) {
   if (!b64) return;
-  if (!playCtx) { playCtx = new AudioContext({sampleRate: 24000}); nextPlayTime = playCtx.currentTime; }
+  if (!playCtx) { playCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 24000}); nextPlayTime = playCtx.currentTime; }
+  if (playCtx.state === "suspended") playCtx.resume();
   const bin = atob(b64);
   const i16 = new Int16Array(bin.length / 2);
   for (let i = 0; i < i16.length; i++) i16[i] = bin.charCodeAt(2*i) | (bin.charCodeAt(2*i+1) << 8);
@@ -516,17 +609,41 @@ document.getElementById("chkAuth").onchange = (e) => {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: "authorize_personal", allowed: e.target.checked}));
 };
 
+document.getElementById("btnReset").onclick = () => {
+  stopPlayback();
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: "reset"}));
+  addLog("toolLog", "obs", "[系统] 已重置对话 KV 上下文");
+};
+
 document.getElementById("btnStart").onclick = async () => {
+  // Synchronously acquire mic & resume AudioContexts inside click gesture (prevents Chrome/Safari silence!)
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}
+    });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+    await audioCtx.resume();
+    playCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 24000});
+    await playCtx.resume();
+    nextPlayTime = playCtx.currentTime;
+  } catch (err) {
+    document.getElementById("status").textContent = "麦克风权限失败: " + err.message;
+    return;
+  }
+
+  const inRate = audioCtx.sampleRate || 16000;
+  const ratio = inRate / 16000;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws/duplex`);
-  ws.onopen = async () => {
-    document.getElementById("status").textContent = "状态：全双工 1.0s 时钟运行中";
+
+  ws.onopen = () => {
+    document.getElementById("status").textContent = `状态：运行中 (${inRate}Hz→16kHz)`;
     document.getElementById("btnStart").disabled = true;
     document.getElementById("btnStop").disabled = false;
-    ws.send(JSON.stringify({type: "authorize_personal", allowed: document.getElementById("chkAuth").checked}));
-    mediaStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, sampleRate: 16000}});
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
-    const inRate = audioCtx.sampleRate || 16000;
+    document.getElementById("btnReset").disabled = false;
+    if (document.getElementById("chkAuth").checked) {
+      ws.send(JSON.stringify({type: "authorize_personal", allowed: true}));
+    }
     const src = audioCtx.createMediaStreamSource(mediaStream);
     processor = audioCtx.createScriptProcessor(4096, 1, 1);
     src.connect(processor);
@@ -536,15 +653,17 @@ document.getElementById("btnStart").onclick = async () => {
       if (inRate === 16000) {
         for (let i = 0; i < ch.length; i++) pcmBuf.push(ch[i]);
       } else {
-        const ratio = inRate / 16000;
-        const outLen = Math.floor(ch.length / ratio);
-        for (let i = 0; i < outLen; i++) {
-          const pos = i * ratio;
-          const idx = Math.floor(pos);
-          const frac = pos - idx;
-          const s0 = ch[idx] || 0;
-          const s1 = ch[Math.min(idx + 1, ch.length - 1)] || s0;
-          pcmBuf.push(s0 + frac * (s1 - s0));
+        for (let i = 0; i < ch.length; i++) rawBuf.push(ch[i]);
+        const needSrc = Math.floor(rawBuf.length / ratio);
+        if (needSrc > 0) {
+          for (let i = 0; i < needSrc; i++) {
+            const s0 = Math.floor(i * ratio);
+            const s1 = Math.min(rawBuf.length, Math.max(s0 + 1, Math.floor((i + 1) * ratio)));
+            let sum = 0;
+            for (let k = s0; k < s1; k++) sum += rawBuf[k];
+            pcmBuf.push(sum / (s1 - s0));
+          }
+          rawBuf.splice(0, Math.round(needSrc * ratio));
         }
       }
       while (pcmBuf.length >= 16000) {
@@ -558,9 +677,11 @@ document.getElementById("btnStart").onclick = async () => {
       }
     };
   };
+
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "unit_result") {
+      document.getElementById("micPill").textContent = `Mic: ${msg.mic_dbfs ?? "-"} dB (x${msg.agc_gain ?? 1})`;
       document.getElementById("clock").textContent = `Unit #${msg.unit_idx} | ${msg.mode.toUpperCase()} | ${msg.latency_ms}ms`;
       if (msg.barge_stop) stopPlayback();
       if (msg.public_text) addLog("speechLog", "speak", `[#${msg.unit_idx}] ${msg.public_text}`);
@@ -577,10 +698,12 @@ document.getElementById("btnStop").onclick = () => {
   if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
   if (ws) ws.close();
   stopPlayback();
+  rawBuf = [];
   pcmBuf = [];
   document.getElementById("status").textContent = "状态：已挂断";
   document.getElementById("btnStart").disabled = false;
   document.getElementById("btnStop").disabled = true;
+  document.getElementById("btnReset").disabled = true;
 };
 </script>
 </body>
@@ -608,10 +731,16 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
                 raw = await ws.receive_text()
                 msg = json.loads(raw)
                 mtype = msg.get("type")
+                if mtype == "reset":
+                    with engine.lock:
+                        engine._reset_dialogue_kv(sess)
+                    continue
                 if mtype == "authorize_personal":
                     allowed = bool(msg.get("allowed", False))
-                    sess["sandbox"].authorize_personal(allowed)
+                    prev_allowed = bool(sess["sandbox"].personal_authorized)
                     if sess["pkv"] is None:
+                        # Before Unit #0: update system prompt directly (DO NOT inject out-of-distribution #0 OBS!)
+                        sess["sandbox"].personal_authorized = allowed
                         sess["sys_prompt"] = build_duopra_system_prompt(
                             engine.catalog.format_initial_tools_json(
                                 list(engine.default_hot_tools), include_discover=True, include_harness=True
@@ -619,6 +748,8 @@ def build_app(engine: DuopraLiveEngine) -> FastAPI:
                             session_date=time.strftime("%Y-%m-%d"),
                             personal_authorized=allowed,
                         )
+                    elif allowed != prev_allowed:
+                        sess["sandbox"].authorize_personal(allowed)
                     continue
                 if mtype == "audio_1s":
                     pcm_bytes = base64.b64decode(msg["pcm16_b64"])
