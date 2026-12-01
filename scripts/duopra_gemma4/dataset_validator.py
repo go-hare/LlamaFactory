@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""7-Rule Deterministic Programmatic Gatekeeper for Duopra-on-Gemma-4 Datasets.
+"""11-Rule Deterministic Programmatic Gatekeeper for Duopra & Duplex-Base Datasets on Gemma-4.
 
-Enforces strict rigor (`zero handwaving, zero fabricated schemas, zero split leakage`):
-  Rule 1: Hard OOD Split Isolation (ZERO `valid` / `test` tools in `train`)
-  Rule 2: Strict JSON-Schema + Visibility + Authorization Replay via `DuopraSandboxSession`
-  Rule 3: Causal Anti-Fabrication (result facts NEVER spoken before `<backend>` arrives)
-  Rule 4: Archetype Behavioral Invariants (revision, cancel, clarify, barge-in, excluded, auth, multi-step)
-  Rule 5: Spoken Cleanliness (zero Markdown, zero JSON/thought leakage, natural cadence)
-  Rule 6: Control-Token & Chronological Private-Channel Gate (`0` leakage via `PrivateSpeechMasker`)
-  Rule 7: Audio-Unit Physics (`16kHz` mono float32, exact `N * 16000` samples, finite, non-clipped)
+Enforces strict rigor (`zero handwaving, zero fabricated schemas, zero split leakage, zero sine poison`):
+  Rule 1:  Hard OOD Split Isolation (ZERO `valid` / `test` tools in `train`)
+  Rule 2:  Strict JSON-Schema + Visibility + Authorization Replay via `DuopraSandboxSession`
+  Rule 3:  Causal Anti-Fabrication (result facts NEVER spoken before `<backend>` arrives)
+  Rule 4:  Archetype Behavioral Invariants (revision, cancel, clarify, barge-in, excluded, auth, multi-step)
+  Rule 5:  Spoken Cleanliness (zero Markdown, zero JSON/thought leakage, natural cadence)
+  Rule 6:  Control-Token & Chronological Private-Channel Gate (`0` leakage via `PrivateSpeechMasker`)
+  Rule 7:  Audio-Unit Physics (`16kHz` mono float32, exact `N * 16000` samples, finite, non-clipped)
+  Rule 8:  Prompt Placeholder Trap (`0` literal CJK/ASCII/JSON placeholders glued after `<unused0..7>`)
+  Rule 9:  Turn Closure & Anti-Loop (`0` dangling `<unused4>` without barge/delegate, `0` short-word loops)
+  Rule 10: Mock Sine & Dead-Zero Contamination (`0` harmonic sine combs or dead-zero WAVs)
+  Rule 11: Temporal Alignment & Dataset Distribution Hygiene (`hesitation`/`barge` bounds + distribution audit)
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import copy
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -38,7 +43,9 @@ from gemma4_duopra import (  # noqa: E402
     DuopraTokenIds,
     PrivateSpeechMasker,
     ToolValidationError,
+    check_prompt_placeholder_trap,
     extract_delegate_actions,
+    is_mock_harmonic_tone,
     parse_backend_envelopes,
     validate_schema,
 )
@@ -70,6 +77,7 @@ _JSON_LEAK_RE = re.compile(r'\{\s*"(?:op|call_id|tool|arguments)"\s*:')
 _AUTH_HINT_RE = re.compile(r"(授权|权限|开启|允许|隐私|个人工具)")
 _CLARIFY_HINT_RE = re.compile(r"([?？]|吗|哪|什么|几|请[问说告提给]|需要您|麻烦您|查哪|哪个|哪天|什么时候|单号|编号|型号|账号)")
 _INTERNAL_TOOL_RE = re.compile(r"\b[a-z]{3,}\.[a-z_]{3,}\b")
+_SHORT_LOOP_BC_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对|嗯嗯)+[。！？!?]?$")
 
 
 def check_spoken_cleanliness(text: str, *, max_chars: int = 90, field_name: str = "spoken") -> List[str]:
@@ -360,29 +368,37 @@ def validate_materialized_session(
     *,
     forbidden_splits: Iterable[str] = (),
     check_audio: bool = True,
+    allow_mock_audio: bool = False,
 ) -> Tuple[bool, List[str]]:
-    """Validate a materialized 1.0s-unit session JSONL record against Rules 1, 5, 6, 7."""
+    """Validate a materialized 1.0s-unit session JSONL record against Rules 1 and 5..11."""
     errs: List[str] = []
     units = session.get("units")
     if not isinstance(units, list) or not units:
         return False, ["empty_units"]
 
+    # Rule 8: Prompt placeholder trap check (<unused3>口语内容 / <unused6>JSON<unused7> traps)
+    sys_prompt_str = str(session.get("system_prompt") or "")
+    for pe in check_prompt_placeholder_trap(sys_prompt_str):
+        errs.append(f"rule8_prompt_trap:{pe}")
+
     # Rule 1: split check
     if catalog is not None and forbidden_splits:
         forb = {t["name"] for t in catalog.tools_for_splits(forbidden_splits)}
-        blob = str(session.get("system_prompt") or "") + "\n" + "\n".join(
+        blob = sys_prompt_str + "\n" + "\n".join(
             str(u.get("obs") or "") + "\n" + str(u.get("target") or "") for u in units
         )
         for fn in forb:
             if fn in blob:
                 errs.append(f"rule1_session_split_leak:{fn}")
 
-    # Rule 6: Control token + PrivateSpeechMasker 0-leakage check
+    # Rule 6 & Rule 9: Control token + PrivateSpeechMasker + Turn closure & anti-loop gate
     tids = DuopraTokenIds(
         unit_start=6, unit_end=7, listen=8, speak=9,
         chunk_eos=10, turn_eos=11, delegate_open=12, delegate_close=13,
     )
     masker = PrivateSpeechMasker(tids)
+    barge_idx = session.get("barge_unit_idx")
+    consec_short_loop = 0
 
     for ui, u in enumerate(units):
         tgt = str(u.get("target") or "")
@@ -414,12 +430,31 @@ def validate_materialized_session(
             if act.get("op") not in ("select", "call"):
                 errs.append(f"rule6_unit_{ui}:bad_action_op:{act.get('op')}")
 
-        if pub.strip():
-            errs.extend(check_spoken_cleanliness(pub, max_chars=26, field_name=f"unit_{ui}.pub"))
+        pub_clean = pub.strip()
+        if pub_clean:
+            errs.extend(check_spoken_cleanliness(pub_clean, max_chars=26, field_name=f"unit_{ui}.pub"))
+
+        # Rule 9a: Dangling <|chunk_eos|> without delegate action or causal barge-in
+        if tgt.startswith(T_SPEAK) and tgt.endswith(f"{T_CHUNK}{U_END}") and (D_OPEN not in tgt):
+            if ui + 1 < len(units) and str(units[ui + 1].get("target") or "") == f"{T_LISTEN}{U_END}":
+                if barge_idx not in (ui, ui + 1):
+                    errs.append(f"u{ui}:rule9_dangling_chunk_eos_without_barge")
+            elif ui + 1 == len(units) and barge_idx != ui:
+                errs.append(f"u{ui}:rule9_dangling_chunk_eos_without_barge")
+
+        # Rule 9b: Consecutive short backchannel speaking loop (<unused3>对 / 嗯 / 是 / 好...)
+        if tgt.startswith(T_SPEAK):
+            if pub_clean and _SHORT_LOOP_BC_RE.match(pub_clean):
+                consec_short_loop += 1
+                if consec_short_loop >= 2:
+                    errs.append(f"u{ui}:rule9_repetitive_short_loop")
+            else:
+                consec_short_loop = 0
+        else:
+            consec_short_loop = 0
 
         # Run PrivateSpeechMasker simulation over token sequence of this unit
         sim_items: List[Tuple[int, str, bool]] = []
-        # Tokenize control tokens vs character IDs (>=1000) cleanly for exact boundary audit
         pos = 0
         tok_map = {
             U_START: tids.unit_start,
@@ -452,12 +487,23 @@ def validate_materialized_session(
         kept, diag = masker.filter_unit(sim_items, unit_first_token=first_tok)
         if diag["quarantined_after"]:
             errs.append(f"rule6_unit_{ui}:private_masker_quarantined")
-        # Ensure zero JSON keys leaked into kept public items
         kept_str = "".join(chr(x[0] - 1000) for x in kept if x[0] >= 1000)
         if _JSON_LEAK_RE.search(kept_str):
             errs.append(f"rule6_unit_{ui}:private_json_leaked_past_masker")
 
-    # Rule 7: Continuous 16kHz session audio physics check
+    # Rule 11: Hesitation & barge-in temporal index alignment
+    for hu in session.get("hesitation_units") or []:
+        if not isinstance(hu, int) or hu < 0 or hu >= len(units):
+            errs.append(f"rule11_bad_hesitation_unit_idx:{hu}")
+        elif str(units[hu].get("target") or "") != f"{T_LISTEN}{U_END}":
+            errs.append(f"u{hu}:rule11_hesitation_unit_not_listen")
+    if barge_idx is not None:
+        if not isinstance(barge_idx, int) or barge_idx < 0 or barge_idx >= len(units):
+            errs.append(f"rule11_bad_barge_unit_idx:{barge_idx}")
+        elif str(units[barge_idx].get("target") or "") != f"{T_LISTEN}{U_END}":
+            errs.append(f"u{barge_idx}:rule11_barge_unit_not_listen")
+
+    # Rule 7 & Rule 10: Continuous 16kHz session audio physics & mock sine / dead-zero check
     if check_audio:
         wav_rel = session.get("session_wav")
         if wav_rel:
@@ -478,9 +524,114 @@ def validate_materialized_session(
                         errs.append("rule7_non_finite_audio")
                     elif float(np.max(np.abs(arr))) > 1.001:
                         errs.append("rule7_clipped_audio")
+                    elif not allow_mock_audio and arr.ndim == 1 and len(arr) > 0:
+                        arr_c = arr - float(np.mean(arr))
+                        full_rms = float(np.sqrt(np.mean(arr_c**2)))
+                        if full_rms < 1e-5:
+                            errs.append("rule10_dead_zero_audio")
+                        if is_mock_harmonic_tone(arr, sr=sr):
+                            errs.append("rule10_mock_harmonic_tone")
+                        elif len(arr) == expected_len:
+                            for u_idx in range(len(units)):
+                                u_seg = arr[u_idx * UNIT_SAMPLES : (u_idx + 1) * UNIT_SAMPLES]
+                                u_seg_c = u_seg - float(np.mean(u_seg))
+                                if float(np.sqrt(np.mean(u_seg_c**2))) >= 1e-4 and is_mock_harmonic_tone(u_seg, sr=SR_16K):
+                                    errs.append(f"u{u_idx}:rule10_mock_harmonic_tone")
+                                    break
                 except Exception as e:
                     errs.append(f"rule7_wav_read_error:{e}")
         else:
             errs.append("rule7_missing_session_wav_field")
 
     return (len(errs) == 0), errs
+
+
+def _measure_first_0p3s_rms(session: Dict[str, Any], data_root: Optional[Path] = None) -> Optional[float]:
+    wav_rel = session.get("session_wav")
+    if wav_rel:
+        cand_paths: List[Path] = []
+        if data_root is not None:
+            cand_paths.append(Path(data_root) / str(wav_rel))
+        cand_paths.append(Path(str(wav_rel)))
+        for cp in cand_paths:
+            if cp.is_file():
+                try:
+                    head, _ = sf.read(str(cp), frames=int(round(0.3 * SR_16K)), dtype="float32")
+                    if head.ndim > 1:
+                        head = head.mean(axis=-1)
+                    if len(head) > 0:
+                        head_c = head - float(np.mean(head))
+                        return float(np.sqrt(np.mean(head_c**2)))
+                except Exception:
+                    pass
+    if session.get("first_0p3s_rms") is not None:
+        return float(session["first_0p3s_rms"])
+    if session.get("leading_silence_sec") is not None:
+        return 0.01 if float(session["leading_silence_sec"]) >= 0.30 else 0.08
+    return None
+
+
+def audit_dataset_distribution(
+    sessions: Sequence[Dict[str, Any]],
+    data_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Rule 11 distribution audit across session timing, silence immunity, barge-in & hesitation."""
+    total = len(sessions)
+    if total == 0:
+        return {
+            "sessions": 0,
+            "leading_silence_share": 0.0,
+            "trailing_listen_share": 0.0,
+            "subsecond_turn_take_share": 0.0,
+            "idle_immunity_sessions": 0,
+            "barge_in_sessions": 0,
+            "hesitation_sessions": 0,
+            "kinds": {},
+        }
+
+    lead_ok = 0
+    trail_ok = 0
+    subsec_ok = 0
+    idle_cnt = 0
+    barge_cnt = 0
+    hes_cnt = 0
+    kinds: Counter[str] = Counter()
+
+    for s in sessions:
+        kind = str(s.get("kind") or "unknown")
+        kinds[kind] += 1
+        units = s.get("units") or []
+        if units:
+            u0_listen = str(units[0].get("target") or "").startswith(T_LISTEN)
+            if u0_listen:
+                rms_0p3 = _measure_first_0p3s_rms(s, data_root=data_root)
+                if rms_0p3 is None or rms_0p3 <= 0.045:
+                    lead_ok += 1
+            if str(units[-1].get("target") or "").startswith(T_LISTEN):
+                trail_ok += 1
+            if kind == "idle_and_noise_immunity" or all(
+                str(u.get("target") or "").startswith(T_LISTEN) for u in units
+            ):
+                idle_cnt += 1
+
+        if int(s.get("subsecond_turn_takes") or 0) > 0:
+            subsec_ok += 1
+        if (
+            s.get("barge_unit_idx") is not None
+            or kind in ("interrupt_result_reading", "real_qa_barge_in")
+            or bool(s.get("is_barge_in"))
+        ):
+            barge_cnt += 1
+        if bool(s.get("hesitation_units")):
+            hes_cnt += 1
+
+    return {
+        "sessions": total,
+        "leading_silence_share": round(lead_ok / float(total), 4),
+        "trailing_listen_share": round(trail_ok / float(total), 4),
+        "subsecond_turn_take_share": round(subsec_ok / float(total), 4),
+        "idle_immunity_sessions": idle_cnt,
+        "barge_in_sessions": barge_cnt,
+        "hesitation_sessions": hes_cnt,
+        "kinds": dict(kinds.most_common()),
+    }
