@@ -323,8 +323,11 @@ def run_e2e_episode(
         if pub_s.strip():
             public_texts.append(pub_s.strip())
 
+        finalize_speech = bool(mask_diag["saw_turn_eos"]) or bool(actions)
         if mode == "speak" and public_items:
-            speaking = not mask_diag["saw_turn_eos"]
+            speaking = not finalize_speech
+        elif finalize_speech:
+            speaking = False
 
         for act in actions:
             try:
@@ -335,7 +338,7 @@ def run_e2e_episode(
         # 3) Talker + CosyVoice2 24kHz synthesis STRICTLY from `public_items`
         t_talker_ms = 0.0
         t_vocoder_ms = 0.0
-        should_flush_prev = bool(mask_diag["saw_turn_eos"]) and (
+        should_flush_prev = finalize_speech and (
             talker_sess.spoken_char_count > 0 or bool(talker_sess.buffered_tts_ids)
         )
         if public_items or should_flush_prev:
@@ -346,7 +349,7 @@ def run_e2e_episode(
                 new_units.extend(
                     talker.step_gemma_token(tokenizer, int(tid), hid, talker_sess, is_turn_end=False)
                 )
-            if mask_diag["saw_turn_eos"]:
+            if finalize_speech:
                 flush_h = public_items[-1][1] if public_items else last_hid
                 new_units.extend(
                     talker.step_gemma_token(tokenizer, int(tids.turn_eos), flush_h, talker_sess, is_turn_end=True)
@@ -357,7 +360,7 @@ def run_e2e_episode(
 
             _sync_cuda(device)
             t_vc0 = time.perf_counter()
-            wav24 = vocoder.push_units(new_units, voc_sess, finalize=bool(mask_diag["saw_turn_eos"]))
+            wav24 = vocoder.push_units(new_units, voc_sess, finalize=finalize_speech)
             _sync_cuda(device)
             t_vocoder_ms = (time.perf_counter() - t_vc0) * 1000.0
             vocoder_ms_list.append(t_vocoder_ms)
@@ -371,7 +374,7 @@ def run_e2e_episode(
                 ai_timeline[start_pos:end_pos] = wav24
                 ai_cursor = end_pos
 
-            if mask_diag["saw_turn_eos"]:
+            if finalize_speech:
                 talker_sess.reset()
                 vocoder.abort_session(voc_sess)
                 voc_sess = vocoder.init_session()
@@ -449,6 +452,12 @@ def transcribe_whisper_batch(
     if getattr(asr, "generation_config", None) is not None:
         asr.generation_config.forced_decoder_ids = None
 
+    prompt_ids = None
+    try:
+        prompt_ids = proc.get_prompt_ids("以下是普通话简体中文对话。", return_tensors="pt").to(device)
+    except Exception:
+        prompt_ids = None
+
     transcripts: List[str] = []
     chunk_samples = 28 * SR_16K
     for wav24 in wavs_24k:
@@ -463,7 +472,10 @@ def transcribe_whisper_batch(
                 continue
             inp = proc(seg, sampling_rate=SR_16K, return_tensors="pt")
             feats = inp.input_features.to(device=device, dtype=dtype)
-            ids = asr.generate(feats, language="zh", task="transcribe", max_new_tokens=224)
+            gen_kw: Dict[str, Any] = {"language": "zh", "task": "transcribe", "max_new_tokens": 224}
+            if prompt_ids is not None:
+                gen_kw["prompt_ids"] = prompt_ids
+            ids = asr.generate(feats, **gen_kw)
             txt = proc.batch_decode(ids, skip_special_tokens=True)[0].strip()
             if txt:
                 parts.append(txt)

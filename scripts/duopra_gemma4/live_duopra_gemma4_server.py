@@ -204,7 +204,7 @@ class DuopraLiveEngine:
             summary_txt = "\n[近期对话摘要] " + " | ".join(sess["recent_summary"][-8:]) + "\n"
         ids = bos + enc(sess["sys_prompt"] + summary_txt) + enc("<|turn>model\n")
         out = forward_gemma4_lookback(
-            self.model, torch.tensor([ids], dtype=torch.long, device=self.device), use_cache=True
+            self.model, torch.tensor([ids], dtype=torch.long, device=self.device), use_cache=True, logits_to_keep=1
         )
         sess["pkv"] = out.past_key_values
 
@@ -276,6 +276,7 @@ class DuopraLiveEngine:
                 past_key_values=sess["pkv"],
                 use_cache=True,
                 output_hidden_states=True,
+                logits_to_keep=1,
             )
             pkv = out.past_key_values
             next_logits = out.logits[0, -1, :].float()
@@ -348,10 +349,16 @@ class DuopraLiveEngine:
             raw_unit_str = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
             pub_text, actions, priv_errs = extract_delegate_actions(raw_unit_str, strict=True)
 
+            # Flush & reset Talker/Vocoder cleanly on BOTH turn_eos AND <delegate> action units!
+            # Prevents (1) false barge-in cancel when entering <listen> while awaiting tools,
+            # (2) truncated filler audio, and (3) Talker KV bloat / tail cutoff on final answers.
+            finalize_speech = bool(mask_diag["saw_turn_eos"]) or bool(actions)
             if mode == "speak" and public_items:
-                sess["speaking"] = not mask_diag["saw_turn_eos"]
+                sess["speaking"] = not finalize_speech
                 if pub_text:
                     sess["recent_summary"].append(pub_text[:40])
+            elif finalize_speech:
+                sess["speaking"] = False
 
             # Execute private actions asynchronously / causally for unit `u_idx + 1`
             submitted_events: List[Dict[str, Any]] = []
@@ -373,7 +380,7 @@ class DuopraLiveEngine:
             # Talker + CosyVoice2 24kHz audio synthesis STRICTLY from `public_items`!
             pcm24_b64 = ""
             if self.talker is not None and self.vocoder is not None and sess["talker_sess"] is not None:
-                should_flush_prev = bool(mask_diag["saw_turn_eos"]) and (
+                should_flush_prev = finalize_speech and (
                     sess["talker_sess"].spoken_char_count > 0 or bool(sess["talker_sess"].buffered_tts_ids)
                 )
                 if public_items or should_flush_prev:
@@ -389,7 +396,7 @@ class DuopraLiveEngine:
                                     is_turn_end=False,
                                 )
                             )
-                        if mask_diag["saw_turn_eos"]:
+                        if finalize_speech:
                             flush_h = public_items[-1][1] if public_items else last_hid
                             new_units.extend(
                                 self.talker.step_gemma_token(
@@ -403,12 +410,12 @@ class DuopraLiveEngine:
                         wav24 = self.vocoder.push_units(
                             new_units,
                             sess["voc_sess"],
-                            finalize=bool(mask_diag["saw_turn_eos"]),
+                            finalize=finalize_speech,
                         )
                         if len(wav24) > 0:
                             pcm16 = np.clip(wav24 * 32767.0, -32768, 32767).astype(np.int16)
                             pcm24_b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
-                        if mask_diag["saw_turn_eos"]:
+                        if finalize_speech:
                             sess["talker_sess"].reset()
                             self.vocoder.abort_session(sess["voc_sess"])
                             sess["voc_sess"] = self.vocoder.init_session()
