@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import math
 import os
@@ -67,6 +68,8 @@ STAGE1_PRESETS: Dict[str, Dict[str, Any]] = {
         "lr": 8e-5,
         "embed_lr": 4e-4,
         "epochs": 1.5,
+        "eval_steps": 250,
+        "save_steps": 500,
         "kl_beta": 0.05,
         "protocol_weight": 2.0,
         "kl_include_speak_first": False,
@@ -420,7 +423,7 @@ def evaluate_valid_id(
     valid_loader: DataLoader,
     tids: DuopraTokenIds,
     device: str,
-    max_batches: int = 24,
+    max_batches: int = 64,
     *,
     emb_w: Optional[torch.nn.Parameter] = None,
     orig_ctrl_rows: Optional[torch.Tensor] = None,
@@ -819,24 +822,10 @@ def main() -> None:
     save_stage1_adapter(model, tokenizer, emb_w, out_dir / "final_adapter")
     (out_dir / "stage1_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-    if not args.skip_merge:
-        best_p = out_dir / "best_adapter"
-        if (best_p / "protocol_embed_rows.pt").is_file():
-            from peft import PeftModel
-            print(f"♻️  Reloading best_adapter ({best_val_ce:.4f}) for clean BF16 merge...", flush=True)
-            best_rows = torch.load(best_p / "protocol_embed_rows.pt", map_location="cpu")["rows"]
-            base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.base_model, dtype=dtype).to(device)
-            best_peft = PeftModel.from_pretrained(base_fresh, str(best_p))
-            with torch.no_grad():
-                unwrap_gemma4_base(best_peft).get_input_embeddings().weight[6:14].copy_(best_rows.to(device=device, dtype=dtype))
-            export_merged_bf16(best_peft, tokenizer, unwrap_gemma4_base(best_peft).get_input_embeddings().weight, out_dir / "merged")
-        else:
-            export_merged_bf16(model, tokenizer, emb_w, out_dir / "merged")
-
     if args.drive_backup_dir:
         drv = Path(args.drive_backup_dir)
         drv.mkdir(parents=True, exist_ok=True)
-        for sub in ("best_adapter", "stage1_history.json"):
+        for sub in ("best_adapter", "final_adapter", "stage1_history.json"):
             src = out_dir / sub
             if src.exists():
                 dst = drv / sub
@@ -844,7 +833,40 @@ def main() -> None:
                     shutil.copytree(src, dst, dirs_exist_ok=True)
                 else:
                     shutil.copy2(src, dst)
-        print(f"☁️  Backed up Stage-1 best_adapter + metrics to {drv}", flush=True)
+        print(f"☁️  Backed up Stage-1 adapters + metrics to {drv}", flush=True)
+
+    if not args.skip_merge:
+        best_p = out_dir / "best_adapter"
+        if (best_p / "protocol_embed_rows.pt").is_file():
+            from peft import PeftModel
+
+            del optimizer, scheduler, lora_params, param_groups, emb_w, orig_ctrl_rows, model
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
+            print(f"♻️  Reloading best_adapter ({best_val_ce:.4f}) on CPU for zero-VRAM BF16 merge...", flush=True)
+            best_rows = torch.load(best_p / "protocol_embed_rows.pt", map_location="cpu")["rows"]
+            base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.base_model, dtype=torch.bfloat16)
+            best_peft = PeftModel.from_pretrained(base_fresh, str(best_p))
+            with torch.no_grad():
+                unwrap_gemma4_base(best_peft).get_input_embeddings().weight[6:14].copy_(
+                    best_rows.to(device="cpu", dtype=torch.bfloat16)
+                )
+            export_merged_bf16(
+                best_peft,
+                tokenizer,
+                unwrap_gemma4_base(best_peft).get_input_embeddings().weight,
+                out_dir / "merged",
+            )
+            del best_peft, base_fresh
+            gc.collect()
+        else:
+            model = model.to("cpu")
+            emb_w_cpu = unwrap_gemma4_base(model).get_input_embeddings().weight
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            export_merged_bf16(model, tokenizer, emb_w_cpu, out_dir / "merged")
 
     print(f"✅ Stage-1 Protocol SFT Complete! Best val_ce={best_val_ce:.4f}", flush=True)
 

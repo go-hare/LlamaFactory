@@ -929,116 +929,122 @@ def _materialize_daily_chat_sessions(
     if not daily_items:
         return [], [], 0
 
-    sess_voices: List[Tuple[str, str]] = []
-    tts_specs: List[Tuple[str, str, str]] = []
-    for it in daily_items:
-        v, r = renderer.sample_session_voice(rng)
-        sess_voices.append((v, r))
-        for t in it.get("turns", []):
-            if t.get("hesitation_part1") and t.get("hesitation_part2"):
-                tts_specs.append((str(t["hesitation_part1"]).strip(), v, r))
-                tts_specs.append((str(t["hesitation_part2"]).strip(), v, r))
-            else:
-                tts_specs.append((str(t["user"]).strip(), v, r))
-
-    wav_map = renderer.render_all(tts_specs)
     sessions: List[Dict[str, Any]] = []
     calib_rows: List[Dict[str, Any]] = []
     dropped_tts = 0
+    chunk_sz = 1000
 
-    for i, (it, (v, r)) in enumerate(zip(daily_items, sess_voices)):
-        turns = it.get("turns") or []
-        if not turns:
-            continue
+    for c_start in range(0, len(daily_items), chunk_sz):
+        sub_items = daily_items[c_start : c_start + chunk_sz]
+        sess_voices: List[Tuple[str, str]] = []
+        tts_specs: List[Tuple[str, str, str]] = []
+        for it in sub_items:
+            v, r = renderer.sample_session_voice(rng)
+            sess_voices.append((v, r))
+            for t in it.get("turns", []):
+                if t.get("hesitation_part1") and t.get("hesitation_part2"):
+                    tts_specs.append((str(t["hesitation_part1"]).strip(), v, r))
+                    tts_specs.append((str(t["hesitation_part2"]).strip(), v, r))
+                else:
+                    tts_specs.append((str(t["user"]).strip(), v, r))
 
-        missing_any = False
-        tl_turns: List[TimelineTurnItem] = []
-        all_asst_texts: List[str] = []
+        wav_map = renderer.render_all(tts_specs)
 
-        for ti, t in enumerate(turns):
-            gap_s = 0.0 if ti == 0 else rng.uniform(0.35, 1.15)
-            if t.get("hesitation_part1") and t.get("hesitation_part2"):
-                k1 = (str(t["hesitation_part1"]).strip(), v, r)
-                k2 = (str(t["hesitation_part2"]).strip(), v, r)
-                if k1 not in wav_map or k2 not in wav_map:
-                    missing_any = True
-                    break
+        for local_i, (it, (v, r)) in enumerate(zip(sub_items, sess_voices)):
+            i = c_start + local_i
+            turns = it.get("turns") or []
+            if not turns:
+                continue
+
+            missing_any = False
+            tl_turns: List[TimelineTurnItem] = []
+            all_asst_texts: List[str] = []
+
+            for ti, t in enumerate(turns):
+                gap_s = 0.0 if ti == 0 else rng.uniform(0.35, 1.15)
+                if t.get("hesitation_part1") and t.get("hesitation_part2"):
+                    k1 = (str(t["hesitation_part1"]).strip(), v, r)
+                    k2 = (str(t["hesitation_part2"]).strip(), v, r)
+                    if k1 not in wav_map or k2 not in wav_map:
+                        missing_any = True
+                        break
+                    tl_turns.append(
+                        UserHesitationTurn(
+                            wav_part1=wav_map[k1],
+                            pause_sec=rng.uniform(0.75, 1.45),
+                            wav_part2=wav_map[k2],
+                            gap_before_sec=gap_s,
+                        )
+                    )
+                else:
+                    ku = (str(t["user"]).strip(), v, r)
+                    if ku not in wav_map:
+                        missing_any = True
+                        break
+                    tl_turns.append(UserUtteranceTurn(wav=wav_map[ku], gap_before_sec=gap_s))
+
+                a_txt = truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52) or "好呀，我明白了。"
+                all_asst_texts.append(a_txt)
                 tl_turns.append(
-                    UserHesitationTurn(
-                        wav_part1=wav_map[k1],
-                        pause_sec=rng.uniform(0.75, 1.45),
-                        wav_part2=wav_map[k2],
-                        gap_before_sec=gap_s,
+                    AssistantSpeakTurn(
+                        spoken_text=a_txt,
+                        reaction_delay_sec=_sample_reaction_delay(rng),
+                        overlay_backchannel_prob=0.22,
                     )
                 )
-            else:
-                ku = (str(t["user"]).strip(), v, r)
-                if ku not in wav_map:
-                    missing_any = True
-                    break
-                tl_turns.append(UserUtteranceTurn(wav=wav_map[ku], gap_before_sec=gap_s))
 
-            a_txt = truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52) or "好呀，我明白了。"
-            all_asst_texts.append(a_txt)
-            tl_turns.append(
-                AssistantSpeakTurn(
-                    spoken_text=a_txt,
-                    reaction_delay_sec=_sample_reaction_delay(rng),
-                    overlay_backchannel_prob=0.22,
-                )
+            if missing_any:
+                dropped_tts += 1
+                continue
+
+            sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
+            prof = sample_acoustic_profile(rng)
+            comp = compile_continuous_session(
+                tl_turns,
+                prof,
+                rng,
+                ambient_clips=bank.noises,
+                backchannel_clips=bank.backchannels,
+                leading_silence_sec=_sample_leading_silence(rng),
+                trailing_silence_sec=_sample_trailing_silence(rng),
             )
 
-        if missing_any:
-            dropped_tts += 1
-            continue
+            sid = f"{id_prefix}_{i:06d}"
+            rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
 
-        sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
-        prof = sample_acoustic_profile(rng)
-        comp = compile_continuous_session(
-            tl_turns,
-            prof,
-            rng,
-            ambient_clips=bank.noises,
-            backchannel_clips=bank.backchannels,
-            leading_silence_sec=_sample_leading_silence(rng),
-            trailing_silence_sec=_sample_trailing_silence(rng),
-        )
-
-        sid = f"{id_prefix}_{i:06d}"
-        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
-
-        sessions.append({
-            "id": sid,
-            "source": f"daily_chat:{it.get('category', 'general')}",
-            "kind": "multi_turn_daily_chat",
-            "category": it.get("category", "general"),
-            "primary_tool": None,
-            "hot_tools": hot,
-            "personal_authorized": False,
-            "session_date": "2026-11-30",
-            "system_prompt": sys_prompt,
-            "session_wav": rel_wav,
-            "units": comp.units,
-            "expected_calls": [],
-            "abandoned_value": "",
-            "revised_value": "",
-            "hesitation_units": comp.hesitation_units,
-            "barge_unit_idx": comp.barge_unit_idx,
-            "leading_silence_sec": round(comp.leading_silence_sec, 3),
-            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
-            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
-            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
-        })
-
-        joined_spoken = truncate_clean_spoken_sentences("".join(all_asst_texts), max_chars=58)
-        if len(calib_rows) < 600 and len(joined_spoken) >= 12:
-            calib_rows.append({
+            sessions.append({
                 "id": sid,
-                "spoken_text": joined_spoken,
-                "session_wav": rel_wav,
+                "source": f"daily_chat:{it.get('category', 'general')}",
+                "kind": "multi_turn_daily_chat",
+                "category": it.get("category", "general"),
+                "primary_tool": None,
+                "hot_tools": hot,
+                "personal_authorized": False,
+                "session_date": "2026-11-30",
                 "system_prompt": sys_prompt,
+                "session_wav": rel_wav,
                 "units": comp.units,
+                "expected_calls": [],
+                "abandoned_value": "",
+                "revised_value": "",
+                "hesitation_units": comp.hesitation_units,
+                "barge_unit_idx": comp.barge_unit_idx,
+                "leading_silence_sec": round(comp.leading_silence_sec, 3),
+                "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+                "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+                "first_0p3s_rms": _first_0p3s_rms(comp.wav),
             })
+
+            joined_spoken = truncate_clean_spoken_sentences("".join(all_asst_texts), max_chars=58)
+            if len(calib_rows) < 600 and len(joined_spoken) >= 12:
+                calib_rows.append({
+                    "id": sid,
+                    "spoken_text": joined_spoken,
+                    "session_wav": rel_wav,
+                    "system_prompt": sys_prompt,
+                    "units": comp.units,
+                })
+        del wav_map
 
     return sessions, calib_rows, dropped_tts
 
@@ -1499,6 +1505,9 @@ def main() -> None:
     (out_dir / "dataset_audit_report.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
     if not allow_mock and args.max_duplicate_rate >= 0.0:
         enforce_uniqueness_gate(train_sess, max_duplicate_rate=args.max_duplicate_rate)
+        for ood_rows in (valid_ood_sess, test_ood_sess):
+            if len(ood_rows) >= 20:
+                enforce_uniqueness_gate(ood_rows, max_duplicate_rate=args.max_duplicate_rate)
     print(f"✅ Stage 0C v2 Dataset Materialization & 12-Rule Audit PASSED!\n{json.dumps(audit, ensure_ascii=False, indent=2)}", flush=True)
 
 

@@ -922,6 +922,10 @@ def main() -> None:
         ) or list(DEFAULT_BARGEIN_PHRASES)
 
         all_qa_items = _load_jsonl(work_0b_dir / "real_qa_items.jsonl")
+        if not args.offline_mock and not args.local_real_pilot and len(all_qa_items) < n_qa + n_duplex_bb:
+            raise RuntimeError(
+                f"CosyQA yielded {len(all_qa_items)} items, below disjoint requirement {n_qa + n_duplex_bb}"
+            )
         qa_primary_items = all_qa_items[:n_qa]
         rem_qa = all_qa_items[n_qa:]
         long_rem = [

@@ -895,10 +895,22 @@ class Gemma4Distiller:
         return results
 
     def close(self) -> None:
+        was_vllm = self._llm is not None
         self._llm = None
         self._hf_model = None
         self._tok = None
         self._initialized = False
+        if was_vllm:
+            try:
+                from vllm.distributed.parallel_state import (
+                    destroy_distributed_environment,
+                    destroy_model_parallel,
+                )
+
+                destroy_model_parallel()
+                destroy_distributed_environment()
+            except Exception:
+                pass
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1441,76 +1453,107 @@ def ingest_real_spoken_qa(
 
     from datasets import Audio, load_dataset
 
-    print(f"📥 Streaming up to {max_items} real Chinese spoken QA from `JerryAGENDD/chinese_speech_cosy_audio`...", flush=True)
-    ds = load_dataset("JerryAGENDD/chinese_speech_cosy_audio", split="train", streaming=True)
-    ds = ds.cast_column("audio", Audio(sampling_rate=SR_16K))
+    if qa_out_path.is_file():
+        cached_qa: List[Dict[str, Any]] = []
+        for ln in qa_out_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                row_c = json.loads(ln)
+                if row_c.get("wav_path") and (out_dir / str(row_c["wav_path"])).is_file():
+                    cached_qa.append(row_c)
+        if len(cached_qa) >= max_items:
+            items = cached_qa[:max_items]
 
-    ext = ".flac" if audio_format == "flac" else ".wav"
-    seen_q: set[str] = set()
-    for row in ds:
-        if len(items) >= max_items:
-            break
-        q = sanitize_spoken_text(str(row.get("transcript") or "").strip())
-        ds_ans = truncate_clean_spoken_sentences(str(row.get("answer") or "").strip(), max_chars=56)
-        aud = row.get("audio")
-        q_norm = _TRAJ_NORM_RE.sub("", q)
-        if not aud or not q_norm or q_norm in seen_q:
-            continue
-        if len(q) < 4 or len(q) > 65 or len(_ZH_CHAR_RE.findall(q)) < 3:
-            continue
-        arr = np.asarray(aud["array"], dtype=np.float32)
-        if arr.ndim > 1:
-            arr = arr.mean(axis=-1)
-        dur = len(arr) / float(SR_16K)
-        if dur < 0.7 or dur > 9.0 or not np.isfinite(arr).all():
-            continue
-        seen_q.add(q_norm)
-        idx = len(items)
-        norm_arr = _norm_rms(arr, 0.085)
-        rel_audio = f"audio_real_qa/qa_{idx:06d}{ext}"
-        if not (out_dir / rel_audio).is_file():
-            rel_audio = _write_ingested_audio(
-                out_dir, f"audio_real_qa/qa_{idx:06d}", norm_arr, audio_format=audio_format, sr=SR_16K
-            )
-        items.append({
-            "id": f"real_qa_{idx:06d}",
-            "question": q,
-            "dataset_answer": ds_ans,
-            "dur_sec": round(dur, 2),
-            "wav_path": rel_audio,
-        })
-        if 3.0 <= dur <= 6.2 and len(extra_refs) < 100:
-            rp = ref_dir / f"cosy_ref_{len(extra_refs):04d}.wav"
-            sf.write(str(rp), norm_arr, SR_16K)
-            extra_refs.append({"wav_path": str(rp.relative_to(out_dir)), "text": q, "speaker": f"cosy_{idx}"})
-        if (idx + 1) % 1000 == 0 or idx + 1 == max_items:
-            print(f"   Streamed {idx+1}/{max_items} real Chinese spoken questions...", flush=True)
+    if not items:
+        print(f"📥 Streaming up to {max_items} real Chinese spoken QA from `JerryAGENDD/chinese_speech_cosy_audio`...", flush=True)
+        ds = load_dataset("JerryAGENDD/chinese_speech_cosy_audio", split="train", streaming=True)
+        ds = ds.cast_column("audio", Audio(sampling_rate=SR_16K))
+
+        ext = ".flac" if audio_format == "flac" else ".wav"
+        seen_q: set[str] = set()
+        for row in ds:
+            if len(items) >= max_items:
+                break
+            q = sanitize_spoken_text(str(row.get("transcript") or "").strip())
+            ds_ans = truncate_clean_spoken_sentences(str(row.get("answer") or "").strip(), max_chars=56)
+            aud = row.get("audio")
+            q_norm = _TRAJ_NORM_RE.sub("", q)
+            if not aud or not q_norm or q_norm in seen_q:
+                continue
+            if len(q) < 4 or len(q) > 65 or len(_ZH_CHAR_RE.findall(q)) < 3:
+                continue
+            arr = np.asarray(aud["array"], dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=-1)
+            dur = len(arr) / float(SR_16K)
+            if dur < 0.7 or dur > 9.0 or not np.isfinite(arr).all():
+                continue
+            seen_q.add(q_norm)
+            idx = len(items)
+            norm_arr = _norm_rms(arr, 0.085)
+            rel_audio = f"audio_real_qa/qa_{idx:06d}{ext}"
+            if not (out_dir / rel_audio).is_file():
+                rel_audio = _write_ingested_audio(
+                    out_dir, f"audio_real_qa/qa_{idx:06d}", norm_arr, audio_format=audio_format, sr=SR_16K
+                )
+            items.append({
+                "id": f"real_qa_{idx:06d}",
+                "question": q,
+                "dataset_answer": ds_ans,
+                "dur_sec": round(dur, 2),
+                "wav_path": rel_audio,
+            })
+            if 3.0 <= dur <= 6.2 and len(extra_refs) < 100:
+                rp = ref_dir / f"cosy_ref_{len(extra_refs):04d}.wav"
+                sf.write(str(rp), norm_arr, SR_16K)
+                extra_refs.append({"wav_path": str(rp.relative_to(out_dir)), "text": q, "speaker": f"cosy_{idx}"})
+            if (idx + 1) % 1000 == 0 or idx + 1 == max_items:
+                print(f"   Streamed {idx+1}/{max_items} real Chinese spoken questions...", flush=True)
+
+        qa_out_path.write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in items) + ("\n" if items else ""),
+            encoding="utf-8",
+        )
 
     if extra_refs and bank_meta_path.is_file():
         bm = json.loads(bank_meta_path.read_text(encoding="utf-8"))
         bm.setdefault("speaker_refs", []).extend(extra_refs)
         bank_meta_path.write_text(json.dumps(bm, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    fb_map = {it["question"]: it["dataset_answer"] for it in items if it.get("dataset_answer")}
+    fb_map = {it["question"]: it.get("dataset_answer", "") for it in items if it.get("dataset_answer")}
     cache: Dict[str, Dict[str, str]] = json.loads(ans_cache_path.read_text(encoding="utf-8")) if ans_cache_path.is_file() else {}
     missing = [it["question"] for it in items if it["question"] not in cache]
     if missing:
         if answer_mode == "dataset":
             for idx, it in enumerate(items):
                 if it["question"] not in cache:
-                    ans_d = it["dataset_answer"] or _question_specific_fallback(it["question"], idx)
+                    ans_d = it.get("dataset_answer") or _question_specific_fallback(it["question"], idx)
                     cache[it["question"]] = {"answer": ans_d, "source": "dataset"}
+            ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
         elif answer_mode == "self_distill":
-            sd = _self_distill_gemma4(
-                missing,
-                base_model,
-                batch_size=distill_batch_size,
-                distill_backend=distill_backend,
-                distiller=distiller,
-                fallback_answers=fb_map,
+            own_dist = distiller is None
+            dist_use = (
+                distiller
+                if distiller is not None
+                else Gemma4Distiller(base_model, backend=distill_backend, batch_size=distill_batch_size)
             )
-            for q, a in sd.items():
-                cache[q] = {"answer": a, "source": "gemma4_self_distill"}
+            try:
+                ckpt_step = 2048
+                for c0 in range(0, len(missing), ckpt_step):
+                    sub_qs = missing[c0 : c0 + ckpt_step]
+                    sd = _self_distill_gemma4(
+                        sub_qs,
+                        base_model,
+                        batch_size=distill_batch_size,
+                        distill_backend=distill_backend,
+                        distiller=dist_use,
+                        fallback_answers=fb_map,
+                    )
+                    for q, a in sd.items():
+                        cache[q] = {"answer": a, "source": "gemma4_self_distill"}
+                    ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+            finally:
+                if own_dist:
+                    dist_use.close()
         else:
             rng.shuffle(missing)
             mid = len(missing) // 2
@@ -1526,13 +1569,14 @@ def ingest_real_spoken_qa(
                 )
                 for q, a in sd.items():
                     cache[q] = {"answer": a, "source": "gemma4_self_distill"}
+                ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
             if tc_qs:
                 if distiller is not None:
                     distiller.close()
                 tc = _polish_with_local_teacher(tc_qs, teacher_model)
                 for q, a in tc.items():
                     cache[q] = {"answer": a, "source": f"teacher:{teacher_model}"}
-        ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+                ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
 
     for idx, it in enumerate(items):
         fb_default = it["dataset_answer"] or _question_specific_fallback(it["question"], idx)
