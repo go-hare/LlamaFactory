@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Master Stage-0 v2 Orchestrator: Duopra-on-Gemma-4-E2B Dataset Factory (Continuous Timeline + 11 Rules).
+"""Master Stage-0 v2 Orchestrator: Duopra-on-Gemma-4-E2B Dataset Factory (Continuous Timeline + 12 Rules).
 
 Executes the 3 cleanly isolated, checkpointed, VRAM-safe sub-stages in order:
   - Stage 0A (`generate_tool_scripts.py`):
@@ -10,12 +10,12 @@ Executes the 3 cleanly isolated, checkpointed, VRAM-safe sub-stages in order:
   - Stage 0B (`ingest_real_duplex.py`):
       Ingests cleaned complete-turn `qualialabsAI/SmoothConv`, `JerryAGENDD/chinese_speech_cosy_audio`
       (100% `self_distill` default via untouched `google/gemma-4-E2B-it`), `KE-Team/SemanticVAD-Dataset`,
-      and 2-to-3-turn daily spoken Chinese chats (`--daily-chat-count`, default 2,400).
+      and real multi-turn daily spoken Chinese chats (`--daily-chat-count`, default 3,600).
   - Stage 0C (`materialize_dataset.py`):
       Compiles every session onto `compile_continuous_session(...)` with sub-second turn-taking,
-      mid-second barge-in overlap, RIR room physics, zero mock-sine fallback, balanced tool retention
-      (`--target-tool-ratio 0.32`), ~8% `idle_and_noise_immunity` negative sessions, balanced
-      `sandbox_rl.jsonl`, and 11-rule deterministic validation.
+      mid-second barge-in overlap, RIR room physics, lossless `FLAC` storage (`--audio-format flac`),
+      balanced tool retention (`--target-tool-ratio 0.32`), ~8% `idle_and_noise_immunity` negative
+      sessions, balanced `sandbox_rl.jsonl`, and 12-rule deterministic validation (`<= 5.0%` duplicate gate).
 """
 
 from __future__ import annotations
@@ -36,27 +36,30 @@ def _run(cmd: list[str], title: str) -> None:
     print(f"✅ Finished {title} in {time.time() - t0:.1f}s", flush=True)
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--duopra-registry", default=None, help="Path to duopra/backend/tools/registry.json")
     ap.add_argument("--out-dir", default="data/duopra_gemma4")
     ap.add_argument("--llm-backend", choices=["vllm", "openai", "mock"], default="vllm")
     ap.add_argument("--teacher-model", default="Qwen/Qwen2.5-32B-Instruct")
     ap.add_argument("--api-base", default="http://127.0.0.1:8000/v1")
-    ap.add_argument("--train-tool-count", type=int, default=3800)
+    ap.add_argument("--train-tool-count", type=int, default=4200)
     ap.add_argument("--valid-ood-count", type=int, default=320)
     ap.add_argument("--test-ood-count", type=int, default=320)
     ap.add_argument("--llm-batch-size", type=int, default=64)
     ap.add_argument("--on-policy-rewrite", action="store_true")
-    ap.add_argument("--smoothconv-files", type=int, default=80)
-    ap.add_argument("--smoothconv-sessions", type=int, default=1200)
-    ap.add_argument("--cosy-qa-count", type=int, default=3200)
-    ap.add_argument("--daily-chat-count", type=int, default=2400)
+    ap.add_argument("--smoothconv-files", type=int, default=500)
+    ap.add_argument("--smoothconv-sessions", type=int, default=1800)
+    ap.add_argument("--cosy-qa-count", type=int, default=4200)
+    ap.add_argument("--daily-chat-count", type=int, default=3600)
     ap.add_argument("--answer-mode", choices=["hybrid", "self_distill", "dataset", "mock"], default="self_distill")
+    ap.add_argument("--distill-backend", choices=["auto", "vllm", "hf"], default="auto")
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
     ap.add_argument("--tts-backend", choices=["auto", "f5tts", "edge", "mock"], default="auto")
     ap.add_argument("--tts-concurrency", type=int, default=16)
     ap.add_argument("--f5-nfe-step", type=int, default=16)
+    ap.add_argument("--audio-format", choices=["flac", "pcm16", "float32"], default="flac")
+    ap.add_argument("--max-duplicate-rate", type=float, default=0.05)
     ap.add_argument("--target-tool-ratio", type=float, default=0.32)
     ap.add_argument("--idle-immunity-ratio", type=float, default=0.08)
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15)
@@ -65,6 +68,11 @@ def main() -> None:
     ap.add_argument("--skip-0c", action="store_true")
     ap.add_argument("--offline-mock", action="store_true", help="Instant end-to-end local CI test across all 68 tools")
     ap.add_argument("--seed", type=int, default=42)
+    return ap
+
+
+def main() -> None:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
@@ -109,6 +117,8 @@ def main() -> None:
             "--cosy-qa-count", str(args.cosy_qa_count),
             "--daily-chat-count", str(args.daily_chat_count),
             "--answer-mode", args.answer_mode,
+            "--distill-backend", args.distill_backend,
+            "--audio-format", args.audio_format,
             "--base-model", args.base_model,
             "--teacher-model", args.teacher_model,
             "--seed", str(args.seed),
@@ -127,12 +137,14 @@ def main() -> None:
             "--tts-backend", args.tts_backend,
             "--tts-concurrency", str(args.tts_concurrency),
             "--f5-nfe-step", str(args.f5_nfe_step),
+            "--audio-format", args.audio_format,
+            "--max-duplicate-rate", str(args.max_duplicate_rate),
             "--target-tool-ratio", str(args.target_tool_ratio),
             "--idle-immunity-ratio", str(args.idle_immunity_ratio),
             "--max-smoothconv-ratio", str(args.max_smoothconv_ratio),
             "--seed", str(args.seed),
         ]
-        _run(cmd_0c, "Stage 0C: Continuous-Millisecond Timeline Packager + 11-Rule Audit")
+        _run(cmd_0c, "Stage 0C: Continuous-Millisecond Timeline Packager + 12-Rule Audit")
 
     print(f"\n🎉 Full Duopra-on-Gemma-4 v2 Dataset Suite Ready at: {final_dir}", flush=True)
 

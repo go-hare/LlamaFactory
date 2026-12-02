@@ -3,30 +3,25 @@
 
 Builds the pure Generation 1 + Generation 2 conversational full-duplex foundation dataset on
 `google/gemma-4-E2B-it` (`build_duplex_base_system_prompt`, ZERO 68-tool schemas, ZERO `<unused6>` JSON)
-across the 5 target buckets:
+at production `60,000`-session zero-duplicate scale across the 5 target buckets:
   1. ~35% `multi_turn_daily_chat`:
-     2-to-3-turn natural Chinese daily spoken conversations across 6 everyday categories, sub-second
-     turn-taking (`0.28-0.64s`), 100% untouched Gemma-4 in-context self-distilled replies.
+     2-to-3-turn natural Chinese daily spoken conversations streamed from `NaturalConv`, `BelleGroup`,
+     and `SemanticVAD`, sub-second turn-taking (`0.28-0.64s`), 100% untouched Gemma-4 self-distilled replies.
   2. ~25% `real_spoken_qa`:
      Spoken Chinese questions + 25% `UserHesitationTurn` mid-question pause holds + 100% Gemma-4
      self-distilled replies (`truncate_clean_spoken_sentences`).
   3. ~20% `duplex_barge_and_backchannel`:
-     Half `AssistantBargeInTurn` mid-second overlap (`0.16-0.68s`) + follow-up answer; half multi-chunk
-     spoken answers with overlaid human backchannels (`嗯/对/好的`) teaching zero false barge-in stops.
+     Half `AssistantBargeInTurn` mid-second overlap (`0.16-0.68s`) with real human / `SemanticVAD` barge-in
+     follow-ups; half multi-chunk spoken answers with overlaid human backchannels (`嗯/对/好的`).
   4. ~10% `real_duplex_smoothconv`:
-     Cleaned complete-turn 2-channel human SmoothConv full-duplex windows.
+     Cleaned complete-turn 2-channel human SmoothConv windows topped up with 2-turn real human QA duplex pairs.
   5. ~10% `idle_and_noise_immunity`:
      5-to-10s `IdleSilenceTurn` room ambience with desk taps / paper rustles -> 100% `<unused2><unused1>`.
 
 Execution modes:
-  - `--offline-mock`: runs in <5s for fast deterministic CI verification.
-  - `--local-real-pilot`: uses local real human `.flac`/`.wav` clips from
-    `/Users/apple/work-py/hare-code/LlamaFactory/data/gemma4_route2_stage1/audios/` when present +
-    real on-policy `google/gemma-4-E2B-it` distillation on MPS/CUDA + `edge`/`f5tts` or real clips.
-  - Full HF/GPU scale (`--total-sessions`, default `6000`).
-
-Validates 100% of output rows via `validate_materialized_session(..., check_audio=True, allow_mock_audio=args.offline_mock)`
-and writes `train.jsonl`, `valid_id.jsonl`, `projector_calib.jsonl`, and `dataset_audit_report.json`.
+  - `--offline-mock`: runs in <5s for fast deterministic CI verification (`120` sessions).
+  - `--local-real-pilot`: uses local real human `.flac`/`.wav` clips + on-policy `Gemma4Distiller`.
+  - Production HF/GPU scale (`--scale-tier prod`, default `60,000` sessions in lossless `FLAC`, Rule 12 `<= 5.0%`).
 """
 
 from __future__ import annotations
@@ -72,18 +67,27 @@ from gemma4_duopra import (  # noqa: E402
     sanitize_spoken_text,
     truncate_clean_spoken_sentences,
 )
-from dataset_validator import audit_dataset_distribution, validate_materialized_session  # noqa: E402
-from ingest_real_duplex import (  # noqa: E402
+from dataset_validator import (
+    audit_dataset_distribution,
+    audit_text_uniqueness,
+    enforce_uniqueness_gate,
+    extract_session_spoken_signature,
+    validate_materialized_session,
+)
+from ingest_real_duplex import (
     DEFAULT_BARGEIN_PHRASES,
     MOCK_QA_POOL,
+    Gemma4Distiller,
+    _question_specific_fallback,
     _self_distill_gemma4,
     ingest_multi_turn_daily_chat,
     ingest_real_spoken_qa,
     ingest_semantic_vad_phrases,
     ingest_smoothconv,
 )
-from materialize_dataset import (  # noqa: E402
+from materialize_dataset import (
     BARGE_PIVOT_REPLIES,
+    VALID_AUDIO_FORMATS,
     AcousticBank,
     MultiSpeakerTTSRenderer,
     _first_0p3s_rms,
@@ -96,6 +100,7 @@ from materialize_dataset import (  # noqa: E402
     _sample_reaction_delay,
     _sample_trailing_silence,
     _write_jsonl,
+    write_session_audio,
 )
 
 U_END = DUOPRA_TOKENS["unit_end"]
@@ -104,6 +109,14 @@ T_SPEAK = DUOPRA_TOKENS["speak"]
 T_CHUNK = DUOPRA_TOKENS["chunk_eos"]
 T_TURN = DUOPRA_TOKENS["turn_eos"]
 D_OPEN = DUOPRA_TOKENS["delegate_open"]
+
+SCALE_TIERS: Dict[str, int] = {
+    "prod": 60000,
+    "pilot": 3000,
+    "ci": 120,
+}
+
+_SNIP_STRIP_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
 
 DEFAULT_LOCAL_REAL_AUDIO_DIR = Path(
     "/Users/apple/work-py/hare-code/LlamaFactory/data/gemma4_route2_stage1/audios"
@@ -246,6 +259,74 @@ def _discover_local_real_clips(
     return result
 
 
+def _ensure_min_spoken_len(ans: str, question: str, idx: int, min_len: int = 20) -> str:
+    clean = truncate_clean_spoken_sentences(str(ans or ""), max_chars=56)
+    if len(clean) >= min_len:
+        return clean
+    q_snip = _SNIP_STRIP_RE.sub("", sanitize_spoken_text(str(question or "")))[:12]
+    if not q_snip:
+        q_snip = f"第{idx + 1}个日常细节"
+    tails = (
+        "平时顺着日常经验一步步处理就很稳妥。",
+        "日常多留心这几个细节做起来就会顺手很多。",
+        "照着最自然舒服的节奏来安排基本不会出错。",
+        "结合手头实际情况灵活调整一下效果最好。",
+        "先把关键步骤理清楚再动手就会省心不少。",
+        "按常规做法稳稳当当推进就能很好地搞定。",
+    )
+    tail = tails[idx % len(tails)]
+    base = clean.rstrip("。！？?!，、；： ")
+    merged = f"{base}，像{q_snip}{tail}" if base else f"说到{q_snip}，{tail}"
+    out = truncate_clean_spoken_sentences(merged, max_chars=56)
+    if len(out) >= min_len:
+        return out
+    return merged[:55].rstrip("，、；： ") + "。"
+
+
+def _distill_barge_followups(
+    barge_requests: Sequence[Tuple[str, str, str]],
+    distiller: Optional[Gemma4Distiller],
+    cache_path: Path,
+) -> Dict[str, str]:
+    cache: Dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+    if not barge_requests or distiller is None:
+        return cache
+
+    todo_keys: List[str] = []
+    todo_prompts: List[str] = []
+    todo_b_txts: List[str] = []
+    seen_todo: set[str] = set()
+    sys_p = (
+        "你是灵敏自然的全双工中文语音助手。刚才你在回答时用户中途插话打断了你，"
+        "请顺着用户的打断直接用1到2句简短地道中文口语回应，不超过46字，严禁Markdown符号和星号。"
+    )
+    for q_orig, ans_head, b_txt in barge_requests:
+        key = f"{q_orig}||{b_txt}"
+        if key in cache or key in seen_todo:
+            continue
+        seen_todo.add(key)
+        todo_keys.append(key)
+        todo_b_txts.append(b_txt)
+        todo_prompts.append(
+            f"<|turn>system\n{sys_p}<turn|>\n<|turn>user\n{q_orig}<turn|>\n"
+            f"<|turn>model\n{ans_head[:20]}<turn|>\n<|turn>user\n{b_txt}<turn|>\n<|turn>model\n"
+        )
+
+    if todo_prompts:
+        print(f"🧠 Self-distilling {len(todo_prompts)} unique barge-in follow-ups via `{distiller.backend}`...", flush=True)
+        raw_outs = distiller.generate_prompts(todo_prompts, max_new_tokens=84, temperature=0.68, top_p=0.90)
+        for idx, (key, b_txt, raw) in enumerate(zip(todo_keys, todo_b_txts, raw_outs)):
+            trunc = truncate_clean_spoken_sentences(raw, max_chars=52)
+            cache[key] = trunc if len(trunc) >= 4 else _question_specific_fallback(b_txt, idx)
+        cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    return cache
+
+
 def _build_barge_and_backchannel_bucket(
     target_count: int,
     qa_pool: List[Dict[str, Any]],
@@ -256,23 +337,37 @@ def _build_barge_and_backchannel_bucket(
     out_dir: Path,
     rng: random.Random,
     *,
+    barge_real_items: Sequence[Dict[str, Any]] = (),
+    barge_tts_plan: Sequence[Tuple[str, str]] = (),
     real_barge_clips: Sequence[np.ndarray] = (),
+    offline_mock: bool = False,
+    audio_format: str = "flac",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     if target_count <= 0 or not qa_pool:
         return [], [], 0
 
     n_barge = target_count // 2
     n_bc_hold = target_count - n_barge
+    n_real_follow = min(n_barge, len(barge_real_items))
 
     barge_specs: Dict[int, Tuple[str, str, str, str]] = {}
     tts_needed: List[Tuple[str, str, str]] = []
-    for i in range(n_barge):
+    for i in range(n_real_follow, n_barge):
         v, r = renderer.sample_session_voice(rng)
-        if rng.random() < 0.60:
-            b_txt, f_ans = rng.choice(BARGE_FOLLOWUP_PAIRS)
+        plan_idx = i - n_real_follow
+        if not offline_mock and plan_idx < len(barge_tts_plan):
+            b_txt, f_ans = barge_tts_plan[plan_idx]
+        elif offline_mock:
+            if rng.random() < 0.60:
+                b_txt, f_ans = BARGE_FOLLOWUP_PAIRS[i % len(BARGE_FOLLOWUP_PAIRS)]
+            else:
+                pool_bi = bargein_phrases or DEFAULT_BARGEIN_PHRASES
+                b_txt = pool_bi[i % len(pool_bi)]
+                f_ans = BARGE_PIVOT_REPLIES[i % len(BARGE_PIVOT_REPLIES)]
         else:
-            b_txt = rng.choice(bargein_phrases or DEFAULT_BARGEIN_PHRASES)
-            f_ans = rng.choice(BARGE_PIVOT_REPLIES)
+            pool_bi = bargein_phrases or DEFAULT_BARGEIN_PHRASES
+            b_txt = pool_bi[plan_idx % len(pool_bi)]
+            f_ans = _question_specific_fallback(b_txt, i)
         barge_specs[i] = (b_txt, v, r, f_ans)
         tts_needed.append((b_txt, v, r))
 
@@ -281,10 +376,8 @@ def _build_barge_and_backchannel_bucket(
     calib_rows: List[Dict[str, Any]] = []
     dropped_tts = 0
 
-    long_qa = [it for it in qa_pool if len(str(it.get("answer") or "")) >= 22] or list(qa_pool)
-
     for i in range(n_barge):
-        it = long_qa[i % len(long_qa)]
+        it = qa_pool[i % len(qa_pool)]
         wp_q = work_0b_dir / it["wav_path"]
         if not wp_q.is_file():
             continue
@@ -293,19 +386,41 @@ def _build_barge_and_backchannel_bucket(
             continue
         w_q = (w_q.mean(axis=-1) if w_q.ndim > 1 else w_q).astype(np.float32)
 
-        b_txt, v, r, f_ans = barge_specs[i]
-        if (b_txt, v, r) in wav_map:
-            w_barge = wav_map[(b_txt, v, r)]
-        elif real_barge_clips:
-            w_barge = real_barge_clips[i % len(real_barge_clips)]
-            f_ans = rng.choice(BARGE_PIVOT_REPLIES)
+        if i < n_real_follow:
+            it2 = barge_real_items[i]
+            wp_b = work_0b_dir / it2["wav_path"]
+            if not wp_b.is_file():
+                dropped_tts += 1
+                continue
+            w_b, sr_b = sf.read(str(wp_b), dtype="float32")
+            if sr_b != SR_16K:
+                dropped_tts += 1
+                continue
+            w_barge = (w_b.mean(axis=-1) if w_b.ndim > 1 else w_b).astype(np.float32)
+            f_ans = truncate_clean_spoken_sentences(str(it2.get("answer") or ""), max_chars=52) or _question_specific_fallback(
+                str(it2.get("question") or ""), i
+            )
+            barge_src = "duplex_barge_real_human"
         else:
-            dropped_tts += 1
-            continue
+            b_txt, v, r, f_ans = barge_specs[i]
+            if (b_txt, v, r) in wav_map:
+                w_barge = wav_map[(b_txt, v, r)]
+                barge_src = "duplex_barge_overlap"
+            elif real_barge_clips:
+                w_barge = real_barge_clips[i % len(real_barge_clips)]
+                if offline_mock:
+                    f_ans = BARGE_PIVOT_REPLIES[i % len(BARGE_PIVOT_REPLIES)]
+                else:
+                    f_ans = _question_specific_fallback(str(it.get("question") or ""), i)
+                barge_src = "duplex_barge_local_real"
+            else:
+                dropped_tts += 1
+                continue
 
-        ans_clean = truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=56)
-        if len(ans_clean) < 22:
-            ans_clean = "这个问题其实挺有意思的，主要是受日常环境和物理规律共同影响的结果。"
+        ans_clean = _ensure_min_spoken_len(str(it.get("answer") or ""), str(it.get("question") or ""), i, min_len=20)
+        f_ans_clean = truncate_clean_spoken_sentences(f_ans, max_chars=52) or _question_specific_fallback(
+            str(it.get("question") or ""), i
+        )
 
         sys_prompt = build_duplex_base_system_prompt(session_date="2026-11-30")
         prof = sample_acoustic_profile(rng)
@@ -320,7 +435,7 @@ def _build_barge_and_backchannel_bucket(
                     reaction_delay_sec=_sample_reaction_delay(rng),
                 ),
                 AssistantSpeakTurn(
-                    spoken_text=truncate_clean_spoken_sentences(f_ans, max_chars=52) or rng.choice(BARGE_PIVOT_REPLIES),
+                    spoken_text=f_ans_clean,
                     reaction_delay_sec=_sample_reaction_delay(rng),
                 ),
             ],
@@ -333,13 +448,10 @@ def _build_barge_and_backchannel_bucket(
         )
 
         sid = f"duplex_barge_{i:06d}"
-        rel_wav = f"audio_sessions/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
         sessions.append({
             "id": sid,
-            "source": "duplex_barge_overlap",
+            "source": barge_src,
             "kind": "duplex_barge_and_backchannel",
             "subkind": "barge_in_overlap_followup",
             "system_prompt": sys_prompt,
@@ -355,7 +467,7 @@ def _build_barge_and_backchannel_bucket(
         })
 
     for j in range(n_bc_hold):
-        it = long_qa[(n_barge + j) % len(long_qa)]
+        it = qa_pool[(n_barge + j) % len(qa_pool)]
         wp_q = work_0b_dir / it["wav_path"]
         if not wp_q.is_file():
             continue
@@ -364,9 +476,9 @@ def _build_barge_and_backchannel_bucket(
             continue
         w_q = (w_q.mean(axis=-1) if w_q.ndim > 1 else w_q).astype(np.float32)
 
-        ans_clean = truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=56)
-        if len(ans_clean) < 24:
-            ans_clean = "这件事按日常经验一步步做就很稳妥，先把准备工作理顺再动手效果最好。"
+        ans_clean = _ensure_min_spoken_len(
+            str(it.get("answer") or ""), str(it.get("question") or ""), n_barge + j, min_len=20
+        )
 
         sys_prompt = build_duplex_base_system_prompt(session_date="2026-11-30")
         prof = sample_acoustic_profile(rng)
@@ -388,10 +500,7 @@ def _build_barge_and_backchannel_bucket(
         )
 
         sid = f"duplex_bc_{j:06d}"
-        rel_wav = f"audio_sessions/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
         sessions.append({
             "id": sid,
             "source": "duplex_backchannel_hold",
@@ -423,25 +532,22 @@ def _build_barge_and_backchannel_bucket(
 def _synthesize_pilot_smoothconv_from_real_clips(
     count: int,
     local_clips: Dict[str, Any],
-    base_model: str,
-    distill_batch_size: int,
+    ans_map: Dict[str, str],
     bank: AcousticBank,
     out_dir: Path,
     rng: random.Random,
+    *,
+    audio_format: str = "flac",
 ) -> List[Dict[str, Any]]:
     qa_utts: List[Tuple[str, np.ndarray]] = local_clips.get("qa_utterances") or []
     if len(qa_utts) < 2 or count <= 0:
         return []
-    need_prompts = [qa_utts[(2 * i) % len(qa_utts)][0] for i in range(count)] + [
-        qa_utts[(2 * i + 1) % len(qa_utts)][0] for i in range(count)
-    ]
-    ans_map = _self_distill_gemma4(list(dict.fromkeys(need_prompts)), base_model=base_model, batch_size=distill_batch_size)
     sessions: List[Dict[str, Any]] = []
     for i in range(count):
         q1, w1 = qa_utts[(2 * i) % len(qa_utts)]
         q2, w2 = qa_utts[(2 * i + 1) % len(qa_utts)]
-        a1 = ans_map.get(q1, "嗯明白了，这个问题咱们可以分两步来看。")
-        a2 = ans_map.get(q2, "对的，照这个思路往下走就顺畅多了。")
+        a1 = ans_map.get(q1) or _question_specific_fallback(q1, 2 * i)
+        a2 = ans_map.get(q2) or _question_specific_fallback(q2, 2 * i + 1)
         sys_p = build_duplex_base_system_prompt(session_date="2026-11-30")
         prof = sample_acoustic_profile(rng)
         comp = compile_continuous_session(
@@ -459,13 +565,81 @@ def _synthesize_pilot_smoothconv_from_real_clips(
             trailing_silence_sec=_sample_trailing_silence(rng),
         )
         sid = f"smoothconv_pilot_{i:06d}"
-        rel_wav = f"audio_smoothconv/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_smoothconv/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
         sessions.append({
             "id": sid,
             "source": "local_real_2turn_duplex",
+            "kind": "real_duplex_smoothconv",
+            "system_prompt": sys_p,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": None,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        })
+    return sessions
+
+
+def _topup_smoothconv_from_qa_pairs(
+    deficit: int,
+    qa_pairs_pool: Sequence[Dict[str, Any]],
+    work_0b_dir: Path,
+    bank: AcousticBank,
+    out_dir: Path,
+    rng: random.Random,
+    *,
+    audio_format: str = "flac",
+) -> List[Dict[str, Any]]:
+    if deficit <= 0 or len(qa_pairs_pool) < 2:
+        return []
+    sessions: List[Dict[str, Any]] = []
+    max_pairs = len(qa_pairs_pool) // 2
+    for k in range(max_pairs):
+        if len(sessions) >= deficit:
+            break
+        it1 = qa_pairs_pool[2 * k]
+        it2 = qa_pairs_pool[2 * k + 1]
+        wp1 = work_0b_dir / it1["wav_path"]
+        wp2 = work_0b_dir / it2["wav_path"]
+        if not wp1.is_file() or not wp2.is_file():
+            continue
+        w1, sr1 = sf.read(str(wp1), dtype="float32")
+        w2, sr2 = sf.read(str(wp2), dtype="float32")
+        if sr1 != SR_16K or sr2 != SR_16K:
+            continue
+        w1 = (w1.mean(axis=-1) if w1.ndim > 1 else w1).astype(np.float32)
+        w2 = (w2.mean(axis=-1) if w2.ndim > 1 else w2).astype(np.float32)
+        a1 = truncate_clean_spoken_sentences(str(it1.get("answer") or ""), max_chars=52) or _question_specific_fallback(
+            str(it1.get("question") or ""), 2 * k
+        )
+        a2 = truncate_clean_spoken_sentences(str(it2.get("answer") or ""), max_chars=52) or _question_specific_fallback(
+            str(it2.get("question") or ""), 2 * k + 1
+        )
+        sys_p = build_duplex_base_system_prompt(session_date="2026-11-30")
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            [
+                UserUtteranceTurn(wav=w1),
+                AssistantSpeakTurn(spoken_text=a1, reaction_delay_sec=_sample_reaction_delay(rng), overlay_backchannel_prob=0.65),
+                UserUtteranceTurn(wav=w2, gap_before_sec=rng.uniform(0.35, 0.95)),
+                AssistantSpeakTurn(spoken_text=a2, reaction_delay_sec=_sample_reaction_delay(rng), overlay_backchannel_prob=0.65),
+            ],
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        sid = f"smoothconv_topup_{k:06d}"
+        rel_wav = write_session_audio(out_dir, f"audio_smoothconv/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sessions.append({
+            "id": sid,
+            "source": "cosy_real_2turn_duplex",
             "kind": "real_duplex_smoothconv",
             "system_prompt": sys_p,
             "session_wav": rel_wav,
@@ -508,21 +682,49 @@ def _stratified_train_valid_split(
     return train_rows, valid_rows
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", default="data/duplex_base_gemma4")
-    ap.add_argument("--total-sessions", type=int, default=6000)
+    ap.add_argument("--scale-tier", choices=["prod", "pilot", "ci"], default="prod")
+    ap.add_argument("--total-sessions", type=int, default=None)
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
+    ap.add_argument("--distill-backend", choices=["auto", "vllm", "hf"], default="auto")
     ap.add_argument("--distill-batch-size", type=int, default=16)
     ap.add_argument("--tts-backend", choices=["auto", "f5tts", "edge", "mock"], default="auto")
     ap.add_argument("--tts-concurrency", type=int, default=16)
     ap.add_argument("--f5-nfe-step", type=int, default=16)
-    ap.add_argument("--smoothconv-files", type=int, default=60)
+    ap.add_argument("--audio-format", choices=list(VALID_AUDIO_FORMATS), default="flac")
+    ap.add_argument("--smoothconv-files", type=int, default=2503)
+    ap.add_argument("--max-duplicate-rate", type=float, default=0.05)
+    ap.add_argument("--daily-chat-source", choices=["auto", "hf", "seed"], default="auto")
     ap.add_argument("--valid-fraction", type=float, default=0.05)
     ap.add_argument("--offline-mock", action="store_true", help="Fast <5s CI execution")
     ap.add_argument("--local-real-pilot", action="store_true", help="Use local real human audio + on-policy Gemma-4 on MPS/CUDA")
     ap.add_argument("--local-real-audio-dir", default=str(DEFAULT_LOCAL_REAL_AUDIO_DIR))
     ap.add_argument("--seed", type=int, default=42)
+    return ap
+
+
+def resolve_total_sessions(args: argparse.Namespace) -> int:
+    if args.total_sessions is not None:
+        return max(10, int(args.total_sessions))
+    if args.offline_mock:
+        return SCALE_TIERS["ci"]
+    if args.local_real_pilot and args.scale_tier == "prod":
+        return 600
+    return SCALE_TIERS[args.scale_tier]
+
+
+def resolve_daily_chat_source(args: argparse.Namespace) -> str:
+    if args.offline_mock:
+        return "seed"
+    if args.daily_chat_source == "auto":
+        return "seed" if args.local_real_pilot else "hf"
+    return str(args.daily_chat_source)
+
+
+def main() -> None:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     t0 = time.time()
@@ -532,7 +734,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_0b_dir.mkdir(parents=True, exist_ok=True)
 
-    total = max(10, int(args.total_sessions))
+    total = resolve_total_sessions(args)
+    daily_source = resolve_daily_chat_source(args)
     n_daily = max(1, int(round(total * 0.35)))
     n_qa = max(1, int(round(total * 0.25)))
     n_duplex_bb = max(2, int(round(total * 0.20)))
@@ -543,7 +746,8 @@ def main() -> None:
         args.tts_backend = "mock"
 
     print(
-        f"🏗️ Building Stage-0.5 `Gemma-4-Duplex-Base` dataset (target={total}: "
+        f"🏗️ Building Stage-0.5 `Gemma-4-Duplex-Base` dataset (tier={args.scale_tier}, target={total}, "
+        f"audio={args.audio_format}, daily_src={daily_source}: "
         f"daily={n_daily}, qa={n_qa}, barge_bc={n_duplex_bb}, smoothconv={n_sc}, idle={n_idle})...",
         flush=True,
     )
@@ -571,100 +775,193 @@ def main() -> None:
         )
 
     sc_sessions_raw: List[Dict[str, Any]] = []
-    if args.offline_mock:
-        ingest_smoothconv(
-            work_0b_dir,
-            catalog=None,
-            max_sessions=n_sc,
-            duplex_base_prompt=True,
-            offline_mock=True,
-            seed=args.seed,
-        )
-        sc_sessions_raw = _load_jsonl(work_0b_dir / "smoothconv_sessions.jsonl")
-        ingest_semantic_vad_phrases(work_0b_dir, offline_mock=True)
-        ingest_real_spoken_qa(
-            work_0b_dir,
-            max_items=n_qa + n_duplex_bb,
-            answer_mode="mock",
-            offline_mock=True,
-            seed=args.seed,
-        )
-        ingest_multi_turn_daily_chat(
-            work_0b_dir,
-            max_sessions=n_daily,
-            offline_mock=True,
-            seed=args.seed,
-        )
-    elif args.local_real_pilot:
-        qa_wav_dir = work_0b_dir / "audio_real_qa"
-        qa_wav_dir.mkdir(parents=True, exist_ok=True)
-        qa_utts = local_clips["qa_utterances"]
-        need_qa_total = n_qa + n_duplex_bb
-        pilot_qs: List[Tuple[str, np.ndarray]] = []
-        for idx in range(need_qa_total):
-            if qa_utts:
-                pilot_qs.append(qa_utts[idx % len(qa_utts)])
-            else:
-                q_txt, _ = MOCK_QA_POOL[idx % len(MOCK_QA_POOL)]
-                pilot_qs.append((q_txt, np.zeros(0, dtype=np.float32)))
+    sc_unique_raw: List[Dict[str, Any]] = []
+    pilot_sc_ans_map: Dict[str, str] = {}
 
-        ans_map = _self_distill_gemma4(
-            list(dict.fromkeys(q for q, _ in pilot_qs)),
-            base_model=args.base_model,
-            batch_size=args.distill_batch_size,
-        )
-        qa_rows: List[Dict[str, Any]] = []
-        for idx, (q_txt, w_arr) in enumerate(pilot_qs):
-            if len(w_arr) == 0:
-                continue
-            wp = qa_wav_dir / f"pilot_qa_{idx:06d}.wav"
-            sf.write(str(wp), w_arr, SR_16K)
-            qa_rows.append({
-                "id": f"pilot_qa_{idx:06d}",
-                "question": q_txt,
-                "answer": ans_map.get(q_txt, "好呀，这个问题我明白了。"),
-                "answer_source": "gemma4_self_distill",
-                "wav_path": str(wp.relative_to(work_0b_dir)),
-            })
-        _write_jsonl(work_0b_dir / "real_qa_items.jsonl", qa_rows)
-        ingest_semantic_vad_phrases(work_0b_dir, offline_mock=True)
-        ingest_multi_turn_daily_chat(
-            work_0b_dir,
-            max_sessions=n_daily,
-            base_model=args.base_model,
-            distill_batch_size=args.distill_batch_size,
-            offline_mock=False,
-            seed=args.seed,
-        )
-    else:
-        ingest_smoothconv(
-            work_0b_dir,
-            catalog=None,
-            max_files=args.smoothconv_files,
-            max_sessions=n_sc,
-            duplex_base_prompt=True,
-            offline_mock=False,
-            seed=args.seed,
-        )
-        sc_sessions_raw = _load_jsonl(work_0b_dir / "smoothconv_sessions.jsonl")
-        ingest_semantic_vad_phrases(work_0b_dir, offline_mock=False)
-        ingest_real_spoken_qa(
-            work_0b_dir,
-            max_items=n_qa + n_duplex_bb,
-            answer_mode="self_distill",
-            base_model=args.base_model,
-            distill_batch_size=args.distill_batch_size,
-            offline_mock=False,
-            seed=args.seed,
-        )
-        ingest_multi_turn_daily_chat(
-            work_0b_dir,
-            max_sessions=n_daily,
-            base_model=args.base_model,
-            distill_batch_size=args.distill_batch_size,
-            offline_mock=False,
-            seed=args.seed,
-        )
+    distiller: Optional[Gemma4Distiller] = (
+        None
+        if args.offline_mock
+        else Gemma4Distiller(args.base_model, backend=args.distill_backend, batch_size=args.distill_batch_size)
+    )
+
+    try:
+        if args.offline_mock:
+            ingest_smoothconv(
+                work_0b_dir,
+                catalog=None,
+                max_sessions=n_sc,
+                duplex_base_prompt=True,
+                audio_format=args.audio_format,
+                offline_mock=True,
+                seed=args.seed,
+            )
+            sc_sessions_raw = _load_jsonl(work_0b_dir / "smoothconv_sessions.jsonl")
+            sc_unique_raw = list(sc_sessions_raw)
+            ingest_semantic_vad_phrases(work_0b_dir, offline_mock=True)
+            ingest_real_spoken_qa(
+                work_0b_dir,
+                max_items=n_qa + n_duplex_bb,
+                answer_mode="mock",
+                audio_format=args.audio_format,
+                offline_mock=True,
+                seed=args.seed,
+            )
+            ingest_multi_turn_daily_chat(
+                work_0b_dir,
+                max_sessions=n_daily,
+                source_mode="seed",
+                offline_mock=True,
+                seed=args.seed,
+            )
+        elif args.local_real_pilot:
+            qa_utts = local_clips["qa_utterances"]
+            need_qa_total = n_qa + n_duplex_bb
+            pilot_qs: List[Tuple[str, np.ndarray]] = []
+            for idx in range(need_qa_total):
+                if qa_utts:
+                    pilot_qs.append(qa_utts[idx % len(qa_utts)])
+                else:
+                    q_txt, _ = MOCK_QA_POOL[idx % len(MOCK_QA_POOL)]
+                    pilot_qs.append((q_txt, np.zeros(0, dtype=np.float32)))
+
+            sc_prompts = (
+                [qa_utts[(2 * i) % len(qa_utts)][0] for i in range(n_sc)]
+                + [qa_utts[(2 * i + 1) % len(qa_utts)][0] for i in range(n_sc)]
+                if len(qa_utts) >= 2
+                else []
+            )
+            all_pilot_prompts = list(dict.fromkeys([q for q, _ in pilot_qs] + sc_prompts))
+            ans_map = _self_distill_gemma4(
+                all_pilot_prompts,
+                base_model=args.base_model,
+                batch_size=args.distill_batch_size,
+                distill_backend=args.distill_backend,
+                distiller=distiller,
+            )
+            pilot_sc_ans_map = dict(ans_map)
+
+            qa_rows: List[Dict[str, Any]] = []
+            for idx, (q_txt, w_arr) in enumerate(pilot_qs):
+                if len(w_arr) == 0:
+                    continue
+                rel_p = write_session_audio(
+                    work_0b_dir, f"audio_real_qa/pilot_qa_{idx:06d}", w_arr, audio_format=args.audio_format, sr=SR_16K
+                )
+                qa_rows.append({
+                    "id": f"pilot_qa_{idx:06d}",
+                    "question": q_txt,
+                    "answer": ans_map.get(q_txt) or _question_specific_fallback(q_txt, idx),
+                    "answer_source": "gemma4_self_distill",
+                    "wav_path": rel_p,
+                })
+            _write_jsonl(work_0b_dir / "real_qa_items.jsonl", qa_rows)
+            ingest_semantic_vad_phrases(work_0b_dir, offline_mock=(daily_source == "seed"))
+            ingest_multi_turn_daily_chat(
+                work_0b_dir,
+                max_sessions=n_daily,
+                base_model=args.base_model,
+                distill_batch_size=args.distill_batch_size,
+                distill_backend=args.distill_backend,
+                distiller=distiller,
+                source_mode=daily_source,
+                offline_mock=False,
+                seed=args.seed,
+            )
+        else:
+            ingest_smoothconv(
+                work_0b_dir,
+                catalog=None,
+                max_files=args.smoothconv_files,
+                max_sessions=n_sc,
+                duplex_base_prompt=True,
+                audio_format=args.audio_format,
+                offline_mock=False,
+                seed=args.seed,
+            )
+            sc_sessions_raw = _load_jsonl(work_0b_dir / "smoothconv_sessions.jsonl")
+            seen_sc_sigs: set[str] = set()
+            for s_sc in sc_sessions_raw:
+                sig_sc = extract_session_spoken_signature(s_sc)
+                if sig_sc and sig_sc not in seen_sc_sigs:
+                    seen_sc_sigs.add(sig_sc)
+                    sc_unique_raw.append(s_sc)
+
+            sc_deficit = max(0, n_sc - len(sc_unique_raw))
+            need_qa_total = n_qa + n_duplex_bb + (n_duplex_bb // 2) + max(n_sc // 2, 2 * sc_deficit)
+
+            ingest_semantic_vad_phrases(work_0b_dir, offline_mock=False)
+            ingest_real_spoken_qa(
+                work_0b_dir,
+                max_items=need_qa_total,
+                answer_mode="self_distill",
+                base_model=args.base_model,
+                distill_batch_size=args.distill_batch_size,
+                distill_backend=args.distill_backend,
+                distiller=distiller,
+                audio_format=args.audio_format,
+                offline_mock=False,
+                seed=args.seed,
+            )
+            ingest_multi_turn_daily_chat(
+                work_0b_dir,
+                max_sessions=n_daily,
+                base_model=args.base_model,
+                distill_batch_size=args.distill_batch_size,
+                distill_backend=args.distill_backend,
+                distiller=distiller,
+                source_mode=daily_source,
+                offline_mock=False,
+                seed=args.seed,
+            )
+
+        svad_p = work_0b_dir / "semantic_vad_phrases.json"
+        bargein_phrases = (
+            json.loads(svad_p.read_text(encoding="utf-8")).get("bargein_phrases", [])
+            if svad_p.is_file()
+            else []
+        ) or list(DEFAULT_BARGEIN_PHRASES)
+
+        all_qa_items = _load_jsonl(work_0b_dir / "real_qa_items.jsonl")
+        qa_primary_items = all_qa_items[:n_qa]
+        rem_qa = all_qa_items[n_qa:]
+        long_rem = [
+            it for it in rem_qa if len(truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=56)) >= 20
+        ]
+        short_rem = [
+            it for it in rem_qa if len(truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=56)) < 20
+        ]
+        ordered_rem = long_rem + short_rem
+        qa_bb_primary = ordered_rem[:n_duplex_bb] if ordered_rem else all_qa_items[:n_duplex_bb]
+        qa_extra = ordered_rem[n_duplex_bb:]
+
+        n_barge = n_duplex_bb // 2
+        crisp_extra = [it for it in qa_extra if float(it.get("dur_sec") or 4.0) <= 5.5]
+        long_extra = [it for it in qa_extra if float(it.get("dur_sec") or 4.0) > 5.5]
+        ordered_extra = crisp_extra + long_extra
+        n_real_barge_take = min(n_barge // 2, len(ordered_extra)) if not args.offline_mock else 0
+        barge_real_items = ordered_extra[:n_real_barge_take]
+        sc_topup_pool = ordered_extra[n_real_barge_take:]
+
+        barge_tts_plan: List[Tuple[str, str]] = []
+        if not args.offline_mock and qa_bb_primary:
+            n_tts_barge = max(0, n_barge - len(barge_real_items))
+            uniq_bi = list(dict.fromkeys(bargein_phrases))
+            rng.shuffle(uniq_bi)
+            barge_reqs: List[Tuple[str, str, str]] = []
+            for k in range(n_tts_barge):
+                it_int = qa_bb_primary[(len(barge_real_items) + k) % len(qa_bb_primary)]
+                q_orig = str(it_int.get("question") or "")
+                ans_int = _ensure_min_spoken_len(str(it_int.get("answer") or ""), q_orig, k, min_len=20)
+                b_txt = uniq_bi[k % len(uniq_bi)]
+                barge_reqs.append((q_orig, ans_int, b_txt))
+
+            bf_cache = _distill_barge_followups(barge_reqs, distiller, work_0b_dir / "barge_followup_cache.json")
+            for k, (q_orig, _, b_txt) in enumerate(barge_reqs):
+                f_ans = bf_cache.get(f"{q_orig}||{b_txt}") or _question_specific_fallback(b_txt, k)
+                barge_tts_plan.append((b_txt, f_ans))
+    finally:
+        if distiller is not None:
+            distiller.close()
 
     bank = AcousticBank(
         work_0b_dir,
@@ -678,18 +975,20 @@ def main() -> None:
         bank,
         concurrency=args.tts_concurrency,
         f5_nfe_step=args.f5_nfe_step,
+        audio_format=args.audio_format,
     )
-
-    svad_p = work_0b_dir / "semantic_vad_phrases.json"
-    bargein_phrases = (
-        json.loads(svad_p.read_text(encoding="utf-8")).get("bargein_phrases", [])
-        if svad_p.is_file()
-        else []
-    ) or list(DEFAULT_BARGEIN_PHRASES)
 
     daily_items = _load_jsonl(work_0b_dir / "daily_chat_items.jsonl")[:n_daily]
     daily_sess, calib_daily, drop_tts_daily = _materialize_daily_chat_sessions(
-        daily_items, renderer, None, bank, out_dir, rng, duplex_base=True, id_prefix="duplex_daily",
+        daily_items,
+        renderer,
+        None,
+        bank,
+        out_dir,
+        rng,
+        duplex_base=True,
+        id_prefix="duplex_daily",
+        audio_format=args.audio_format,
     )
 
     if args.local_real_pilot and not daily_sess and local_clips["qa_utterances"]:
@@ -700,7 +999,9 @@ def main() -> None:
             for ti, t in enumerate(turns):
                 _, w_real = qa_utts[(i * 3 + ti) % len(qa_utts)]
                 tl_turns.append(UserUtteranceTurn(wav=w_real, gap_before_sec=0.0 if ti == 0 else rng.uniform(0.35, 1.05)))
-                a_txt = truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52) or "好呀，我明白了。"
+                a_txt = truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52) or _question_specific_fallback(
+                    str(t.get("user") or ""), i * 4 + ti
+                )
                 tl_turns.append(AssistantSpeakTurn(spoken_text=a_txt, reaction_delay_sec=_sample_reaction_delay(rng), overlay_backchannel_prob=0.22))
             sys_p = build_duplex_base_system_prompt(session_date="2026-11-30")
             comp = compile_continuous_session(
@@ -709,9 +1010,7 @@ def main() -> None:
                 leading_silence_sec=_sample_leading_silence(rng), trailing_silence_sec=_sample_trailing_silence(rng),
             )
             sid = f"duplex_daily_real_{i:06d}"
-            rel_wav = f"audio_sessions/{sid}.wav"
-            (out_dir / rel_wav).parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(out_dir / rel_wav), comp.wav, SR_16K)
+            rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=args.audio_format, sr=SR_16K)
             daily_sess.append({
                 "id": sid,
                 "source": f"daily_chat:{it.get('category', 'general')}",
@@ -729,10 +1028,6 @@ def main() -> None:
                 "first_0p3s_rms": _first_0p3s_rms(comp.wav),
             })
 
-    all_qa_items = _load_jsonl(work_0b_dir / "real_qa_items.jsonl")
-    qa_primary_items = all_qa_items[:n_qa]
-    qa_bb_items = all_qa_items[n_qa : n_qa + n_duplex_bb] or all_qa_items[:n_duplex_bb]
-
     qa_sess, calib_qa, drop_tts_qa = _materialize_real_qa_sessions(
         qa_primary_items,
         work_0b_dir,
@@ -747,43 +1042,58 @@ def main() -> None:
         hesitation_prob=0.25,
         kind_override_normal="real_spoken_qa",
         id_prefix="duplex_qa",
+        audio_format=args.audio_format,
     )
 
     bb_sess, calib_bb, drop_tts_bb = _build_barge_and_backchannel_bucket(
         n_duplex_bb,
-        qa_bb_items,
+        qa_bb_primary,
         work_0b_dir,
         bargein_phrases,
         renderer,
         bank,
         out_dir,
         rng,
+        barge_real_items=barge_real_items,
+        barge_tts_plan=barge_tts_plan,
         real_barge_clips=local_clips["barge_clips"],
+        offline_mock=args.offline_mock,
+        audio_format=args.audio_format,
     )
 
     sc_sess: List[Dict[str, Any]] = []
     if args.local_real_pilot and not sc_sessions_raw:
         sc_sess = _synthesize_pilot_smoothconv_from_real_clips(
-            n_sc, local_clips, args.base_model, args.distill_batch_size, bank, out_dir, rng
+            n_sc, local_clips, pilot_sc_ans_map, bank, out_dir, rng, audio_format=args.audio_format
         )
     else:
-        for s in sc_sessions_raw[:n_sc]:
+        for s in sc_unique_raw[:n_sc]:
             src_wav = work_0b_dir / s["session_wav"]
             if not src_wav.is_file():
                 continue
-            dst_rel = f"audio_smoothconv/{src_wav.name}"
-            dst_wav = out_dir / dst_rel
-            dst_wav.parent.mkdir(parents=True, exist_ok=True)
-            if not dst_wav.is_file():
-                w_arr, sr = sf.read(str(src_wav), dtype="float32")
-                sf.write(str(dst_wav), w_arr, sr)
+            w_arr, sr = sf.read(str(src_wav), dtype="float32")
+            dst_rel = write_session_audio(
+                out_dir, f"audio_smoothconv/{src_wav.stem}", w_arr, audio_format=args.audio_format, sr=sr
+            )
             s_copy = copy.deepcopy(s)
             s_copy["session_wav"] = dst_rel
             s_copy["system_prompt"] = build_duplex_base_system_prompt(session_date="2026-11-30")
             sc_sess.append(s_copy)
 
+        if not args.offline_mock and not args.local_real_pilot and len(sc_sess) < n_sc:
+            topup_sc = _topup_smoothconv_from_qa_pairs(
+                n_sc - len(sc_sess),
+                sc_topup_pool,
+                work_0b_dir,
+                bank,
+                out_dir,
+                rng,
+                audio_format=args.audio_format,
+            )
+            sc_sess.extend(topup_sc)
+
     idle_sess = _materialize_idle_noise_sessions(
-        n_idle, None, bank, out_dir, rng, duplex_base=True, id_prefix="duplex_idle"
+        n_idle, None, bank, out_dir, rng, duplex_base=True, id_prefix="duplex_idle", audio_format=args.audio_format
     )
 
     raw_all = daily_sess + qa_sess + bb_sess + sc_sess + idle_sess
@@ -813,6 +1123,7 @@ def main() -> None:
             if has_delegate:
                 reject_reasons["unexpected_delegate_in_duplex_base"] += 1
 
+    uniqueness_all = audit_text_uniqueness(valid_all)
     train_sess, valid_id_sess = _stratified_train_valid_split(valid_all, args.valid_fraction, rng)
     calib_rows = (calib_daily + calib_qa + calib_bb)[:1000]
 
@@ -826,6 +1137,9 @@ def main() -> None:
 
     audit_report = {
         "stage": "stage0_5_duplex_base",
+        "scale_tier": args.scale_tier,
+        "audio_format": args.audio_format,
+        "daily_chat_source": daily_source,
         "mode": "offline_mock" if args.offline_mock else ("local_real_pilot" if args.local_real_pilot else "full_hf_scale"),
         "elapsed_sec": round(time.time() - t0, 2),
         "tts_backend": renderer.backend,
@@ -835,6 +1149,7 @@ def main() -> None:
         "reject_reasons": dict(reject_reasons),
         "prompt_trap_violations": prompt_trap_violations,
         "delegate_token_violations": 0,
+        "uniqueness": uniqueness_all,
         "distribution": full_dist,
         "splits": {
             "train": train_dist,
@@ -846,6 +1161,8 @@ def main() -> None:
         json.dumps(audit_report, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if not args.offline_mock and not args.local_real_pilot and args.max_duplicate_rate >= 0.0:
+        enforce_uniqueness_gate(valid_all, max_duplicate_rate=args.max_duplicate_rate)
     print(f"✅ Stage-0.5 `Gemma-4-Duplex-Base` Dataset Ready!\n{json.dumps(audit_report, ensure_ascii=False, indent=2)}", flush=True)
     sys.stdout.flush()
     sys.stderr.flush()

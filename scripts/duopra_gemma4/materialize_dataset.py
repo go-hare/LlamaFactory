@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 0C (v2): Continuous-Millisecond Timeline Audio Renderer + 11-Rule Gatekeeper.
+"""Stage 0C (v2): Continuous-Millisecond Timeline Audio Renderer + 12-Rule Gatekeeper.
 
 Combines:
   - Stage 0A validated 68-tool agency scripts (`train_scripts.jsonl`, `valid_ood_scripts.jsonl`, `test_ood_scripts.jsonl`)
@@ -16,8 +16,9 @@ Upgrades over v1:
     boost `f5tts` `nfe_step >= 32`, and `mock` mode uses broadband time-varying formant speech.
   - Causal `cancel_pending`: never injects `<backend>` cancel before user speaks; cancels only after
     user's cancel utterance finishes.
-  - Balanced Duopra-on-Duplex-Base retention (`--target-tool-ratio 0.32`, ~8% idle immunity, and
-    balanced tool + conversational `sandbox_rl.jsonl`) audited by all 11 deterministic rules.
+  - Lossless `FLAC` (`PCM_16`) default storage (`--audio-format flac`) and balanced Duopra-on-Duplex-Base
+    retention (`--target-tool-ratio 0.32`, ~8% idle immunity, and balanced tool + conversational
+    `sandbox_rl.jsonl`) audited by all 12 deterministic rules including `<= 5.0%` duplicate gate.
 """
 
 from __future__ import annotations
@@ -80,7 +81,14 @@ from gemma4_duopra import (  # noqa: E402
     sanitize_spoken_text,
     truncate_clean_spoken_sentences,
 )
-from dataset_validator import audit_dataset_distribution, validate_materialized_session  # noqa: E402
+from dataset_validator import (
+    audit_dataset_distribution,
+    audit_text_uniqueness,
+    enforce_uniqueness_gate,
+    validate_materialized_session,
+)
+
+VALID_AUDIO_FORMATS = ("flac", "pcm16", "float32")
 
 U_END = DUOPRA_TOKENS["unit_end"]
 T_LISTEN = DUOPRA_TOKENS["listen"]
@@ -145,6 +153,39 @@ def _norm_rms(wav: np.ndarray, target: float = 0.085) -> np.ndarray:
     if rms < 1e-5:
         return arr
     return np.clip(arr * (target / rms), -0.95, 0.95).astype(np.float32)
+
+
+def write_session_audio(
+    out_dir: Path,
+    rel_stem: str,
+    wav: np.ndarray,
+    audio_format: str = "flac",
+    sr: int = SR_16K,
+) -> str:
+    """Write mono session waveform in lossless FLAC (`PCM_16`), WAV (`PCM_16`), or WAV (`FLOAT`)."""
+    if audio_format not in VALID_AUDIO_FORMATS:
+        raise ValueError(f"Unsupported audio_format: {audio_format}")
+    stem = str(rel_stem)
+    for ext in (".flac", ".wav"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    if audio_format == "flac":
+        rel_path = f"{stem}.flac"
+        full_p = out_dir / rel_path
+        full_p.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(full_p), wav, sr, format="FLAC", subtype="PCM_16")
+    elif audio_format == "pcm16":
+        rel_path = f"{stem}.wav"
+        full_p = out_dir / rel_path
+        full_p.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(full_p), wav, sr, format="WAV", subtype="PCM_16")
+    else:
+        rel_path = f"{stem}.wav"
+        full_p = out_dir / rel_path
+        full_p.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(full_p), wav, sr, format="WAV", subtype="FLOAT")
+    return rel_path
 
 
 def synth_broadband_mock_speech(
@@ -296,12 +337,16 @@ class MultiSpeakerTTSRenderer:
         *,
         concurrency: int = 16,
         f5_nfe_step: int = 16,
+        audio_format: str = "flac",
     ) -> None:
+        if audio_format not in VALID_AUDIO_FORMATS:
+            raise ValueError(f"Unsupported audio_format: {audio_format}")
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.bank = bank
         self.concurrency = concurrency
         self.f5_nfe_step = max(8, int(f5_nfe_step))
+        self.audio_format = audio_format
         self.f5_model: Any = None
         self.failed_renders: int = 0
 
@@ -344,7 +389,16 @@ class MultiSpeakerTTSRenderer:
         return voice, rate
 
     def _cache_path(self, text: str, voice_id: str, rate: str) -> Path:
-        return self.cache_dir / f"{self.backend}_{_hash_key(f'{voice_id}|{rate}|{text}')}.wav"
+        ext = ".flac" if self.audio_format == "flac" else ".wav"
+        return self.cache_dir / f"{self.backend}_{_hash_key(f'{voice_id}|{rate}|{text}')}{ext}"
+
+    def _write_cache_audio(self, cp: Path, wav: np.ndarray) -> None:
+        if self.audio_format == "flac":
+            sf.write(str(cp), wav, SR_16K, format="FLAC", subtype="PCM_16")
+        elif self.audio_format == "pcm16":
+            sf.write(str(cp), wav, SR_16K, format="WAV", subtype="PCM_16")
+        else:
+            sf.write(str(cp), wav, SR_16K, format="WAV", subtype="FLOAT")
 
     def render_all(self, specs: Sequence[Tuple[str, str, str]]) -> Dict[Tuple[str, str, str], np.ndarray]:
         uniq = list(dict.fromkeys(specs))
@@ -371,7 +425,7 @@ class MultiSpeakerTTSRenderer:
         if self.backend == "mock":
             for sp in missing:
                 w = synth_broadband_mock_speech(sp[0], sp[1])
-                sf.write(str(self._cache_path(*sp)), w, SR_16K)
+                self._write_cache_audio(self._cache_path(*sp), w)
                 out[sp] = w
             return out
 
@@ -414,7 +468,7 @@ class MultiSpeakerTTSRenderer:
                         continue
 
                 if good_arr is not None:
-                    sf.write(str(self._cache_path(*sp)), good_arr, SR_16K)
+                    self._write_cache_audio(self._cache_path(*sp), good_arr)
                     out[sp] = good_arr
                 else:
                     self.failed_renders += 1
@@ -468,7 +522,7 @@ class MultiSpeakerTTSRenderer:
                                 await asyncio.sleep(0.5 * (attempt + 1))
 
                     if good_w is not None:
-                        sf.write(str(self._cache_path(*sp)), good_w, SR_16K)
+                        self._write_cache_audio(self._cache_path(*sp), good_w)
                         out[sp] = good_w
                     else:
                         self.failed_renders += 1
@@ -491,6 +545,8 @@ def _materialize_tool_script(
     out_dir: Path,
     audio_subdir: str,
     rng: random.Random,
+    *,
+    audio_format: str = "flac",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     turns = script.get("turns") or []
     for t in turns:
@@ -687,10 +743,7 @@ def _materialize_tool_script(
     if sandbox_failed or not comp.units:
         return None, "sandbox_failed"
 
-    rel_wav = f"{audio_subdir}/{session_id}.wav"
-    wp = out_dir / rel_wav
-    wp.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(wp), comp.wav, SR_16K)
+    rel_wav = write_session_audio(out_dir, f"{audio_subdir}/{session_id}", comp.wav, audio_format=audio_format, sr=SR_16K)
 
     return {
         "id": session_id,
@@ -746,6 +799,7 @@ def _materialize_real_qa_sessions(
     kind_override_normal: str = "real_qa_anti_forgetting",
     kind_override_barge: str = "real_qa_barge_in",
     id_prefix: str = "real_qa",
+    audio_format: str = "flac",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     barge_plan: Dict[int, Tuple[str, str, str]] = {}
     for i in range(len(qa_items)):
@@ -823,10 +877,7 @@ def _materialize_real_qa_sessions(
         )
 
         sid = f"{id_prefix}_{i:06d}"
-        rel_wav = f"audio_sessions/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
 
         sess_obj = {
             "id": sid,
@@ -873,6 +924,7 @@ def _materialize_daily_chat_sessions(
     *,
     duplex_base: bool = False,
     id_prefix: str = "daily_chat",
+    audio_format: str = "flac",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     if not daily_items:
         return [], [], 0
@@ -953,10 +1005,7 @@ def _materialize_daily_chat_sessions(
         )
 
         sid = f"{id_prefix}_{i:06d}"
-        rel_wav = f"audio_sessions/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
 
         sessions.append({
             "id": sid,
@@ -1003,6 +1052,7 @@ def _materialize_idle_noise_sessions(
     *,
     duplex_base: bool = False,
     id_prefix: str = "idle_noise",
+    audio_format: str = "flac",
 ) -> List[Dict[str, Any]]:
     sessions: List[Dict[str, Any]] = []
     for i in range(max(0, int(count))):
@@ -1018,10 +1068,7 @@ def _materialize_idle_noise_sessions(
             trailing_silence_sec=0.0,
         )
         sid = f"{id_prefix}_{i:06d}"
-        rel_wav = f"audio_sessions/{sid}.wav"
-        wp_out = out_dir / rel_wav
-        wp_out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(wp_out), comp.wav, SR_16K)
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
         sessions.append({
             "id": sid,
             "source": "idle_room_transients",
@@ -1106,6 +1153,7 @@ def _render_and_materialize_split(
     rng: random.Random,
     *,
     allow_mock_audio: bool = False,
+    audio_format: str = "flac",
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     if not scripts:
         return [], 0, 0
@@ -1127,7 +1175,7 @@ def _render_and_materialize_split(
     for i, (sc, (v, r)) in enumerate(zip(scripts, sess_voices)):
         sid = f"{prefix}_{i:06d}"
         s_obj, err_kind = _materialize_tool_script(
-            sc, sid, wav_map, v, r, catalog, allowed_splits, bank, out_dir, audio_subdir, rng
+            sc, sid, wav_map, v, r, catalog, allowed_splits, bank, out_dir, audio_subdir, rng, audio_format=audio_format
         )
         if s_obj is None:
             if err_kind == "tts_missing":
@@ -1159,6 +1207,8 @@ def main() -> None:
     ap.add_argument("--tts-backend", choices=["auto", "f5tts", "edge", "mock"], default="auto")
     ap.add_argument("--tts-concurrency", type=int, default=16)
     ap.add_argument("--f5-nfe-step", type=int, default=16)
+    ap.add_argument("--audio-format", choices=list(VALID_AUDIO_FORMATS), default="flac")
+    ap.add_argument("--max-duplicate-rate", type=float, default=0.05)
     ap.add_argument("--target-tool-ratio", type=float, default=0.32, help="Target tool-agency share (~0.32; <=0 keeps all)")
     ap.add_argument("--idle-immunity-ratio", type=float, default=0.08, help="Share of 5-10s idle & room-transient negative sessions")
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15, help="Hard cap on raw human 2ch SmoothConv fraction")
@@ -1181,6 +1231,7 @@ def main() -> None:
         bank,
         concurrency=args.tts_concurrency,
         f5_nfe_step=args.f5_nfe_step,
+        audio_format=args.audio_format,
     )
     allow_mock = renderer.backend == "mock"
 
@@ -1196,15 +1247,18 @@ def main() -> None:
 
     train_tool_raw, drop_tr, drop_tts_tr = _render_and_materialize_split(
         train_scripts, "tool_tr", TRAIN_SPLITS, VALID_SPLITS | TEST_SPLITS,
-        catalog, renderer, bank, out_dir, "audio_sessions", rng, allow_mock_audio=allow_mock,
+        catalog, renderer, bank, out_dir, "audio_sessions", rng,
+        allow_mock_audio=allow_mock, audio_format=args.audio_format,
     )
     valid_ood_sess, drop_vo, drop_tts_vo = _render_and_materialize_split(
         valid_ood_scripts, "tool_valid_ood", VALID_SPLITS, TEST_SPLITS,
-        catalog, renderer, bank, out_dir, "audio_ood_valid", rng, allow_mock_audio=allow_mock,
+        catalog, renderer, bank, out_dir, "audio_ood_valid", rng,
+        allow_mock_audio=allow_mock, audio_format=args.audio_format,
     )
     test_ood_sess, drop_to, drop_tts_to = _render_and_materialize_split(
         test_ood_scripts, "tool_test_ood", TEST_SPLITS, VALID_SPLITS,
-        catalog, renderer, bank, out_dir, "audio_ood_test", rng, allow_mock_audio=allow_mock,
+        catalog, renderer, bank, out_dir, "audio_ood_test", rng,
+        allow_mock_audio=allow_mock, audio_format=args.audio_format,
     )
 
     svad_p = r0b_dir / "semantic_vad_phrases.json"
@@ -1215,7 +1269,8 @@ def main() -> None:
     ) or ["等一下，停一下先别说了。", "行了行了，我知道了。"]
     qa_items = _load_jsonl(r0b_dir / "real_qa_items.jsonl")
     real_qa_sess, calib_qa, drop_tts_qa = _materialize_real_qa_sessions(
-        qa_items, r0b_dir, bargein_phrases, renderer, catalog, bank, out_dir, rng, duplex_base=False,
+        qa_items, r0b_dir, bargein_phrases, renderer, catalog, bank, out_dir, rng,
+        duplex_base=False, audio_format=args.audio_format,
     )
     audited_qa: List[Dict[str, Any]] = []
     drop_qa = 0
@@ -1230,7 +1285,8 @@ def main() -> None:
 
     daily_items = _load_jsonl(r0b_dir / "daily_chat_items.jsonl")
     daily_sess, calib_daily, drop_tts_daily = _materialize_daily_chat_sessions(
-        daily_items, renderer, catalog, bank, out_dir, rng, duplex_base=False,
+        daily_items, renderer, catalog, bank, out_dir, rng,
+        duplex_base=False, audio_format=args.audio_format,
     )
     audited_daily: List[Dict[str, Any]] = []
     drop_daily = 0
@@ -1257,12 +1313,10 @@ def main() -> None:
         if not src_wav.is_file():
             drop_sc += 1
             continue
-        dst_rel = f"audio_smoothconv/{src_wav.name}"
-        dst_wav = out_dir / dst_rel
-        dst_wav.parent.mkdir(parents=True, exist_ok=True)
-        if not dst_wav.is_file():
-            w_arr, sr = sf.read(str(src_wav), dtype="float32")
-            sf.write(str(dst_wav), w_arr, sr)
+        w_arr, sr = sf.read(str(src_wav), dtype="float32")
+        dst_rel = write_session_audio(
+            out_dir, f"audio_smoothconv/{src_wav.stem}", w_arr, audio_format=args.audio_format, sr=sr
+        )
         s_copy = copy.deepcopy(s)
         s_copy["session_wav"] = dst_rel
         hot_sc = rng.sample(train_tool_names, min(2, len(train_tool_names)))
@@ -1302,7 +1356,9 @@ def main() -> None:
         base_n = len(train_tool_sess) + non_idle_conv
         n_idle_target = max(4, int(round(base_n * (idle_ratio / max(0.1, 1.0 - idle_ratio))))) if (idle_ratio > 0.0 and base_n > 0) else 0
 
-    raw_idle = _materialize_idle_noise_sessions(n_idle_target, catalog, bank, out_dir, rng, duplex_base=False)
+    raw_idle = _materialize_idle_noise_sessions(
+        n_idle_target, catalog, bank, out_dir, rng, duplex_base=False, audio_format=args.audio_format
+    )
     audited_idle: List[Dict[str, Any]] = []
     drop_idle = 0
     for s in raw_idle:
@@ -1396,14 +1452,17 @@ def main() -> None:
 
     total_dropped_tts = drop_tts_tr + drop_tts_vo + drop_tts_to + drop_tts_qa + drop_tts_daily
     rl_tool_cnt = sum(1 for s in sandbox_rl if s.get("source") == "stage0a_tool_agency")
+    uniqueness_train = audit_text_uniqueness(train_sess)
     audit = {
         "elapsed_sec": round(time.time() - t0, 2),
+        "audio_format": args.audio_format,
         "tts_backend": renderer.backend,
         "tts_failed_renders": renderer.failed_renders,
         "dropped_tts": total_dropped_tts,
         "registry_tools_total": len(catalog.tools),
         "tool_sessions_before_cap": len(train_tool_raw),
         "tool_sessions_after_cap": len(train_tool_sess),
+        "uniqueness_train": uniqueness_train,
         "dropped_on_audit": {
             "tool_train": drop_tr,
             "valid_ood": drop_vo,
@@ -1438,7 +1497,9 @@ def main() -> None:
         ),
     }
     (out_dir / "dataset_audit_report.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"✅ Stage 0C v2 Dataset Materialization & 11-Rule Audit PASSED!\n{json.dumps(audit, ensure_ascii=False, indent=2)}", flush=True)
+    if not allow_mock and args.max_duplicate_rate >= 0.0:
+        enforce_uniqueness_gate(train_sess, max_duplicate_rate=args.max_duplicate_rate)
+    print(f"✅ Stage 0C v2 Dataset Materialization & 12-Rule Audit PASSED!\n{json.dumps(audit, ensure_ascii=False, indent=2)}", flush=True)
 
 
 if __name__ == "__main__":

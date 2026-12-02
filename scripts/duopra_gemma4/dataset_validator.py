@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""11-Rule Deterministic Programmatic Gatekeeper for Duopra & Duplex-Base Datasets on Gemma-4.
+"""12-Rule Deterministic Programmatic Gatekeeper for Duopra & Duplex-Base Datasets on Gemma-4.
 
 Enforces strict rigor (`zero handwaving, zero fabricated schemas, zero split leakage, zero sine poison`):
   Rule 1:  Hard OOD Split Isolation (ZERO `valid` / `test` tools in `train`)
@@ -13,6 +13,7 @@ Enforces strict rigor (`zero handwaving, zero fabricated schemas, zero split lea
   Rule 9:  Turn Closure & Anti-Loop (`0` dangling `<unused4>` without barge/delegate, `0` short-word loops)
   Rule 10: Mock Sine & Dead-Zero Contamination (`0` harmonic sine combs or dead-zero WAVs)
   Rule 11: Temporal Alignment & Dataset Distribution Hygiene (`hesitation`/`barge` bounds + distribution audit)
+  Rule 12: Spoken Trajectory Uniqueness Gate (`<= 5.0%` duplicate rate on non-mock builds)
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ _AUTH_HINT_RE = re.compile(r"(授权|权限|开启|允许|隐私|个人工具)")
 _CLARIFY_HINT_RE = re.compile(r"([?？]|吗|哪|什么|几|请[问说告提给]|需要您|麻烦您|查哪|哪个|哪天|什么时候|单号|编号|型号|账号)")
 _INTERNAL_TOOL_RE = re.compile(r"\b[a-z]{3,}\.[a-z_]{3,}\b")
 _SHORT_LOOP_BC_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对|嗯嗯)+[。！？!?]?$")
+_SPOKEN_SIG_STRIP_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
 
 
 def check_spoken_cleanliness(text: str, *, max_chars: int = 90, field_name: str = "spoken") -> List[str]:
@@ -552,11 +554,68 @@ def _measure_first_0p3s_rms(session: Dict[str, Any], data_root: Optional[Path] =
     return None
 
 
+def extract_session_spoken_signature(session: Dict[str, Any]) -> str:
+    """Extract normalized public spoken trajectory signature; returns '' for idle/listen-only sessions."""
+    if str(session.get("kind") or "") == "idle_and_noise_immunity":
+        return ""
+    parts: List[str] = []
+    for u in session.get("units", []) or []:
+        tgt = str(u.get("target") or "")
+        if tgt.startswith(T_SPEAK):
+            pub = extract_delegate_actions(tgt, strict=False)[0].strip()
+            if pub:
+                parts.append(pub)
+    if not parts:
+        return ""
+    return _SPOKEN_SIG_STRIP_RE.sub("", "".join(parts))
+
+
+def audit_text_uniqueness(sessions: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Rule 12 audit: measure spoken trajectory uniqueness across non-idle sessions."""
+    sig_counts: Counter[str] = Counter()
+    for s in sessions:
+        sig = extract_session_spoken_signature(s)
+        if sig:
+            sig_counts[sig] += 1
+    non_idle_sessions = sum(sig_counts.values())
+    unique_spoken_signatures = len(sig_counts)
+    duplicate_sessions = non_idle_sessions - unique_spoken_signatures
+    duplicate_rate = round(duplicate_sessions / max(1, non_idle_sessions), 4)
+    top_duplicates = [[sig[:48], cnt] for sig, cnt in sig_counts.most_common(5) if cnt > 1]
+    return {
+        "non_idle_sessions": non_idle_sessions,
+        "unique_spoken_signatures": unique_spoken_signatures,
+        "duplicate_sessions": duplicate_sessions,
+        "duplicate_rate": duplicate_rate,
+        "top_duplicates": top_duplicates,
+    }
+
+
+def enforce_uniqueness_gate(
+    sessions: Sequence[Dict[str, Any]],
+    *,
+    max_duplicate_rate: float = 0.05,
+) -> Dict[str, Any]:
+    """Rule 12 gatekeeper: reject builds whose spoken trajectory duplicate rate exceeds max_duplicate_rate."""
+    stats = audit_text_uniqueness(sessions)
+    if (
+        max_duplicate_rate >= 0.0
+        and stats["non_idle_sessions"] > 0
+        and stats["duplicate_rate"] > max_duplicate_rate
+    ):
+        raise ValueError(
+            f"rule12_duplicate_rate_exceeded:{stats['duplicate_rate']:.4f}>{max_duplicate_rate:.4f} "
+            f"(duplicates={stats['duplicate_sessions']}/{stats['non_idle_sessions']})"
+        )
+    return stats
+
+
 def audit_dataset_distribution(
     sessions: Sequence[Dict[str, Any]],
     data_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Rule 11 distribution audit across session timing, silence immunity, barge-in & hesitation."""
+    """Rule 11 & 12 distribution audit across timing, silence immunity, barge-in, hesitation & uniqueness."""
+    uniqueness = audit_text_uniqueness(sessions)
     total = len(sessions)
     if total == 0:
         return {
@@ -568,6 +627,7 @@ def audit_dataset_distribution(
             "barge_in_sessions": 0,
             "hesitation_sessions": 0,
             "kinds": {},
+            "uniqueness": uniqueness,
         }
 
     lead_ok = 0
@@ -615,4 +675,5 @@ def audit_dataset_distribution(
         "barge_in_sessions": barge_cnt,
         "hesitation_sessions": hes_cnt,
         "kinds": dict(kinds.most_common()),
+        "uniqueness": uniqueness,
     }

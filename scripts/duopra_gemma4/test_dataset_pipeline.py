@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import soundfile as sf
@@ -16,7 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from gemma4_duopra import (  # noqa: E402
+from gemma4_duopra import (
     DUOPRA_TOKENS,
     LOOKBACK_SAMPLES,
     SR_16K,
@@ -28,12 +29,33 @@ from gemma4_duopra import (  # noqa: E402
     DuopraCatalog,
     build_duplex_base_system_prompt,
     default_registry_path,
+    resolve_audio_special_ids,
+    resolve_duopra_token_ids,
     run_private_boundary_self_test,
     slice_lookback_windows,
     validate_schema,
 )
-from dataset_validator import validate_materialized_session, validate_tool_script  # noqa: E402
-from materialize_dataset import AcousticBank, MultiSpeakerTTSRenderer, synth_broadband_mock_speech  # noqa: E402
+from build_duplex_base_dataset import (
+    SCALE_TIERS,
+    build_arg_parser as build_duplex_arg_parser,
+    resolve_daily_chat_source,
+    resolve_total_sessions,
+)
+from build_duopra_dataset import build_arg_parser as build_duopra_arg_parser
+from dataset_validator import (
+    audit_text_uniqueness,
+    enforce_uniqueness_gate,
+    extract_session_spoken_signature,
+    validate_materialized_session,
+    validate_tool_script,
+)
+from materialize_dataset import (
+    AcousticBank,
+    MultiSpeakerTTSRenderer,
+    synth_broadband_mock_speech,
+    write_session_audio,
+)
+from train_stage1_protocol_sft import encode_session_for_sft
 
 
 def _legacy_synth_mock_speech_135hz(dur_sec: float = 2.0) -> np.ndarray:
@@ -286,8 +308,94 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         assert ("FAIL_CASE_UTTERANCE", "f5ref:0", "1.00") not in out_tts
         assert rend.failed_renders == 1, rend.failed_renders
         assert seen_nfes[:2] == [32, 16], f"Expected alphanumeric nfe=32 & plain zh nfe=16, got {seen_nfes}"
+        assert any(p.suffix == ".flac" for p in (td_p / "_stub_cache").iterdir())
 
-    print("✅ All 15 adversarial validator & TTS zero-fallback tests PASSED!", flush=True)
+        flac_rel = write_session_audio(td_p, "sub/test_clip.wav", clean_wav, audio_format="flac", sr=SR_16K)
+        assert flac_rel == "sub/test_clip.flac" and (td_p / flac_rel).is_file()
+        pcm_rel = write_session_audio(td_p, "sub/test_pcm.flac", clean_wav, audio_format="pcm16", sr=SR_16K)
+        assert pcm_rel == "sub/test_pcm.wav" and (td_p / pcm_rel).is_file()
+
+    d_open = DUOPRA_TOKENS["delegate_open"]
+    d_close = DUOPRA_TOKENS["delegate_close"]
+    sig_priv = extract_session_spoken_signature({
+        "kind": "direct_speak_while_act",
+        "units": [
+            {"obs": "", "target": f"{t_lis}{u_end}"},
+            {"obs": "", "target": f'{t_spk}好的，马上查！{d_open}{{"op":"call","call_id":"c1","tool":"weather.day","arguments":{{"city":"杭州"}}}}{d_close}{t_chk}{u_end}'},
+            {"obs": "", "target": f"{t_spk}明天晴天二十二度。{t_trn}{u_end}"},
+        ],
+    })
+    assert sig_priv == "好的马上查明天晴天二十二度", sig_priv
+
+    idle_rows = [
+        {
+            "kind": "idle_and_noise_immunity",
+            "units": [{"obs": "", "target": f"{t_lis}{u_end}"} for _ in range(6)],
+        }
+        for _ in range(5)
+    ]
+    assert all(extract_session_spoken_signature(r) == "" for r in idle_rows)
+
+    dup_20_rows = [
+        {
+            "kind": "multi_turn_daily_chat",
+            "units": [
+                {"obs": "", "target": f"{t_lis}{u_end}"},
+                {"obs": "", "target": f"{t_spk}完全一致的重复回复内容。{t_trn}{u_end}"},
+            ],
+        }
+        for _ in range(3)
+    ] + [
+        {
+            "kind": "multi_turn_daily_chat",
+            "units": [
+                {"obs": "", "target": f"{t_lis}{u_end}"},
+                {"obs": "", "target": f"{t_spk}这是第{idx + 1}条独一无二的口语回答。{t_trn}{u_end}"},
+            ],
+        }
+        for idx in range(17)
+    ]
+    u_bad = audit_text_uniqueness(dup_20_rows + idle_rows)
+    assert u_bad["non_idle_sessions"] == 20, u_bad
+    assert u_bad["unique_spoken_signatures"] == 18, u_bad
+    assert u_bad["duplicate_sessions"] == 2, u_bad
+    assert u_bad["duplicate_rate"] == 0.10, u_bad
+    assert u_bad["top_duplicates"] == [["完全一致的重复回复内容", 3]], u_bad
+
+    caught_rule12 = False
+    try:
+        enforce_uniqueness_gate(dup_20_rows + idle_rows, max_duplicate_rate=0.05)
+    except ValueError as e_r12:
+        assert "rule12_duplicate_rate_exceeded" in str(e_r12), e_r12
+        caught_rule12 = True
+    assert caught_rule12, "Expected enforce_uniqueness_gate to reject 10% duplicate rate!"
+
+    pass_20_rows = dup_20_rows[1:] + [
+        {
+            "kind": "multi_turn_daily_chat",
+            "units": [
+                {"obs": "", "target": f"{t_lis}{u_end}"},
+                {"obs": "", "target": f"{t_spk}新增独特口语回复二十号。{t_trn}{u_end}"},
+            ],
+        }
+    ]
+    u_pass = enforce_uniqueness_gate(pass_20_rows + idle_rows, max_duplicate_rate=0.05)
+    assert u_pass["non_idle_sessions"] == 20 and u_pass["duplicate_rate"] == 0.05, u_pass
+
+    assert SCALE_TIERS["prod"] == 60000 and SCALE_TIERS["pilot"] == 3000 and SCALE_TIERS["ci"] == 120, SCALE_TIERS
+    db_def_args = build_duplex_arg_parser().parse_args([])
+    assert resolve_total_sessions(db_def_args) == 60000
+    assert resolve_daily_chat_source(db_def_args) == "hf"
+    assert db_def_args.audio_format == "flac" and db_def_args.max_duplicate_rate == 0.05
+    assert db_def_args.smoothconv_files == 2503 and db_def_args.distill_backend == "auto"
+
+    dp_def_args = build_duopra_arg_parser().parse_args([])
+    assert dp_def_args.train_tool_count == 4200
+    assert dp_def_args.smoothconv_files == 500 and dp_def_args.smoothconv_sessions == 1800
+    assert dp_def_args.cosy_qa_count == 4200 and dp_def_args.daily_chat_count == 3600
+    assert dp_def_args.audio_format == "flac" and dp_def_args.max_duplicate_rate == 0.05
+
+    print("✅ All adversarial validator (Rules 1-12), FLAC & scale-tier tests PASSED!", flush=True)
 
 
 def _verify_gemma4_feature_extractor_alignment(fe, session_row: dict, data_root: Path) -> int:
@@ -318,9 +426,16 @@ def main() -> None:
 
     _run_adversarial_validator_tests(cat)
 
+    from transformers import AutoTokenizer
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 
     fe = Gemma4AudioFeatureExtractor()
+    try:
+        tok = AutoTokenizer.from_pretrained("google/gemma-4-E2B-it", local_files_only=True)
+    except Exception:
+        tok = AutoTokenizer.from_pretrained("google/gemma-4-E2B-it")
+    tids = resolve_duopra_token_ids(tok)
+    boa_id, audio_soft_id, eoa_id = resolve_audio_special_ids(tok, SimpleNamespace())
 
     with tempfile.TemporaryDirectory(prefix="duplex_base_ci_") as tmp_db:
         db_dir = Path(tmp_db) / "duplex_base"
@@ -342,6 +457,8 @@ def main() -> None:
             "real_duplex_smoothconv",
             "idle_and_noise_immunity",
         }
+        assert db_audit["audio_format"] == "flac", db_audit
+        assert "uniqueness" in db_audit and "uniqueness" in db_dist, db_audit
         assert db_dist["sessions"] == 120, db_dist
         assert set(db_dist["kinds"].keys()) == expected_5_buckets, db_dist["kinds"]
         assert db_dist["subsecond_turn_take_share"] > 0.0, db_dist
@@ -354,16 +471,23 @@ def main() -> None:
         db_train_rows = [json.loads(ln) for ln in (db_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(db_train_rows) >= 100
         for row in db_train_rows:
+            assert row["session_wav"].endswith(".flac") and (db_dir / row["session_wav"]).is_file(), row["session_wav"]
             assert "<unused6>" not in row["system_prompt"] and "tools.discover" not in row["system_prompt"]
             for u in row["units"]:
                 assert u["obs"] == "" and "<unused6>" not in u["target"]
             ok_s, errs_s = validate_materialized_session(row, db_dir, check_audio=True, allow_mock_audio=False)
             assert ok_s, f"Stage-0.5 row failed strict allow_mock_audio=False: {errs_s}"
         n_u_db = _verify_gemma4_feature_extractor_alignment(fe, db_train_rows[0], db_dir)
+        sft_db = encode_session_for_sft(
+            db_train_rows[0], db_dir, tok, fe, tids, boa_id, audio_soft_id, eoa_id, include_speak_first=False
+        )
+        assert sft_db is not None
+        assert tuple(sft_db["input_features"].shape) == (n_u_db, 147, 128), sft_db["input_features"].shape
+        assert sft_db["input_ids"].shape == sft_db["labels"].shape == sft_db["kl_mask"].shape
         print(
-            f"✅ Stage-0.5 Duplex-Base E2E PASSED! (sessions={db_dist['sessions']}, "
+            f"✅ Stage-0.5 Duplex-Base E2E PASSED! (sessions={db_dist['sessions']}, format=flac, "
             f"subsec_share={db_dist['subsecond_turn_take_share']}, lead_sil={db_dist['leading_silence_share']}, "
-            f"idle={db_dist['idle_immunity_sessions']}, mel=({n_u_db}, 147, 128))",
+            f"idle={db_dist['idle_immunity_sessions']}, mel=({n_u_db}, 147, 128), sft_tokens={len(sft_db['input_ids'])})",
             flush=True,
         )
 
@@ -385,6 +509,8 @@ def main() -> None:
 
         audit_p = out_dir / "final" / "dataset_audit_report.json"
         audit = json.loads(audit_p.read_text(encoding="utf-8"))
+        assert audit["audio_format"] == "flac", audit
+        assert "uniqueness_train" in audit, audit
         assert audit["ood_leakage_checks"]["train"]["leaks"] == 0
         assert audit["ood_leakage_checks"]["valid_id"]["leaks"] == 0
         assert audit["ood_leakage_checks"]["valid_ood"]["leaks"] == 0
@@ -404,6 +530,7 @@ def main() -> None:
 
         tr_rows = [json.loads(ln) for ln in (out_dir / "final" / "train.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         for s in tr_rows:
+            assert s["session_wav"].endswith(".flac") and (out_dir / "final" / s["session_wav"]).is_file(), s["session_wav"]
             ok_s, errs_s = validate_materialized_session(
                 s, out_dir / "final", cat, forbidden_splits=VALID_SPLITS | TEST_SPLITS, check_audio=True, allow_mock_audio=False
             )
