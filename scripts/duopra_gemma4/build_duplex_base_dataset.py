@@ -80,6 +80,7 @@ from ingest_real_duplex import (
     DEFAULT_BARGEIN_PHRASES,
     MOCK_QA_POOL,
     Gemma4Distiller,
+    _atomic_write_and_mirror_json,
     _atomic_write_json,
     _question_specific_fallback,
     _self_distill_gemma4,
@@ -124,19 +125,12 @@ SCALE_TIERS: Dict[str, int] = {
 }
 
 _CHECKPOINT_MANIFEST_FILES: Tuple[str, ...] = (
-    "smoothconv_sessions.jsonl",
-    "smoothconv_progress.json",
-    "acoustic_bank/bank_index.json",
     "semantic_vad_phrases.json",
-    "ramc_raw_manifest.json",
-    "ramc_barge_cache.json",
-    "ramc_barge_items.jsonl",
-    "daily_chat_raw_trajectories.jsonl",
     "daily_chat_cache.json",
-    "daily_chat_items.jsonl",
-    "real_qa_items.jsonl",
+    "ramc_barge_cache.json",
     "qa_answers_cache.json",
     "barge_followup_cache.json",
+    "daily_chat_raw_trajectories.jsonl",
 )
 
 
@@ -355,6 +349,8 @@ def _distill_barge_followups(
     barge_requests: Sequence[Tuple[str, str, str]],
     distiller: Optional[Gemma4Distiller],
     cache_path: Path,
+    *,
+    mirror_cache_dir: Optional[Path] = None,
 ) -> Dict[str, str]:
     cache: Dict[str, str] = {}
     if cache_path.is_file():
@@ -386,12 +382,18 @@ def _distill_barge_followups(
         )
 
     if todo_prompts:
+        distiller.ensure_initialized()
         print(f"🧠 Self-distilling {len(todo_prompts)} unique barge-in follow-ups via `{distiller.backend}`...", flush=True)
-        raw_outs = distiller.generate_prompts(todo_prompts, max_new_tokens=84, temperature=0.68, top_p=0.90)
-        for idx, (key, b_txt, raw) in enumerate(zip(todo_keys, todo_b_txts, raw_outs)):
-            trunc = truncate_clean_spoken_sentences(raw, max_chars=52)
-            cache[key] = trunc if len(trunc) >= 4 else _question_specific_fallback(b_txt, idx)
-        _atomic_write_json(cache_path, cache, indent=1)
+        ckpt_step = 2048
+        for c0 in range(0, len(todo_prompts), ckpt_step):
+            sub_keys = todo_keys[c0 : c0 + ckpt_step]
+            sub_prompts = todo_prompts[c0 : c0 + ckpt_step]
+            sub_b_txts = todo_b_txts[c0 : c0 + ckpt_step]
+            raw_outs = distiller.generate_prompts(sub_prompts, max_new_tokens=84, temperature=0.68, top_p=0.90)
+            for offset, (key, b_txt, raw) in enumerate(zip(sub_keys, sub_b_txts, raw_outs)):
+                trunc = truncate_clean_spoken_sentences(raw, max_chars=52)
+                cache[key] = trunc if len(trunc) >= 4 else _question_specific_fallback(b_txt, c0 + offset)
+            _atomic_write_and_mirror_json(cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
     return cache
 
 
@@ -1000,6 +1002,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     workers=eff_workers,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1014,6 +1017,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     source_mode=daily_source,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1049,6 +1053,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     workers=eff_workers,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1068,6 +1073,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     audio_format=args.audio_format,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1084,6 +1090,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     audio_format=args.audio_format,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1096,6 +1103,7 @@ def main() -> None:
                     distill_backend=args.distill_backend,
                     distiller=distiller,
                     source_mode=daily_source,
+                    mirror_cache_dir=ckpt_dir,
                     offline_mock=False,
                     seed=args.seed,
                 )
@@ -1181,7 +1189,12 @@ def main() -> None:
                     b_txt = uniq_bi[k % len(uniq_bi)]
                     barge_reqs.append((q_orig, ans_int, b_txt))
 
-                bf_cache = _distill_barge_followups(barge_reqs, distiller, work_0b_dir / "barge_followup_cache.json")
+                bf_cache = _distill_barge_followups(
+                    barge_reqs,
+                    distiller,
+                    work_0b_dir / "barge_followup_cache.json",
+                    mirror_cache_dir=ckpt_dir,
+                )
                 for k, (q_orig, _, b_txt) in enumerate(barge_reqs):
                     f_ans = bf_cache.get(f"{q_orig}||{b_txt}") or _question_specific_fallback(b_txt, k)
                     barge_tts_plan.append((b_txt, f_ans))
@@ -1327,14 +1340,19 @@ def main() -> None:
                 n_sc, local_clips, pilot_sc_ans_map, bank, out_dir, rng, audio_format=args.audio_format
             )
         else:
+            target_ext = ".flac" if args.audio_format == "flac" else ".wav"
             for s in sc_unique_raw[:n_sc]:
                 src_wav = work_0b_dir / s["session_wav"]
                 if not src_wav.is_file():
                     continue
-                w_arr, sr = sf.read(str(src_wav), dtype="float32")
-                dst_rel = write_session_audio(
-                    out_dir, f"audio_smoothconv/{src_wav.stem}", w_arr, audio_format=args.audio_format, sr=sr
-                )
+                if src_wav.suffix.lower() == target_ext:
+                    dst_rel = f"audio_smoothconv/{src_wav.name}"
+                    _atomic_copy_file(src_wav, out_dir / dst_rel)
+                else:
+                    w_arr, sr = sf.read(str(src_wav), dtype="float32")
+                    dst_rel = write_session_audio(
+                        out_dir, f"audio_smoothconv/{src_wav.stem}", w_arr, audio_format=args.audio_format, sr=sr
+                    )
                 s_copy = copy.deepcopy(s)
                 s_copy["session_wav"] = dst_rel
                 s_copy["system_prompt"] = build_duplex_base_system_prompt(session_date="2026-11-30")

@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
@@ -38,7 +39,10 @@ from gemma4_duopra import (
     validate_schema,
 )
 from build_duplex_base_dataset import (
+    _CHECKPOINT_MANIFEST_FILES,
     SCALE_TIERS,
+    _distill_barge_followups,
+    _restore_checkpoint_manifests,
     build_arg_parser as build_duplex_arg_parser,
     resolve_daily_chat_source,
     resolve_total_sessions,
@@ -53,8 +57,11 @@ from dataset_validator import (
 )
 from ingest_real_duplex import (
     Gemma4Distiller,
+    _distill_multi_turn_gemma4,
+    _load_local_or_hub_gemma4,
     _slice_ramc_conversation_worker,
     ingest_magicdata_ramc,
+    ingest_smoothconv,
     resolve_distill_batch_size,
     synth_broadband_speech_proxy,
 )
@@ -468,8 +475,245 @@ def _run_ramc_and_distiller_tests() -> None:
     flat_lens = [x for batch in seen_batch_lengths for x in batch]
     assert flat_lens == sorted(flat_lens), f"Expected ascending length-sorted batches, got {seen_batch_lengths}"
 
+    oom_attempted_bs: list[int] = []
+
+    class _OomStubModel:
+        def generate(self, input_ids, **kwargs):
+            bs = int(input_ids.shape[0])
+            oom_attempted_bs.append(bs)
+            if bs > 2:
+                raise RuntimeError("CUDA out of memory")
+            out_rows = []
+            for row in input_ids:
+                txt = "".join(chr(int(x)) for x in row.tolist() if int(x) >= 32)
+                tag = txt.split("::")[0]
+                reply = f"R:{tag}"
+                out_rows.append(row.tolist() + [ord(c) for c in reply] + [0] * max(0, 12 - len(reply)))
+            max_w = max(len(r) for r in out_rows)
+            return torch.tensor([r + [0] * (max_w - len(r)) for r in out_rows], dtype=torch.long)
+
+    oom_dist = Gemma4Distiller("stub-gemma4", backend="hf", batch_size=4)
+    oom_dist._tok = _StubTokenizer()
+    oom_dist._hf_model = _OomStubModel()
+    oom_dist._device = "cpu"
+    oom_dist._initialized = True
+
+    oom_prompts = [
+        "P0::" + "长提示文本用来触发不同长度排序验证" * 3,
+        "P1::短句",
+        "P2::中等长度的日常语音测试输入内容",
+        "P3::你好呀",
+        "P4::" + "超长多轮对话上下文用来验证动态减半批大小" * 4,
+        "P5::稍微长一点的提问测试句",
+    ]
+    oom_outs = oom_dist.generate_prompts(oom_prompts, max_new_tokens=16, temperature=0.0)
+    assert oom_outs == ["R:P0", "R:P1", "R:P2", "R:P3", "R:P4", "R:P5"], oom_outs
+    assert oom_dist.batch_size <= 2, oom_dist.batch_size
+    assert oom_attempted_bs == [4, 2, 2, 2], oom_attempted_bs
+
+    class _AlwaysOomModel:
+        def generate(self, input_ids, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+    single_oom_dist = Gemma4Distiller("stub-gemma4", backend="hf", batch_size=1)
+    single_oom_dist._tok = _StubTokenizer()
+    single_oom_dist._hf_model = _AlwaysOomModel()
+    single_oom_dist._device = "cpu"
+    single_oom_dist._initialized = True
+    caught_single_oom = False
+    try:
+        single_oom_dist.generate_prompts(["P0::单条也内存不足"], max_new_tokens=8, temperature=0.0)
+    except RuntimeError as exc_oom:
+        assert "out of memory" in str(exc_oom).lower(), exc_oom
+        caught_single_oom = True
+    assert caught_single_oom, "Expected single-item OOM to re-raise RuntimeError"
+
+    class _DummyLoadedTok:
+        padding_side = "right"
+        truncation_side = "right"
+        pad_token_id = None
+        eos_token_id = 1
+
+    class _DummyLoadedModel:
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+        def requires_grad_(self, _flag):
+            return self
+
+    with (
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyLoadedTok()),
+        patch(
+            "transformers.models.gemma4.modeling_gemma4.Gemma4ForConditionalGeneration.from_pretrained",
+            return_value=_DummyLoadedModel(),
+        ),
+    ):
+        loaded_tok, _, _ = _load_local_or_hub_gemma4("stub-gemma4")
+        assert loaded_tok.padding_side == "left", loaded_tok.padding_side
+        assert loaded_tok.truncation_side == "left", loaded_tok.truncation_side
+
+    assert "smoothconv_progress.json" not in _CHECKPOINT_MANIFEST_FILES
+    assert "ramc_raw_manifest.json" not in _CHECKPOINT_MANIFEST_FILES
+    assert "smoothconv_sessions.jsonl" not in _CHECKPOINT_MANIFEST_FILES
+    assert "acoustic_bank/bank_index.json" not in _CHECKPOINT_MANIFEST_FILES
+    for req_cache in (
+        "daily_chat_cache.json",
+        "ramc_barge_cache.json",
+        "qa_answers_cache.json",
+        "barge_followup_cache.json",
+    ):
+        assert req_cache in _CHECKPOINT_MANIFEST_FILES, req_cache
+
     with tempfile.TemporaryDirectory(prefix="ramc_zero_tts_") as td:
         td_p = Path(td)
+        ckpt_dir = td_p / "drive_ckpt"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        (ckpt_dir / "daily_chat_cache.json").write_text(
+            json.dumps({"缓存问题": ["缓存回答"]}, ensure_ascii=False), encoding="utf-8"
+        )
+        (ckpt_dir / "smoothconv_progress.json").write_text(
+            json.dumps({"done": True, "max_files": 180, "completed_files": ["edu_10h_2ch/a.json"]}),
+            encoding="utf-8",
+        )
+        (ckpt_dir / "ramc_raw_manifest.json").write_text(
+            json.dumps({"daily_raw": [], "barge_raw": []}), encoding="utf-8"
+        )
+        fresh_work = td_p / "fresh_vm_work"
+        fresh_work.mkdir(parents=True, exist_ok=True)
+        restored_n = _restore_checkpoint_manifests(ckpt_dir, fresh_work)
+        assert restored_n == 1, restored_n
+        assert (fresh_work / "daily_chat_cache.json").is_file()
+        assert not (fresh_work / "smoothconv_progress.json").exists()
+        assert not (fresh_work / "ramc_raw_manifest.json").exists()
+
+        stale_sc_work = td_p / "stale_sc_work"
+        (stale_sc_work / "acoustic_bank").mkdir(parents=True, exist_ok=True)
+        (stale_sc_work / "smoothconv_progress.json").write_text(
+            json.dumps({"done": True, "max_files": 180, "completed_files": ["edu_10h_2ch/a.json"]}),
+            encoding="utf-8",
+        )
+        (stale_sc_work / "smoothconv_sessions.jsonl").write_text(
+            json.dumps({"id": "smoothconv_000000", "source": "smoothconv:edu_10h_2ch/a.json", "session_wav": "audio_smoothconv/sc_000000.flac"}) + "\n",
+            encoding="utf-8",
+        )
+        (stale_sc_work / "acoustic_bank" / "bank_index.json").write_text(
+            json.dumps({"backchannels": [], "noises": ["acoustic_bank/noises/noise_0000.wav"], "speaker_refs": []}),
+            encoding="utf-8",
+        )
+
+        sc_fix_dir = td_p / "sc_fixture"
+        sc_fix_dir.mkdir(parents=True, exist_ok=True)
+        sc_ch0 = synth_broadband_speech_proxy("sc_fix_ch0", 16.0, target_rms=0.08)
+        sc_ch1 = synth_broadband_speech_proxy("sc_fix_ch1", 16.0, target_rms=0.08)
+        sc_stereo = np.stack([sc_ch0, sc_ch1], axis=-1).astype(np.float32)
+        sc_fix_wav = sc_fix_dir / "a.wav"
+        sc_fix_json = sc_fix_dir / "a.json"
+        sf.write(str(sc_fix_wav), sc_stereo, SR_16K, format="WAV", subtype="PCM_16")
+        sc_fix_json.write_text(
+            json.dumps(
+                {
+                    "instances": [
+                        {"channelIndex": 0, "start": 0.5, "end": 2.5, "text": "老师这道题第一步怎么做呀", "attributes": {"turn": "complete", "speaker": "u0"}},
+                        {"channelIndex": 1, "start": 3.0, "end": 6.5, "text": "先把已知条件整理出来再代入公式算一下就好啦", "attributes": {"turn": "complete", "speaker": "a0"}},
+                        {"channelIndex": 0, "start": 7.0, "end": 7.5, "text": "嗯嗯", "attributes": {"turn": "backchannel", "speaker": "u0"}},
+                        {"channelIndex": 0, "start": 8.0, "end": 9.5, "text": "<噪声>", "attributes": {"turn": "noise", "speaker": "u0"}},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        downloaded_sc_files: list[str] = []
+
+        class _StubHfApi:
+            def list_repo_files(self, repo_id, repo_type="dataset"):
+                return [
+                    "edu_10h_2ch/a.json",
+                    "edu_10h_2ch/a.wav",
+                    "edu_10h_2ch/b.json",
+                    "edu_10h_2ch/b.wav",
+                ]
+
+        def _stub_hf_download(repo_id, filename, repo_type="dataset"):
+            downloaded_sc_files.append(filename)
+            if filename == "edu_10h_2ch/a.json":
+                return str(sc_fix_json)
+            if filename == "edu_10h_2ch/a.wav":
+                return str(sc_fix_wav)
+            raise ConnectionError("simulated transient network failure")
+
+        with (
+            patch("huggingface_hub.HfApi", return_value=_StubHfApi()),
+            patch("huggingface_hub.hf_hub_download", side_effect=_stub_hf_download),
+        ):
+            sc_rep = ingest_smoothconv(
+                stale_sc_work,
+                max_files=2,
+                max_sessions=2,
+                offline_mock=False,
+                download_workers=1,
+                seed=42,
+            )
+        assert sc_rep["mode"] == "real_hf", sc_rep
+        assert "edu_10h_2ch/a.json" in downloaded_sc_files, downloaded_sc_files
+        assert sc_rep["smoothconv_sessions"] >= 1, sc_rep
+        sc_prog = json.loads((stale_sc_work / "smoothconv_progress.json").read_text(encoding="utf-8"))
+        assert "edu_10h_2ch/a.json" in sc_prog["completed_files"], sc_prog
+        assert "edu_10h_2ch/b.json" not in sc_prog["completed_files"], sc_prog
+        assert sc_prog["done"] is False, sc_prog
+
+        mirror_dir = td_p / "mirror_ckpt"
+        local_distill_dir = td_p / "local_distill"
+        local_distill_dir.mkdir(parents=True, exist_ok=True)
+        fallback_init_calls: list[str] = []
+
+        class _FallbackStubDistiller(Gemma4Distiller):
+            def ensure_initialized(self) -> None:
+                fallback_init_calls.append(self.backend)
+                self.backend = "hf"
+                self._initialized = True
+
+            def generate_prompts(self, prompts, *, max_new_tokens=92, temperature=0.68, top_p=0.90):
+                return [f"好的没问题，这是第{i + 1}条清晰自然的口语回复。" for i in range(len(prompts))]
+
+        fb_dist = _FallbackStubDistiller("stub-gemma4", backend="vllm", batch_size=2)
+        sample_trajs = [
+            {
+                "category": "magicdata_ramc_daily",
+                "turns": [
+                    {"user": "今晚吃什么比较清爽呀？", "assistant": "喝碗番茄蛋汤挺清爽。"},
+                    {"user": "听着不错再配个拍黄瓜吧。", "assistant": "配拍黄瓜刚好解腻。"},
+                ],
+            }
+        ]
+        distilled_items = _distill_multi_turn_gemma4(
+            sample_trajs,
+            base_model="stub-gemma4",
+            cache_path=local_distill_dir / "daily_chat_cache.json",
+            distiller=fb_dist,
+            mirror_cache_dir=mirror_dir,
+        )
+        assert fallback_init_calls == ["vllm"] and fb_dist.backend == "hf"
+        assert len(distilled_items) == 1
+        assert (mirror_dir / "daily_chat_cache.json").is_file()
+        assert json.loads((mirror_dir / "daily_chat_cache.json").read_text(encoding="utf-8")) == json.loads(
+            (local_distill_dir / "daily_chat_cache.json").read_text(encoding="utf-8")
+        )
+
+        bf_cache = _distill_barge_followups(
+            [("煮鸡蛋怎么剥壳", "冷水下锅煮八分钟", "等一下先告诉我炒菜怎么控油")],
+            fb_dist,
+            local_distill_dir / "barge_followup_cache.json",
+            mirror_cache_dir=mirror_dir,
+        )
+        assert "煮鸡蛋怎么剥壳||等一下先告诉我炒菜怎么控油" in bf_cache
+        assert (mirror_dir / "barge_followup_cache.json").is_file()
+        assert json.loads((mirror_dir / "barge_followup_cache.json").read_text(encoding="utf-8")) == bf_cache
+
         work_0b = td_p / "work_0b"
         out_dir = td_p / "out"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -486,6 +730,8 @@ def _run_ramc_and_distiller_tests() -> None:
         assert rep1["ramc_barge_items"] == 8, rep1
         assert rep1["daily_hesitation_sessions"] >= 1, rep1
         assert not rep1["resumed_raw"], rep1
+        mf1 = json.loads((work_0b / "ramc_raw_manifest.json").read_text(encoding="utf-8"))
+        assert mf1["target_daily"] == 12 and mf1["target_barge"] == 8 and mf1["exhausted"] is False, mf1
 
         daily_items = [
             json.loads(ln)
@@ -557,6 +803,42 @@ def _run_ramc_and_distiller_tests() -> None:
             ok_s, errs_s = validate_materialized_session(row, out_dir, check_audio=True, allow_mock_audio=False)
             assert ok_s, f"RAMC real-audio daily session failed strict validation: {errs_s}"
 
+        rep3 = ingest_magicdata_ramc(
+            work_0b,
+            max_daily_sessions=20,
+            max_barge_items=8,
+            audio_format="flac",
+            offline_mock=True,
+            seed=42,
+        )
+        assert rep3["resumed_raw"] is False, rep3
+        assert rep3["daily_chat_sessions"] == 20, rep3
+
+        rep4 = ingest_magicdata_ramc(
+            work_0b,
+            max_daily_sessions=20,
+            max_barge_items=8,
+            audio_format="flac",
+            offline_mock=True,
+            seed=42,
+        )
+        assert rep4["resumed_raw"] is True, rep4
+        assert rep4["daily_chat_sessions"] == 20, rep4
+
+        mf4 = json.loads((work_0b / "ramc_raw_manifest.json").read_text(encoding="utf-8"))
+        mf4["exhausted"] = True
+        (work_0b / "ramc_raw_manifest.json").write_text(json.dumps(mf4, ensure_ascii=False), encoding="utf-8")
+        rep5 = ingest_magicdata_ramc(
+            work_0b,
+            max_daily_sessions=30,
+            max_barge_items=8,
+            splits=("train", "dev"),
+            audio_format="flac",
+            offline_mock=True,
+            seed=42,
+        )
+        assert rep5["resumed_raw"] is True and rep5["daily_chat_sessions"] == 20, rep5
+
         synth_dir = td_p / "ramc_parser_test"
         synth_dir.mkdir(parents=True, exist_ok=True)
         total_s = 30
@@ -616,7 +898,38 @@ def _run_ramc_and_distiller_tests() -> None:
         assert len(parsed_res["backchannels"]) == 1 and parsed_res["backchannels"][0]["text"] == "嗯嗯对"
         assert len(parsed_res["noises"]) == 1
 
-    print("✅ RAMC ingestion, zero-TTS parallel daily-chat, and Gemma4Distiller length-sorting tests PASSED!", flush=True)
+        ov_dir = td_p / "ramc_overlap_exact_test"
+        ov_dir.mkdir(parents=True, exist_ok=True)
+        ov_wav = np.random.RandomState(11).randn(26 * SR_16K).astype(np.float32) * 0.008
+
+        def _place_ov(st_s: float, en_s: float, tag: str) -> None:
+            seg = synth_broadband_speech_proxy(tag, en_s - st_s, target_rms=0.085)
+            s0 = int(round(st_s * SR_16K))
+            s1 = min(len(ov_wav), s0 + len(seg))
+            ov_wav[s0:s1] = seg[: s1 - s0]
+
+        _place_ov(2.0, 22.0, "long_span")
+        _place_ov(3.0, 4.0, "short_gap")
+        _place_ov(20.5, 21.5, "escaped_ov")
+        _place_ov(23.0, 24.5, "clean_after")
+
+        ov_txt_p = ov_dir / "CTS-CN-F2F-OVERLAP.txt"
+        ov_wav_p = ov_dir / "CTS-CN-F2F-OVERLAP.wav"
+        sf.write(str(ov_wav_p), ov_wav, SR_16K, format="WAV", subtype="PCM_16")
+        ov_txt_lines = [
+            "[2.000,22.000]\tG00000580\t男,普通话\t这是一段很长的发言用来覆盖后面二十秒左右区间",
+            "[3.000,4.000]\tG00000580\t男,普通话\t短插句内容",
+            "[20.500,21.500]\tG00000581\t女,普通话\t测试重叠逃逸应该过滤",
+            "[23.000,24.500]\tG00000581\t女,普通话\t这条无重叠测试应该保留",
+        ]
+        ov_txt_p.write_text("\n".join(ov_txt_lines) + "\n", encoding="utf-8")
+        parsed_ov = _slice_ramc_conversation_worker(
+            ("ov_conv", str(ov_txt_p), str(ov_wav_p), str(ov_dir), "flac", 3, 2, 10, False, 42)
+        )
+        assert not any("重叠逃逸" in b["question"] for b in parsed_ov["barge"]), parsed_ov["barge"]
+        assert any("无重叠测试应该保留" in b["question"] for b in parsed_ov["barge"]), parsed_ov["barge"]
+
+    print("✅ RAMC ingestion, checkpoint/resume safety, overlap exactness & OOM-halving distiller tests PASSED!", flush=True)
 
 
 def _verify_gemma4_feature_extractor_alignment(fe, session_row: dict, data_root: Path) -> int:

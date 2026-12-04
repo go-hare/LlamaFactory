@@ -22,7 +22,7 @@ Ingests verified open-source HuggingFace Chinese full-duplex & spoken corpora pl
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import gc
 import hashlib
 import importlib.util
@@ -36,7 +36,7 @@ import shutil
 import sys
 import tarfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -99,6 +99,21 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _atomic_write_json(path: Path, obj: Any, *, indent: int = 2) -> None:
     _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=indent))
+
+
+def _atomic_write_and_mirror_json(
+    path: Path,
+    data: Any,
+    *,
+    mirror_dir: Optional[Path] = None,
+    indent: Optional[int] = None,
+) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=indent)
+    _atomic_write_text(path, payload)
+    if mirror_dir is not None:
+        mirror_path = mirror_dir / path.name
+        if mirror_path.resolve() != path.resolve():
+            _atomic_write_text(mirror_path, payload)
 
 
 def _atomic_write_jsonl(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
@@ -789,11 +804,19 @@ def _load_local_or_hub_gemma4(base_model: str):
         tok = AutoTokenizer.from_pretrained(base_model)
         model = Gemma4ForConditionalGeneration.from_pretrained(base_model, dtype=dtype)
     tok.padding_side = "left"
+    tok.truncation_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
     model = model.to(device).eval()
     model.requires_grad_(False)
     return tok, model, device
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return "out of memory" in str(exc).lower()
 
 
 def resolve_distill_batch_size(batch_size: int) -> int:
@@ -840,7 +863,7 @@ class Gemma4Distiller:
         self._device: str = "cpu"
         self._initialized: bool = False
 
-    def _ensure_initialized(self) -> None:
+    def ensure_initialized(self) -> None:
         if self._initialized:
             return
         if torch.cuda.is_available():
@@ -885,7 +908,7 @@ class Gemma4Distiller:
     ) -> List[str]:
         if not prompts:
             return []
-        self._ensure_initialized()
+        self.ensure_initialized()
         if self.backend == "vllm":
             from vllm import SamplingParams
 
@@ -924,31 +947,66 @@ class Gemma4Distiller:
         done = 0
         batches_since_log = 0
         prompts_since_log = 0
-        for b_start in range(0, n_total, self.batch_size):
-            batch_orig_idxs = sorted_indices[b_start : b_start + self.batch_size]
-            sub = [prompts[idx] for idx in batch_orig_idxs]
-            enc = tok(sub, return_tensors="pt", padding=True, truncation=True, max_length=768)
-            if hasattr(enc, "to"):
-                enc = enc.to(device)
-            with torch.inference_mode():
-                gen = model.generate(
-                    **enc,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=temperature > 0.0,
-                    temperature=max(1e-4, temperature),
-                    top_p=top_p,
-                    eos_token_id=eos_ids,
+
+        def _run_hf_batch(sub_idxs: List[int]) -> None:
+            cur_limit = max(1, self.batch_size)
+            if len(sub_idxs) > cur_limit:
+                for s0 in range(0, len(sub_idxs), cur_limit):
+                    _run_hf_batch(sub_idxs[s0 : s0 + cur_limit])
+                return
+            sub = [prompts[idx] for idx in sub_idxs]
+            enc: Any = None
+            gen: Any = None
+            oom_hit = False
+            try:
+                enc = tok(sub, return_tensors="pt", padding=True, truncation=True, max_length=768)
+                if hasattr(enc, "to"):
+                    enc = enc.to(device)
+                with torch.inference_mode():
+                    gen = model.generate(
+                        **enc,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=temperature > 0.0,
+                        temperature=max(1e-4, temperature),
+                        top_p=top_p,
+                        eos_token_id=eos_ids,
+                    )
+                in_l = enc["input_ids"].shape[1]
+                for orig_idx, seq in zip(sub_idxs, gen):
+                    raw = (
+                        tok.decode(seq[in_l:], skip_special_tokens=False)
+                        .replace(pad_str, "")
+                        .replace("<bos>", "")
+                        .replace("<turn|>", "")
+                    )
+                    raw = re.sub(r"<\|channel>.*?<channel\|>", "", raw, flags=re.S)
+                    results[orig_idx] = raw.strip()
+            except Exception as exc:
+                if not _is_cuda_oom(exc) or len(sub_idxs) <= 1:
+                    raise
+                oom_hit = True
+            finally:
+                del enc, gen
+            if oom_hit:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                mid = len(sub_idxs) // 2
+                self.batch_size = max(1, min(self.batch_size, mid))
+                print(
+                    f"⚠️ Gemma4Distiller OOM on batch={len(sub_idxs)}; "
+                    f"halving to batch_size={self.batch_size} and retrying.",
+                    flush=True,
                 )
-            in_l = enc["input_ids"].shape[1]
-            for orig_idx, seq in zip(batch_orig_idxs, gen):
-                raw = (
-                    tok.decode(seq[in_l:], skip_special_tokens=False)
-                    .replace(pad_str, "")
-                    .replace("<bos>", "")
-                    .replace("<turn|>", "")
-                )
-                raw = re.sub(r"<\|channel>.*?<channel\|>", "", raw, flags=re.S)
-                results[orig_idx] = raw.strip()
+                _run_hf_batch(sub_idxs[:mid])
+                _run_hf_batch(sub_idxs[mid:])
+
+        b_start = 0
+        while b_start < n_total:
+            cur_bs = max(1, self.batch_size)
+            batch_orig_idxs = sorted_indices[b_start : b_start + cur_bs]
+            b_start += len(batch_orig_idxs)
+            _run_hf_batch(batch_orig_idxs)
             done += len(batch_orig_idxs)
             batches_since_log += 1
             prompts_since_log += len(batch_orig_idxs)
@@ -1107,16 +1165,7 @@ def ingest_smoothconv(
             "speaker_refs": len(ref_index),
         }
 
-    completed_files: set[str] = set()
-    progress_meta: Dict[str, Any] = {}
-    if progress_path.is_file():
-        try:
-            progress_meta = json.loads(progress_path.read_text(encoding="utf-8"))
-            completed_files = set(str(x) for x in progress_meta.get("completed_files", []))
-        except Exception:
-            progress_meta = {}
-            completed_files = set()
-
+    session_completed_files: set[str] = set()
     if sessions_path.is_file():
         try:
             for ln in sessions_path.read_text(encoding="utf-8").splitlines():
@@ -1128,9 +1177,10 @@ def ingest_smoothconv(
                     sessions.append(row)
                     src = str(row.get("source") or "")
                     if src.startswith("smoothconv:"):
-                        completed_files.add(src[len("smoothconv:") :])
+                        session_completed_files.add(src[len("smoothconv:") :])
         except Exception:
             sessions = []
+            session_completed_files = set()
 
     if bank_meta_path.is_file():
         try:
@@ -1148,6 +1198,26 @@ def ingest_smoothconv(
             bc_index, noise_index, ref_index = [], [], []
 
     has_bank_files = bool(bc_index or noise_index or ref_index)
+    completed_files: set[str] = set()
+    progress_meta: Dict[str, Any] = {}
+    if progress_path.is_file():
+        if sessions or has_bank_files:
+            try:
+                progress_meta = json.loads(progress_path.read_text(encoding="utf-8"))
+                completed_files = set(str(x) for x in progress_meta.get("completed_files", []))
+            except Exception:
+                progress_meta = {}
+                completed_files = set()
+        else:
+            print(
+                "⚠️ Ignoring stale smoothconv_progress.json because no local SmoothConv audio exists on disk.",
+                flush=True,
+            )
+    if sessions or has_bank_files:
+        completed_files.update(session_completed_files)
+    else:
+        completed_files = set()
+        progress_meta = {}
     if (
         sessions_path.is_file()
         and bank_meta_path.is_file()
@@ -1239,6 +1309,7 @@ def ingest_smoothconv(
         )
 
     batch_sz = 32
+    had_download_error = False
     with ThreadPoolExecutor(max_workers=n_dl_workers) as dl_pool:
         for b0 in range(0, len(pending), batch_sz):
             if _targets_met():
@@ -1252,7 +1323,7 @@ def ingest_smoothconv(
                     break
                 if dl_err is not None or not j_local or not w_local:
                     print(f"   ⚠️ Skipping {json_repo_p}: {dl_err}", flush=True)
-                    completed_files.add(json_repo_p)
+                    had_download_error = True
                     continue
                 try:
                     meta = json.loads(Path(j_local).read_text(encoding="utf-8"))
@@ -1421,7 +1492,7 @@ def ingest_smoothconv(
                 flush=True,
             )
 
-    _flush_smoothconv_state(done_flag=True)
+    _flush_smoothconv_state(done_flag=_targets_met() or (not had_download_error))
     return {
         "mode": "real_hf",
         "files_processed": len(completed_files),
@@ -1521,8 +1592,9 @@ def _self_distill_gemma4(
     )
     sys_p = "你是聪明温暖的全双工语音助手，请用1到2句简短自然的中文日常口语直接回答，不超过52字，严禁Markdown符号、星号和编号。"
     prompts = [f"<|turn>system\n{sys_p}<turn|>\n<|turn>user\n{q}<turn|>\n<|turn>model\n" for q in uniq_qs]
-    print(f"🧠 Self-distilling {len(uniq_qs)} QA replies from untouched {base_model} via `{dist.backend}`...", flush=True)
     try:
+        dist.ensure_initialized()
+        print(f"🧠 Self-distilling {len(uniq_qs)} QA replies from untouched {base_model} via `{dist.backend}`...", flush=True)
         raw_outs = dist.generate_prompts(prompts, max_new_tokens=96, temperature=0.65, top_p=0.90)
     finally:
         if own_distiller:
@@ -1592,6 +1664,7 @@ def ingest_real_spoken_qa(
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
     audio_format: str = "flac",
+    mirror_cache_dir: Optional[Path] = None,
     offline_mock: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -1760,7 +1833,7 @@ def ingest_real_spoken_qa(
                 if it["question"] not in cache:
                     ans_d = it.get("dataset_answer") or _question_specific_fallback(it["question"], idx)
                     cache[it["question"]] = {"answer": ans_d, "source": "dataset"}
-            _atomic_write_json(ans_cache_path, cache, indent=1)
+            _atomic_write_and_mirror_json(ans_cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
         elif answer_mode == "self_distill":
             own_dist = distiller is None
             dist_use = (
@@ -1782,7 +1855,7 @@ def ingest_real_spoken_qa(
                     )
                     for q, a in sd.items():
                         cache[q] = {"answer": a, "source": "gemma4_self_distill"}
-                    _atomic_write_json(ans_cache_path, cache, indent=1)
+                    _atomic_write_and_mirror_json(ans_cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
             finally:
                 if own_dist:
                     dist_use.close()
@@ -1801,14 +1874,14 @@ def ingest_real_spoken_qa(
                 )
                 for q, a in sd.items():
                     cache[q] = {"answer": a, "source": "gemma4_self_distill"}
-                _atomic_write_json(ans_cache_path, cache, indent=1)
+                _atomic_write_and_mirror_json(ans_cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
             if tc_qs:
                 if distiller is not None:
                     distiller.close()
                 tc = _polish_with_local_teacher(tc_qs, teacher_model)
                 for q, a in tc.items():
                     cache[q] = {"answer": a, "source": f"teacher:{teacher_model}"}
-                _atomic_write_json(ans_cache_path, cache, indent=1)
+                _atomic_write_and_mirror_json(ans_cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
 
     for idx, it in enumerate(items):
         fb_default = it["dataset_answer"] or _question_specific_fallback(it["question"], idx)
@@ -2190,6 +2263,7 @@ def _distill_multi_turn_gemma4(
     *,
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
+    mirror_cache_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     cache: Dict[str, List[str]] = {}
     if cache_path is not None and cache_path.is_file():
@@ -2213,12 +2287,13 @@ def _distill_multi_turn_gemma4(
             "你是温暖自然的全双工中文语音伙伴。请根据上下文用1到2句简短地道口语回应用户，"
             "每次不超过48字，严禁Markdown符号、星号、分点列表或生硬套话。"
         )
-        step_chunk = 2048 if dist.backend == "vllm" else max(1024, dist.batch_size * 16)
-        print(
-            f"🧠 Multi-turn in-context self-distilling {len(todo_indices)} daily chats via `{dist.backend}` ({base_model})...",
-            flush=True,
-        )
         try:
+            dist.ensure_initialized()
+            step_chunk = 2048 if dist.backend == "vllm" else max(1024, dist.batch_size * 16)
+            print(
+                f"🧠 Multi-turn in-context self-distilling {len(todo_indices)} daily chats via `{dist.backend}` ({base_model})...",
+                flush=True,
+            )
             for bi in range(0, len(todo_indices), step_chunk):
                 batch_idxs = todo_indices[bi : bi + step_chunk]
                 max_turns = max(len(trajectories[idx]["turns"]) for idx in batch_idxs)
@@ -2262,7 +2337,7 @@ def _distill_multi_turn_gemma4(
                 for idx in batch_idxs:
                     cache[_traj_key(trajectories[idx])] = gen_replies[idx]
                 if cache_path is not None:
-                    _atomic_write_json(cache_path, cache, indent=1)
+                    _atomic_write_and_mirror_json(cache_path, cache, mirror_dir=mirror_cache_dir, indent=1)
         finally:
             if own_distiller:
                 dist.close()
@@ -2390,17 +2465,22 @@ def _slice_ramc_conversation_worker(
                 sf.write(str(np_out), np.clip(clip, -0.95, 0.95).astype(np.float32), SR_16K)
                 noise_out.append(str(np_out.relative_to(out_dir)))
 
+        prefix_max_end: List[float] = []
+        cur_max_end = -math.inf
+        for _, en_s, _, _, _ in speech_segs:
+            if en_s > cur_max_end:
+                cur_max_end = en_s
+            prefix_max_end.append(cur_max_end)
+
         non_overlap: List[Tuple[float, float, str, str]] = []
         for idx_s, (st, en, spk, clean, is_clean) in enumerate(speech_segs):
             if not is_clean:
                 continue
             overlapped = False
             for j in range(idx_s - 1, -1, -1):
+                if prefix_max_end[j] <= st:
+                    break
                 st2, en2, spk2, _, _ = speech_segs[j]
-                if en2 <= st:
-                    if st - en2 > 15.0:
-                        break
-                    continue
                 if spk2 != spk and st2 < en and en2 > st:
                     overlapped = True
                     break
@@ -2668,6 +2748,7 @@ def ingest_magicdata_ramc(
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
     workers: int = 8,
+    mirror_cache_dir: Optional[Path] = None,
     offline_mock: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -2721,8 +2802,13 @@ def ingest_magicdata_ramc(
                 it for it in mf.get("barge_raw", [])
                 if it.get("wav_path") and (out_dir / str(it["wav_path"])).is_file()
             ]
-            min_resume = min(max_daily_sessions, 1) if offline_mock else min(max_daily_sessions, 1000)
-            if len(cand_daily) >= min_resume:
+            req_daily = (max_daily_sessions if max_daily_sessions <= 300 else 120) if offline_mock else max_daily_sessions
+            req_barge = (max_barge_items if max_barge_items <= 300 else 60) if offline_mock else max_barge_items
+            manifest_splits = set(mf.get("splits") or ())
+            if (
+                (len(cand_daily) >= req_daily and len(cand_barge) >= req_barge)
+                or (bool(mf.get("exhausted")) and set(splits).issubset(manifest_splits) and len(cand_daily) > 0)
+            ):
                 daily_raw = cand_daily[:max_daily_sessions]
                 barge_raw = cand_barge[:max_barge_items]
                 resumed_raw = True
@@ -2804,6 +2890,9 @@ def ingest_magicdata_ramc(
                 "daily_raw": daily_raw,
                 "barge_raw": barge_raw,
                 "splits": list(splits),
+                "target_daily": int(max_daily_sessions),
+                "target_barge": int(max_barge_items),
+                "exhausted": False,
                 "ramc_backchannels": len(ramc_bcs),
                 "ramc_noises": len(ramc_noises),
             },
@@ -2850,8 +2939,10 @@ def ingest_magicdata_ramc(
                 if len(ramc_noises) < 160:
                     ramc_noises.append(np_rel)
 
+        broke_early = False
         for sp_idx, sp in enumerate(splits):
             if len(daily_raw) >= max_daily_sessions and len(barge_raw) >= max_barge_items:
+                broke_early = True
                 break
             print(f"📥 Downloading `EaseZh/magicdata_ramc` `{sp}.tar.gz`...", flush=True)
             tar_local = hf_hub_download("EaseZh/magicdata_ramc", filename=f"{sp}.tar.gz", repo_type="dataset")
@@ -2866,7 +2957,7 @@ def ingest_magicdata_ramc(
             wav_ready: Dict[str, Path] = {}
             submitted_ids: set[str] = set()
             processed_convs = 0
-            in_flight: List[Any] = []
+            in_flight: deque[Any] = deque()
 
             def _make_job(cid: str) -> Tuple[str, str, str, str, str, int, int, int, bool, int]:
                 c_hash = int(hashlib.md5(f"{seed}:{sp}:{cid}".encode("utf-8")).hexdigest()[:8], 16)
@@ -2903,6 +2994,7 @@ def ingest_magicdata_ramc(
                             if not (is_txt or is_wav):
                                 continue
                             if len(daily_raw) >= max_daily_sessions and len(barge_raw) >= max_barge_items:
+                                broke_early = True
                                 break
 
                             cid = Path(member.name).stem
@@ -2923,22 +3015,19 @@ def ingest_magicdata_ramc(
                                 if pool_ctx is not None:
                                     in_flight.append(pool_ctx.submit(_slice_ramc_conversation_worker, job))
                                     if len(in_flight) >= eff_workers * 3:
-                                        done_futs: List[Any] = []
-                                        for fut in as_completed(in_flight):
-                                            _accept_worker_result(fut.result())
-                                            processed_convs += 1
-                                            done_futs.append(fut)
-                                            if len(done_futs) >= eff_workers:
+                                        for _ in range(eff_workers):
+                                            if not in_flight:
                                                 break
-                                        in_flight = [f for f in in_flight if f not in done_futs]
-                                        if processed_convs % 20 == 0:
-                                            print(
-                                                f"   RAMC [{sp}] convs={processed_convs} | "
-                                                f"daily={len(daily_raw)}/{max_daily_sessions} | "
-                                                f"barge={len(barge_raw)}/{max_barge_items} | "
-                                                f"bc={len(ramc_bcs)} | noise={len(ramc_noises)}",
-                                                flush=True,
-                                            )
+                                            _accept_worker_result(in_flight.popleft().result())
+                                            processed_convs += 1
+                                            if processed_convs % 20 == 0:
+                                                print(
+                                                    f"   RAMC [{sp}] convs={processed_convs} | "
+                                                    f"daily={len(daily_raw)}/{max_daily_sessions} | "
+                                                    f"barge={len(barge_raw)}/{max_barge_items} | "
+                                                    f"bc={len(ramc_bcs)} | noise={len(ramc_noises)}",
+                                                    flush=True,
+                                                )
                                 else:
                                     _accept_worker_result(_slice_ramc_conversation_worker(job))
                                     processed_convs += 1
@@ -2950,8 +3039,8 @@ def ingest_magicdata_ramc(
                                             flush=True,
                                         )
 
-                    for fut in as_completed(in_flight):
-                        _accept_worker_result(fut.result())
+                    while in_flight:
+                        _accept_worker_result(in_flight.popleft().result())
                         processed_convs += 1
                 finally:
                     if pool_ctx is not None:
@@ -2965,6 +3054,7 @@ def ingest_magicdata_ramc(
             finally:
                 shutil.rmtree(extract_dir, ignore_errors=True)
 
+        exhausted_all_splits = not broke_early
         _merge_ramc_acoustic_bank(out_dir, ramc_bcs, ramc_noises)
         _atomic_write_json(
             manifest_path,
@@ -2972,6 +3062,9 @@ def ingest_magicdata_ramc(
                 "daily_raw": daily_raw,
                 "barge_raw": barge_raw,
                 "splits": list(splits),
+                "target_daily": int(max_daily_sessions),
+                "target_barge": int(max_barge_items),
+                "exhausted": bool(exhausted_all_splits),
                 "ramc_backchannels": len(ramc_bcs),
                 "ramc_noises": len(ramc_noises),
             },
@@ -3026,6 +3119,7 @@ def ingest_magicdata_ramc(
                 cache_path=daily_cache_path,
                 distill_backend=distill_backend,
                 distiller=dist_use,
+                mirror_cache_dir=mirror_cache_dir,
             )
 
             barge_cache: Dict[str, str] = {}
@@ -3048,7 +3142,7 @@ def ingest_magicdata_ramc(
                     )
                     for q, a in sd_b.items():
                         barge_cache[q] = a
-                    _atomic_write_json(barge_cache_path, barge_cache, indent=1)
+                    _atomic_write_and_mirror_json(barge_cache_path, barge_cache, mirror_dir=mirror_cache_dir, indent=1)
 
             barge_items = []
             for bi, it in enumerate(barge_raw):
@@ -3091,6 +3185,7 @@ def ingest_multi_turn_daily_chat(
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
     source_mode: str = "auto",
+    mirror_cache_dir: Optional[Path] = None,
     offline_mock: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -3148,6 +3243,7 @@ def ingest_multi_turn_daily_chat(
             cache_path=cache_path,
             distill_backend=distill_backend,
             distiller=distiller,
+            mirror_cache_dir=mirror_cache_dir,
         )
 
     _atomic_write_jsonl(out_path, items)
