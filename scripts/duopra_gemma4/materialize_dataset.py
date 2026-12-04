@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ProcessPoolExecutor
 import contextlib
 import copy
 import hashlib
 import io
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
@@ -52,7 +54,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from gemma4_duopra import (  # noqa: E402
+from gemma4_duopra import (
     DISCOVERY_TOOL_NAME,
     DUOPRA_TOKENS,
     HARNESS_TOOL_NAME,
@@ -74,6 +76,7 @@ from gemma4_duopra import (  # noqa: E402
     build_duopra_system_prompt,
     build_duplex_base_system_prompt,
     canonical_json,
+    check_prompt_placeholder_trap,
     compile_continuous_session,
     default_registry_path,
     is_mock_harmonic_tone,
@@ -288,6 +291,8 @@ class AcousticBank:
         extra_speaker_refs: Sequence[Dict[str, str]] = (),
     ) -> None:
         self.base = real_0b_dir
+        self._extra_backchannels: List[np.ndarray] = list(extra_backchannels)
+        self._extra_noises: List[np.ndarray] = list(extra_noises)
         self.backchannels: List[np.ndarray] = list(extra_backchannels)
         self.noises: List[np.ndarray] = list(extra_noises)
         self.speaker_refs: List[Dict[str, str]] = list(extra_speaker_refs)
@@ -783,11 +788,556 @@ def _make_conversational_sys_prompt(
     return build_duopra_system_prompt(tools_json, session_date=session_date, personal_authorized=False), hot
 
 
+_WORKER_BANK: Optional[AcousticBank] = None
+_WORKER_OUT_DIR: Optional[Path] = None
+_WORKER_REAL_0B_DIR: Optional[Path] = None
+_WORKER_AUDIO_FORMAT: str = "flac"
+
+
+def _init_compile_worker(
+    real_0b_dir_str: Optional[str],
+    out_dir_str: str,
+    audio_format: str,
+    extra_backchannels: Sequence[np.ndarray],
+    extra_noises: Sequence[np.ndarray],
+) -> None:
+    global _WORKER_BANK, _WORKER_OUT_DIR, _WORKER_REAL_0B_DIR, _WORKER_AUDIO_FORMAT
+    r0b = Path(real_0b_dir_str) if real_0b_dir_str else None
+    _WORKER_REAL_0B_DIR = r0b
+    _WORKER_OUT_DIR = Path(out_dir_str)
+    _WORKER_AUDIO_FORMAT = audio_format
+    _WORKER_BANK = AcousticBank(
+        r0b,
+        extra_backchannels=extra_backchannels,
+        extra_noises=extra_noises,
+    )
+
+
+def create_compile_pool(
+    workers: int,
+    bank: AcousticBank,
+    out_dir: Path,
+    *,
+    real_0b_dir: Optional[Path] = None,
+    audio_format: str = "flac",
+) -> ProcessPoolExecutor:
+    base_dir = bank.base if bank.base is not None else real_0b_dir
+    return ProcessPoolExecutor(
+        max_workers=max(1, int(workers)),
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_compile_worker,
+        initargs=(
+            str(base_dir) if base_dir is not None else None,
+            str(out_dir),
+            audio_format,
+            bank._extra_backchannels,
+            bank._extra_noises,
+        ),
+    )
+
+
+def _resolve_audio_path(raw_path: str, real_0b_dir: Optional[Path]) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute() or real_0b_dir is None:
+        return p
+    return real_0b_dir / p
+
+
+def _read_mono_16k(path: Path) -> Optional[np.ndarray]:
+    if not path.is_file():
+        return None
+    w, sr = sf.read(str(path), dtype="float32")
+    if sr != SR_16K:
+        return None
+    if w.ndim > 1:
+        w = w.mean(axis=-1)
+    return np.asarray(w, dtype=np.float32)
+
+
+def _compile_single_session_job(
+    job: Dict[str, Any],
+    bank: AcousticBank,
+    out_dir: Path,
+    real_0b_dir: Optional[Path],
+    audio_format: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], int]:
+    jtype = str(job["job_type"])
+    rng = random.Random(int(job["seed"]))
+    sid = str(job["sid"])
+    sys_prompt = str(job["system_prompt"])
+    hot = list(job.get("hot_tools") or [])
+
+    if jtype == "daily_real":
+        turns = job.get("turns") or []
+        if not turns:
+            return None, None, 0
+        tl_turns: List[TimelineTurnItem] = []
+        all_asst_texts: List[str] = []
+        for ti, t in enumerate(turns):
+            gap_s = 0.0 if ti == 0 else rng.uniform(0.35, 1.15)
+            h1_rel = str(t.get("hesitation_wav1") or "")
+            h2_rel = str(t.get("hesitation_wav2") or "")
+            used_hes = False
+            if h1_rel and h2_rel:
+                p1 = _resolve_audio_path(h1_rel, real_0b_dir)
+                p2 = _resolve_audio_path(h2_rel, real_0b_dir)
+                w1 = _read_mono_16k(p1)
+                w2 = _read_mono_16k(p2)
+                if w1 is not None and w2 is not None:
+                    pause_s = float(t.get("hesitation_pause_sec") or rng.uniform(0.75, 1.45))
+                    tl_turns.append(
+                        UserHesitationTurn(
+                            wav_part1=w1,
+                            pause_sec=pause_s,
+                            wav_part2=w2,
+                            gap_before_sec=gap_s,
+                        )
+                    )
+                    used_hes = True
+            if not used_hes:
+                wp_rel = str(t.get("wav_path") or "")
+                w_u = _read_mono_16k(_resolve_audio_path(wp_rel, real_0b_dir)) if wp_rel else None
+                if w_u is None:
+                    return None, None, 1
+                tl_turns.append(UserUtteranceTurn(wav=w_u, gap_before_sec=gap_s))
+
+            a_txt = truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52) or "好呀，我明白了。"
+            all_asst_texts.append(a_txt)
+            tl_turns.append(
+                AssistantSpeakTurn(
+                    spoken_text=a_txt,
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                    overlay_backchannel_prob=0.22,
+                )
+            )
+
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            tl_turns,
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        cat = str(job.get("category") or "general")
+        sess = {
+            "id": sid,
+            "source": f"daily_chat:{cat}",
+            "kind": "multi_turn_daily_chat",
+            "category": cat,
+            "primary_tool": None,
+            "hot_tools": hot,
+            "personal_authorized": False,
+            "session_date": "2026-11-30",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "abandoned_value": "",
+            "revised_value": "",
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": comp.barge_unit_idx,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        joined_spoken = truncate_clean_spoken_sentences("".join(all_asst_texts), max_chars=58)
+        calib = (
+            {
+                "id": sid,
+                "spoken_text": joined_spoken,
+                "session_wav": rel_wav,
+                "system_prompt": sys_prompt,
+                "units": comp.units,
+            }
+            if len(joined_spoken) >= 12
+            else None
+        )
+        return sess, calib, 0
+
+    if jtype == "real_qa":
+        w_q = _read_mono_16k(_resolve_audio_path(str(job["wav_path"]), real_0b_dir))
+        if w_q is None:
+            return None, None, 0
+        tl_turns = []
+        hes_prob = float(job.get("hesitation_prob", 0.25))
+        valley = split_wav_at_energy_valley(w_q) if rng.random() < hes_prob else None
+        if valley is not None:
+            tl_turns.append(UserHesitationTurn(wav_part1=valley[0], pause_sec=rng.uniform(0.85, 1.55), wav_part2=valley[1]))
+        else:
+            tl_turns.append(UserUtteranceTurn(wav=w_q))
+
+        ans_clean = truncate_clean_spoken_sentences(str(job.get("answer") or ""), max_chars=56) or "好呀，这个问题我明白。"
+        barge_wav_raw = str(job.get("barge_wav_path") or "")
+        if barge_wav_raw and len(ans_clean) >= 18:
+            w_barge = _read_mono_16k(_resolve_audio_path(barge_wav_raw, real_0b_dir))
+            if w_barge is None:
+                return None, None, 1
+            tl_turns.append(
+                AssistantBargeInTurn(
+                    spoken_text=ans_clean,
+                    barge_user_wav=w_barge,
+                    barge_after_chunks=1,
+                    barge_subsec_offset=rng.uniform(0.16, 0.68),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                )
+            )
+            tl_turns.append(
+                AssistantSpeakTurn(
+                    spoken_text=rng.choice(BARGE_PIVOT_REPLIES),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                )
+            )
+            kind = str(job["kind_override_barge"])
+        else:
+            tl_turns.append(
+                AssistantSpeakTurn(
+                    spoken_text=ans_clean,
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                    overlay_backchannel_prob=0.25,
+                )
+            )
+            kind = str(job["kind_override_normal"])
+
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            tl_turns,
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sess = {
+            "id": sid,
+            "source": f"cosy_qa:{job.get('answer_source', 'unknown')}",
+            "kind": kind,
+            "primary_tool": None,
+            "hot_tools": hot,
+            "personal_authorized": False,
+            "session_date": "2026-11-30",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "abandoned_value": "",
+            "revised_value": "",
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": comp.barge_unit_idx,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        calib = (
+            {
+                "id": sid,
+                "spoken_text": ans_clean,
+                "session_wav": rel_wav,
+                "system_prompt": sys_prompt,
+                "units": comp.units,
+            }
+            if (comp.barge_unit_idx is None and len(ans_clean) >= 12)
+            else None
+        )
+        return sess, calib, 0
+
+    if jtype == "barge_in":
+        w_q = _read_mono_16k(_resolve_audio_path(str(job["q_wav_path"]), real_0b_dir))
+        if w_q is None:
+            return None, None, 0
+        w_barge = _read_mono_16k(_resolve_audio_path(str(job["barge_wav_path"]), real_0b_dir))
+        if w_barge is None:
+            return None, None, 1
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            [
+                UserUtteranceTurn(wav=w_q),
+                AssistantBargeInTurn(
+                    spoken_text=str(job["ans_clean"]),
+                    barge_user_wav=w_barge,
+                    barge_after_chunks=1,
+                    barge_subsec_offset=rng.uniform(0.16, 0.68),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                ),
+                AssistantSpeakTurn(
+                    spoken_text=str(job["f_ans_clean"]),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                ),
+            ],
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sess = {
+            "id": sid,
+            "source": str(job.get("source") or "duplex_barge_real_human"),
+            "kind": "duplex_barge_and_backchannel",
+            "subkind": "barge_in_overlap_followup",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": comp.barge_unit_idx,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        return sess, None, 0
+
+    if jtype == "backchannel_hold":
+        w_q = _read_mono_16k(_resolve_audio_path(str(job["q_wav_path"]), real_0b_dir))
+        if w_q is None:
+            return None, None, 0
+        ans_clean = str(job["ans_clean"])
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            [
+                UserUtteranceTurn(wav=w_q),
+                AssistantSpeakTurn(
+                    spoken_text=ans_clean,
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                    overlay_backchannel_prob=0.92,
+                ),
+            ],
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sess = {
+            "id": sid,
+            "source": "duplex_backchannel_hold",
+            "kind": "duplex_barge_and_backchannel",
+            "subkind": "backchannel_anti_stop",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": None,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        calib = (
+            {
+                "id": sid,
+                "spoken_text": ans_clean,
+                "session_wav": rel_wav,
+                "system_prompt": sys_prompt,
+                "units": comp.units,
+            }
+            if len(ans_clean) >= 12
+            else None
+        )
+        return sess, calib, 0
+
+    if jtype == "smoothconv_topup":
+        w1 = _read_mono_16k(_resolve_audio_path(str(job["wav_path_1"]), real_0b_dir))
+        w2 = _read_mono_16k(_resolve_audio_path(str(job["wav_path_2"]), real_0b_dir))
+        if w1 is None or w2 is None:
+            return None, None, 0
+        prof = sample_acoustic_profile(rng)
+        comp = compile_continuous_session(
+            [
+                UserUtteranceTurn(wav=w1),
+                AssistantSpeakTurn(
+                    spoken_text=str(job["a1"]),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                    overlay_backchannel_prob=0.65,
+                ),
+                UserUtteranceTurn(wav=w2, gap_before_sec=rng.uniform(0.35, 0.95)),
+                AssistantSpeakTurn(
+                    spoken_text=str(job["a2"]),
+                    reaction_delay_sec=_sample_reaction_delay(rng),
+                    overlay_backchannel_prob=0.65,
+                ),
+            ],
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            backchannel_clips=bank.backchannels,
+            leading_silence_sec=_sample_leading_silence(rng),
+            trailing_silence_sec=_sample_trailing_silence(rng),
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_smoothconv/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sess = {
+            "id": sid,
+            "source": "cosy_real_2turn_duplex",
+            "kind": "real_duplex_smoothconv",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "hesitation_units": comp.hesitation_units,
+            "barge_unit_idx": None,
+            "leading_silence_sec": round(comp.leading_silence_sec, 3),
+            "trailing_silence_sec": round(comp.trailing_silence_sec, 3),
+            "subsecond_turn_takes": int(comp.subsecond_turn_takes),
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        return sess, None, 0
+
+    if jtype == "idle_noise":
+        prof = sample_acoustic_profile(rng, clean_prob=0.10)
+        dur_s = float(rng.randint(5, 10))
+        comp = compile_continuous_session(
+            [IdleSilenceTurn(duration_sec=dur_s, add_transients=True)],
+            prof,
+            rng,
+            ambient_clips=bank.noises,
+            leading_silence_sec=0.0,
+            trailing_silence_sec=0.0,
+        )
+        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        sess = {
+            "id": sid,
+            "source": "idle_room_transients",
+            "kind": "idle_and_noise_immunity",
+            "primary_tool": None,
+            "hot_tools": hot,
+            "personal_authorized": False,
+            "session_date": "2026-11-30",
+            "system_prompt": sys_prompt,
+            "session_wav": rel_wav,
+            "units": comp.units,
+            "expected_calls": [],
+            "abandoned_value": "",
+            "revised_value": "",
+            "hesitation_units": [],
+            "barge_unit_idx": None,
+            "leading_silence_sec": dur_s,
+            "trailing_silence_sec": dur_s,
+            "subsecond_turn_takes": 0,
+            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+        }
+        return sess, None, 0
+
+    raise ValueError(f"Unknown session compile job_type: {jtype}")
+
+
+def compile_job_batch(
+    jobs: Sequence[Dict[str, Any]],
+) -> List[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], int]]:
+    assert _WORKER_BANK is not None and _WORKER_OUT_DIR is not None
+    return [
+        _compile_single_session_job(job, _WORKER_BANK, _WORKER_OUT_DIR, _WORKER_REAL_0B_DIR, _WORKER_AUDIO_FORMAT)
+        for job in jobs
+    ]
+
+
+def validate_duplex_base_batch(
+    args: Tuple[List[Dict[str, Any]], str, bool],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int], int]:
+    sessions_chunk, out_dir_str, allow_mock_audio = args
+    out_dir = Path(out_dir_str)
+    valid_rows: List[Dict[str, Any]] = []
+    dropped_by_bucket: Counter[str] = Counter()
+    reject_reasons: Counter[str] = Counter()
+    prompt_trap_violations = 0
+    for s in sessions_chunk:
+        traps = check_prompt_placeholder_trap(str(s.get("system_prompt") or ""))
+        if traps:
+            prompt_trap_violations += len(traps)
+        has_delegate = any(D_OPEN in str(u.get("target") or "") for u in s.get("units", []))
+        ok, errs = validate_materialized_session(
+            s,
+            out_dir,
+            catalog=None,
+            check_audio=True,
+            allow_mock_audio=allow_mock_audio,
+        )
+        if ok and not traps and not has_delegate:
+            valid_rows.append(s)
+        else:
+            dropped_by_bucket[str(s.get("kind") or "unknown")] += 1
+            for e in errs[:2]:
+                reject_reasons[e.split(":")[0]] += 1
+            if has_delegate:
+                reject_reasons["unexpected_delegate_in_duplex_base"] += 1
+    return valid_rows, dict(dropped_by_bucket), dict(reject_reasons), prompt_trap_violations
+
+
+def compile_sessions_parallel(
+    jobs: Sequence[Dict[str, Any]],
+    bank: AcousticBank,
+    out_dir: Path,
+    *,
+    real_0b_dir: Optional[Path] = None,
+    audio_format: str = "flac",
+    workers: int = 1,
+    max_calib: int = 1000,
+    label: str = "sessions",
+    executor: Optional[ProcessPoolExecutor] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    if not jobs:
+        return [], [], 0
+    sessions: List[Dict[str, Any]] = []
+    calib_rows: List[Dict[str, Any]] = []
+    dropped = 0
+    eff_workers = max(1, int(workers))
+
+    if eff_workers <= 1 or len(jobs) < 2:
+        for job in jobs:
+            sess, calib, d_cnt = _compile_single_session_job(job, bank, out_dir, real_0b_dir, audio_format)
+            dropped += d_cnt
+            if sess is not None:
+                sessions.append(sess)
+            if calib is not None and len(calib_rows) < max_calib:
+                calib_rows.append(calib)
+        return sessions, calib_rows, dropped
+
+    batch_sz = max(1, min(64, int(math.ceil(len(jobs) / float(max(1, eff_workers * 4))))))
+    batches = [list(jobs[i : i + batch_sz]) for i in range(0, len(jobs), batch_sz)]
+    own_pool = executor is None
+    pool = (
+        executor
+        if executor is not None
+        else create_compile_pool(eff_workers, bank, out_dir, real_0b_dir=real_0b_dir, audio_format=audio_format)
+    )
+    done_jobs = 0
+    t_start = time.time()
+    try:
+        for batch_res in pool.map(compile_job_batch, batches):
+            for sess, calib, d_cnt in batch_res:
+                dropped += d_cnt
+                if sess is not None:
+                    sessions.append(sess)
+                if calib is not None and len(calib_rows) < max_calib:
+                    calib_rows.append(calib)
+            done_jobs += len(batch_res)
+            if len(jobs) >= 1000 and (done_jobs % 2000 < batch_sz or done_jobs == len(jobs)):
+                rate = done_jobs / max(0.05, time.time() - t_start)
+                print(f"   [{label}] compiled {done_jobs}/{len(jobs)} ({rate:.1f} sess/s)", flush=True)
+    finally:
+        if own_pool:
+            pool.shutdown(wait=True)
+
+    return sessions, calib_rows, dropped
+
+
 def _materialize_real_qa_sessions(
     qa_items: List[Dict[str, Any]],
     real_0b_dir: Path,
     bargein_phrases: List[str],
-    renderer: MultiSpeakerTTSRenderer,
+    renderer: Optional[MultiSpeakerTTSRenderer],
     catalog: Optional[DuopraCatalog],
     bank: AcousticBank,
     out_dir: Path,
@@ -800,15 +1350,64 @@ def _materialize_real_qa_sessions(
     kind_override_barge: str = "real_qa_barge_in",
     id_prefix: str = "real_qa",
     audio_format: str = "flac",
+    workers: int = 1,
+    executor: Optional[ProcessPoolExecutor] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     barge_plan: Dict[int, Tuple[str, str, str]] = {}
-    for i in range(len(qa_items)):
-        if barge_prob > 0.0 and rng.random() < barge_prob:
-            v, r = renderer.sample_session_voice(rng)
-            ph = rng.choice(bargein_phrases)
-            barge_plan[i] = (ph, v, r)
+    if barge_prob > 0.0 and renderer is not None:
+        for i in range(len(qa_items)):
+            if rng.random() < barge_prob:
+                v, r = renderer.sample_session_voice(rng)
+                ph = rng.choice(bargein_phrases)
+                barge_plan[i] = (ph, v, r)
 
-    barge_wavs = renderer.render_all(list(barge_plan.values())) if barge_plan else {}
+    barge_wavs = renderer.render_all(list(barge_plan.values())) if (barge_plan and renderer is not None) else {}
+
+    can_parallel = (workers > 1 or executor is not None) and (
+        not barge_plan
+        or (
+            renderer is not None
+            and all(renderer._cache_path(*sp).is_file() for sp in barge_wavs.keys())
+        )
+    )
+
+    if can_parallel:
+        jobs: List[Dict[str, Any]] = []
+        dropped_tts = 0
+        for i, it in enumerate(qa_items):
+            if i in barge_plan and barge_plan[i] not in barge_wavs:
+                dropped_tts += 1
+                continue
+            sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
+            barge_wav_abs = ""
+            if i in barge_plan and renderer is not None:
+                barge_wav_abs = str(renderer._cache_path(*barge_plan[i]))
+            jobs.append({
+                "job_type": "real_qa",
+                "sid": f"{id_prefix}_{i:06d}",
+                "seed": rng.randint(0, 2**31 - 1),
+                "system_prompt": sys_prompt,
+                "hot_tools": hot,
+                "wav_path": it["wav_path"],
+                "answer": str(it.get("answer") or ""),
+                "answer_source": str(it.get("answer_source") or "unknown"),
+                "hesitation_prob": hesitation_prob,
+                "barge_wav_path": barge_wav_abs,
+                "kind_override_normal": kind_override_normal,
+                "kind_override_barge": kind_override_barge,
+            })
+        sess_p, calib_p, drop_p = compile_sessions_parallel(
+            jobs,
+            bank,
+            out_dir,
+            real_0b_dir=real_0b_dir,
+            audio_format=audio_format,
+            workers=workers,
+            max_calib=1000,
+            label="real_qa",
+            executor=executor,
+        )
+        return sess_p, calib_p, dropped_tts + drop_p
 
     sessions: List[Dict[str, Any]] = []
     calib_rows: List[Dict[str, Any]] = []
@@ -916,7 +1515,7 @@ def _materialize_real_qa_sessions(
 
 def _materialize_daily_chat_sessions(
     daily_items: List[Dict[str, Any]],
-    renderer: MultiSpeakerTTSRenderer,
+    renderer: Optional[MultiSpeakerTTSRenderer],
     catalog: Optional[DuopraCatalog],
     bank: AcousticBank,
     out_dir: Path,
@@ -925,6 +1524,9 @@ def _materialize_daily_chat_sessions(
     duplex_base: bool = False,
     id_prefix: str = "daily_chat",
     audio_format: str = "flac",
+    real_0b_dir: Optional[Path] = None,
+    workers: int = 1,
+    executor: Optional[ProcessPoolExecutor] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     if not daily_items:
         return [], [], 0
@@ -932,13 +1534,61 @@ def _materialize_daily_chat_sessions(
     sessions: List[Dict[str, Any]] = []
     calib_rows: List[Dict[str, Any]] = []
     dropped_tts = 0
-    chunk_sz = 1000
 
-    for c_start in range(0, len(daily_items), chunk_sz):
-        sub_items = daily_items[c_start : c_start + chunk_sz]
+    real_audio_entries: List[Tuple[int, Dict[str, Any]]] = []
+    tts_entries: List[Tuple[int, Dict[str, Any]]] = []
+    for i, it in enumerate(daily_items):
+        turns = it.get("turns") or []
+        if not turns:
+            continue
+        has_real_wavs = real_0b_dir is not None and all(
+            bool(t.get("wav_path")) or (bool(t.get("hesitation_wav1")) and bool(t.get("hesitation_wav2")))
+            for t in turns
+        )
+        if has_real_wavs:
+            real_audio_entries.append((i, it))
+        else:
+            tts_entries.append((i, it))
+
+    if real_audio_entries:
+        real_jobs: List[Dict[str, Any]] = []
+        for i, it in real_audio_entries:
+            sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
+            real_jobs.append({
+                "job_type": "daily_real",
+                "sid": f"{id_prefix}_{i:06d}",
+                "seed": rng.randint(0, 2**31 - 1),
+                "system_prompt": sys_prompt,
+                "hot_tools": hot,
+                "category": str(it.get("category") or "general"),
+                "turns": list(it.get("turns") or []),
+            })
+        r_sess, r_calib, r_drop = compile_sessions_parallel(
+            real_jobs,
+            bank,
+            out_dir,
+            real_0b_dir=real_0b_dir,
+            audio_format=audio_format,
+            workers=workers,
+            max_calib=600,
+            label="daily_chat",
+            executor=executor,
+        )
+        sessions.extend(r_sess)
+        calib_rows.extend(r_calib[: max(0, 600 - len(calib_rows))])
+        dropped_tts += r_drop
+
+    if not tts_entries:
+        return sessions, calib_rows, dropped_tts
+    if renderer is None:
+        raise RuntimeError("TTS renderer is required for daily_chat items lacking wav_path.")
+
+    chunk_sz = 1000
+    for c_start in range(0, len(tts_entries), chunk_sz):
+        sub_entries = tts_entries[c_start : c_start + chunk_sz]
         sess_voices: List[Tuple[str, str]] = []
         tts_specs: List[Tuple[str, str, str]] = []
-        for it in sub_items:
+        for _, it in sub_entries:
             v, r = renderer.sample_session_voice(rng)
             sess_voices.append((v, r))
             for t in it.get("turns", []):
@@ -949,9 +1599,71 @@ def _materialize_daily_chat_sessions(
                     tts_specs.append((str(t["user"]).strip(), v, r))
 
         wav_map = renderer.render_all(tts_specs)
+        use_parallel_tts = (
+            (workers > 1 or executor is not None)
+            and bool(wav_map)
+            and all(renderer._cache_path(*sp).is_file() for sp in wav_map.keys())
+        )
 
-        for local_i, (it, (v, r)) in enumerate(zip(sub_items, sess_voices)):
-            i = c_start + local_i
+        if use_parallel_tts:
+            tts_jobs: List[Dict[str, Any]] = []
+            for (i, it), (v, r) in zip(sub_entries, sess_voices):
+                turns = it.get("turns") or []
+                missing_any = False
+                job_turns: List[Dict[str, Any]] = []
+                for t in turns:
+                    if t.get("hesitation_part1") and t.get("hesitation_part2"):
+                        k1 = (str(t["hesitation_part1"]).strip(), v, r)
+                        k2 = (str(t["hesitation_part2"]).strip(), v, r)
+                        if k1 not in wav_map or k2 not in wav_map:
+                            missing_any = True
+                            break
+                        job_turns.append({
+                            "assistant": str(t.get("assistant") or ""),
+                            "hesitation_wav1": str(renderer._cache_path(*k1)),
+                            "hesitation_wav2": str(renderer._cache_path(*k2)),
+                            "hesitation_pause_sec": rng.uniform(0.75, 1.45),
+                        })
+                    else:
+                        ku = (str(t["user"]).strip(), v, r)
+                        if ku not in wav_map:
+                            missing_any = True
+                            break
+                        job_turns.append({
+                            "assistant": str(t.get("assistant") or ""),
+                            "wav_path": str(renderer._cache_path(*ku)),
+                        })
+                if missing_any:
+                    dropped_tts += 1
+                    continue
+                sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
+                tts_jobs.append({
+                    "job_type": "daily_real",
+                    "sid": f"{id_prefix}_{i:06d}",
+                    "seed": rng.randint(0, 2**31 - 1),
+                    "system_prompt": sys_prompt,
+                    "hot_tools": hot,
+                    "category": str(it.get("category") or "general"),
+                    "turns": job_turns,
+                })
+            p_sess, p_calib, p_drop = compile_sessions_parallel(
+                tts_jobs,
+                bank,
+                out_dir,
+                real_0b_dir=real_0b_dir,
+                audio_format=audio_format,
+                workers=workers,
+                max_calib=max(0, 600 - len(calib_rows)),
+                label="daily_chat",
+                executor=executor,
+            )
+            sessions.extend(p_sess)
+            calib_rows.extend(p_calib[: max(0, 600 - len(calib_rows))])
+            dropped_tts += p_drop
+            del wav_map
+            continue
+
+        for (i, it), (v, r) in zip(sub_entries, sess_voices):
             turns = it.get("turns") or []
             if not turns:
                 continue
@@ -1059,43 +1771,33 @@ def _materialize_idle_noise_sessions(
     duplex_base: bool = False,
     id_prefix: str = "idle_noise",
     audio_format: str = "flac",
+    workers: int = 1,
+    executor: Optional[ProcessPoolExecutor] = None,
 ) -> List[Dict[str, Any]]:
-    sessions: List[Dict[str, Any]] = []
-    for i in range(max(0, int(count))):
+    n_cnt = max(0, int(count))
+    if n_cnt == 0:
+        return []
+    jobs: List[Dict[str, Any]] = []
+    for i in range(n_cnt):
         sys_prompt, hot = _make_conversational_sys_prompt(catalog, rng, duplex_base=duplex_base)
-        prof = sample_acoustic_profile(rng, clean_prob=0.10)
-        dur_s = float(rng.randint(5, 10))
-        comp = compile_continuous_session(
-            [IdleSilenceTurn(duration_sec=dur_s, add_transients=True)],
-            prof,
-            rng,
-            ambient_clips=bank.noises,
-            leading_silence_sec=0.0,
-            trailing_silence_sec=0.0,
-        )
-        sid = f"{id_prefix}_{i:06d}"
-        rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
-        sessions.append({
-            "id": sid,
-            "source": "idle_room_transients",
-            "kind": "idle_and_noise_immunity",
-            "primary_tool": None,
-            "hot_tools": hot,
-            "personal_authorized": False,
-            "session_date": "2026-11-30",
+        jobs.append({
+            "job_type": "idle_noise",
+            "sid": f"{id_prefix}_{i:06d}",
+            "seed": rng.randint(0, 2**31 - 1),
             "system_prompt": sys_prompt,
-            "session_wav": rel_wav,
-            "units": comp.units,
-            "expected_calls": [],
-            "abandoned_value": "",
-            "revised_value": "",
-            "hesitation_units": [],
-            "barge_unit_idx": None,
-            "leading_silence_sec": dur_s,
-            "trailing_silence_sec": dur_s,
-            "subsecond_turn_takes": 0,
-            "first_0p3s_rms": _first_0p3s_rms(comp.wav),
+            "hot_tools": hot,
         })
+    sessions, _, _ = compile_sessions_parallel(
+        jobs,
+        bank,
+        out_dir,
+        real_0b_dir=bank.base,
+        audio_format=audio_format,
+        workers=workers,
+        max_calib=0,
+        label="idle_noise",
+        executor=executor,
+    )
     return sessions
 
 
@@ -1292,7 +1994,7 @@ def main() -> None:
     daily_items = _load_jsonl(r0b_dir / "daily_chat_items.jsonl")
     daily_sess, calib_daily, drop_tts_daily = _materialize_daily_chat_sessions(
         daily_items, renderer, catalog, bank, out_dir, rng,
-        duplex_base=False, audio_format=args.audio_format,
+        duplex_base=False, audio_format=args.audio_format, real_0b_dir=r0b_dir,
     )
     audited_daily: List[Dict[str, Any]] = []
     drop_daily = 0

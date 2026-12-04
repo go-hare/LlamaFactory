@@ -22,15 +22,19 @@ Ingests verified open-source HuggingFace Chinese full-duplex & spoken corpora pl
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import gc
 import hashlib
 import importlib.util
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
+import shutil
 import sys
+import tarfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -47,7 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from gemma4_duopra import (  # noqa: E402
+from gemma4_duopra import (
     DUOPRA_TOKENS,
     SR_16K,
     UNIT_SAMPLES,
@@ -55,6 +59,8 @@ from gemma4_duopra import (  # noqa: E402
     build_duopra_system_prompt,
     build_duplex_base_system_prompt,
     default_registry_path,
+    enable_gpu_fast_math,
+    is_mock_harmonic_tone,
     sanitize_spoken_text,
     truncate_clean_spoken_sentences,
 )
@@ -77,8 +83,27 @@ _BELLE_REJECT_RE = re.compile(
 )
 _ASCII_WORD5_RE = re.compile(r"[A-Za-z]{5,}")
 _TRAJ_NORM_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
+_RAMC_TS_RE = re.compile(r"^\[\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\]$")
+_RAMC_NOISE_SPEAKER = "G00000000"
+_RAMC_REJECT_TOKENS = ("爱数智慧", "[*]", "[+]", "[噪音]")
 
 VALID_INGEST_AUDIO_FORMATS = ("flac", "pcm16", "float32")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, obj: Any, *, indent: int = 2) -> None:
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=indent))
+
+
+def _atomic_write_jsonl(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    body = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else "")
+    _atomic_write_text(path, body)
 SEMANTIC_VAD_BARGEIN_OPENERS = [
     "等一下先别说了，",
     "停一下我换个问题，",
@@ -771,6 +796,24 @@ def _load_local_or_hub_gemma4(base_model: str):
     return tok, model, device
 
 
+def resolve_distill_batch_size(batch_size: int) -> int:
+    val = int(batch_size)
+    if val > 0:
+        return val
+    if torch.cuda.is_available():
+        try:
+            total_gib = float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3)
+        except Exception:
+            total_gib = 0.0
+        if total_gib >= 70.0:
+            return 128
+        if total_gib >= 36.0:
+            return 64
+        if total_gib >= 18.0:
+            return 32
+    return 16
+
+
 class Gemma4Distiller:
     """Unified lazy-initialized Gemma-4 text self-distiller supporting `vllm` and `hf` backends."""
 
@@ -778,7 +821,7 @@ class Gemma4Distiller:
         self,
         base_model: str = "google/gemma-4-E2B-it",
         backend: str = "auto",
-        batch_size: int = 16,
+        batch_size: int = 0,
         gpu_mem_util: float = 0.88,
     ) -> None:
         if backend not in ("auto", "vllm", "hf"):
@@ -789,7 +832,7 @@ class Gemma4Distiller:
             resolved = backend
         self.base_model = base_model
         self.backend = resolved
-        self.batch_size = max(1, int(batch_size))
+        self.batch_size = resolve_distill_batch_size(batch_size)
         self.gpu_mem_util = float(gpu_mem_util)
         self._llm: Any = None
         self._tok: Any = None
@@ -800,6 +843,8 @@ class Gemma4Distiller:
     def _ensure_initialized(self) -> None:
         if self._initialized:
             return
+        if torch.cuda.is_available():
+            enable_gpu_fast_math()
         if self.backend == "vllm":
             try:
                 from vllm import LLM
@@ -824,7 +869,10 @@ class Gemma4Distiller:
                 self.backend = "hf"
 
         self._tok, self._hf_model, self._device = _load_local_or_hub_gemma4(self.base_model)
-        print(f"🧠 Initialized Gemma4Distiller via HF (`{self.base_model}` on `{self._device}`).", flush=True)
+        print(
+            f"🧠 Initialized Gemma4Distiller via HF (`{self.base_model}` on `{self._device}`, batch_size={self.batch_size}).",
+            flush=True,
+        )
         self._initialized = True
 
     def generate_prompts(
@@ -869,11 +917,20 @@ class Gemma4Distiller:
             )
         )
         pad_str = tok.pad_token or "<pad>"
-        results = []
-        for i in range(0, len(prompts), self.batch_size):
-            sub = list(prompts[i : i + self.batch_size])
-            enc = tok(sub, return_tensors="pt", padding=True, truncation=True, max_length=768).to(device)
-            with torch.no_grad():
+        n_total = len(prompts)
+        sorted_indices = sorted(range(n_total), key=lambda idx: len(prompts[idx]))
+        results = [""] * n_total
+        t_start = time.time()
+        done = 0
+        batches_since_log = 0
+        prompts_since_log = 0
+        for b_start in range(0, n_total, self.batch_size):
+            batch_orig_idxs = sorted_indices[b_start : b_start + self.batch_size]
+            sub = [prompts[idx] for idx in batch_orig_idxs]
+            enc = tok(sub, return_tensors="pt", padding=True, truncation=True, max_length=768)
+            if hasattr(enc, "to"):
+                enc = enc.to(device)
+            with torch.inference_mode():
                 gen = model.generate(
                     **enc,
                     max_new_tokens=max_new_tokens,
@@ -883,7 +940,7 @@ class Gemma4Distiller:
                     eos_token_id=eos_ids,
                 )
             in_l = enc["input_ids"].shape[1]
-            for seq in gen:
+            for orig_idx, seq in zip(batch_orig_idxs, gen):
                 raw = (
                     tok.decode(seq[in_l:], skip_special_tokens=False)
                     .replace(pad_str, "")
@@ -891,7 +948,17 @@ class Gemma4Distiller:
                     .replace("<turn|>", "")
                 )
                 raw = re.sub(r"<\|channel>.*?<channel\|>", "", raw, flags=re.S)
-                results.append(raw.strip())
+                results[orig_idx] = raw.strip()
+            done += len(batch_orig_idxs)
+            batches_since_log += 1
+            prompts_since_log += len(batch_orig_idxs)
+            if batches_since_log >= 10 or prompts_since_log >= 512 or done == n_total:
+                elapsed = max(0.05, time.time() - t_start)
+                rate = done / elapsed
+                eta_m = (n_total - done) / max(0.01, rate) / 60.0
+                print(f"   [Distill {done}/{n_total} | {rate:.1f} q/s | ETA {eta_m:.1f}m]", flush=True)
+                batches_since_log = 0
+                prompts_since_log = 0
         return results
 
     def close(self) -> None:
@@ -925,6 +992,7 @@ def ingest_smoothconv(
     folders: Tuple[str, ...] = ("edu_10h_2ch", "edu_20h_2ch", "none_edu_20h_2ch"),
     duplex_base_prompt: bool = False,
     audio_format: str = "flac",
+    download_workers: int = 16,
     offline_mock: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -940,6 +1008,7 @@ def ingest_smoothconv(
 
     sessions_path = out_dir / "smoothconv_sessions.jsonl"
     bank_meta_path = bank_dir / "bank_index.json"
+    progress_path = out_dir / "smoothconv_progress.json"
 
     bc_index: List[Dict[str, Any]] = []
     noise_index: List[str] = []
@@ -1025,16 +1094,81 @@ def ingest_smoothconv(
                 "first_0p3s_rms": round(float(np.sqrt(np.mean(head_c**2))), 5),
             })
 
-        sessions_path.write_text(
-            "\n".join(json.dumps(s, ensure_ascii=False) for s in sessions) + ("\n" if sessions else ""),
-            encoding="utf-8",
-        )
-        bank_meta_path.write_text(
-            json.dumps({"backchannels": bc_index, "noises": noise_index, "speaker_refs": ref_index}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        _atomic_write_jsonl(sessions_path, sessions)
+        _atomic_write_json(
+            bank_meta_path,
+            {"backchannels": bc_index, "noises": noise_index, "speaker_refs": ref_index},
         )
         return {
             "mode": "mock",
+            "smoothconv_sessions": len(sessions),
+            "backchannels": len(bc_index),
+            "noises": len(noise_index),
+            "speaker_refs": len(ref_index),
+        }
+
+    completed_files: set[str] = set()
+    progress_meta: Dict[str, Any] = {}
+    if progress_path.is_file():
+        try:
+            progress_meta = json.loads(progress_path.read_text(encoding="utf-8"))
+            completed_files = set(str(x) for x in progress_meta.get("completed_files", []))
+        except Exception:
+            progress_meta = {}
+            completed_files = set()
+
+    if sessions_path.is_file():
+        try:
+            for ln in sessions_path.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                sw = str(row.get("session_wav") or "")
+                if sw and (out_dir / sw).is_file():
+                    sessions.append(row)
+                    src = str(row.get("source") or "")
+                    if src.startswith("smoothconv:"):
+                        completed_files.add(src[len("smoothconv:") :])
+        except Exception:
+            sessions = []
+
+    if bank_meta_path.is_file():
+        try:
+            bm = json.loads(bank_meta_path.read_text(encoding="utf-8"))
+            for bc in bm.get("backchannels", []):
+                if bc.get("wav_path") and (out_dir / str(bc["wav_path"])).is_file():
+                    bc_index.append(bc)
+            for np_rel in bm.get("noises", []):
+                if np_rel and (out_dir / str(np_rel)).is_file():
+                    noise_index.append(str(np_rel))
+            for ref in bm.get("speaker_refs", []):
+                if ref.get("wav_path") and (out_dir / str(ref["wav_path"])).is_file():
+                    ref_index.append(ref)
+        except Exception:
+            bc_index, noise_index, ref_index = [], [], []
+
+    has_bank_files = bool(bc_index or noise_index or ref_index)
+    if (
+        sessions_path.is_file()
+        and bank_meta_path.is_file()
+        and has_bank_files
+        and (
+            (max_sessions > 0 and len(sessions) >= max_sessions)
+            or (
+                bool(progress_meta.get("done"))
+                and int(progress_meta.get("max_files", 0)) >= max_files
+                and len(sessions) >= min(max_sessions, 1)
+            )
+        )
+    ):
+        print(
+            f"♻️ Resuming cached SmoothConv ({len(sessions)} sessions | bc={len(bc_index)} | "
+            f"noise={len(noise_index)} | refs={len(ref_index)}) without re-downloading.",
+            flush=True,
+        )
+        return {
+            "mode": "real_hf_cached",
+            "files_processed": len(completed_files),
             "smoothconv_sessions": len(sessions),
             "backchannels": len(bc_index),
             "noises": len(noise_index),
@@ -1062,185 +1196,235 @@ def ingest_smoothconv(
     rng.shuffle(edu_pairs)
     rng.shuffle(other_pairs)
     chosen = (edu_pairs + other_pairs)[:max_files]
-    print(f"   Found {len(pairs)} 2ch pairs ({len(edu_pairs)} tutoring); downloading {len(chosen)} pairs...", flush=True)
+    pending = [(fi, p[0], p[1]) for fi, p in enumerate(chosen) if p[0] not in completed_files]
+    n_dl_workers = min(16, max(1, int(download_workers)))
+    print(
+        f"   Found {len(pairs)} 2ch pairs ({len(edu_pairs)} tutoring); downloading {len(pending)}/{len(chosen)} "
+        f"pairs via {n_dl_workers} threads (resumed={len(completed_files)})...",
+        flush=True,
+    )
 
-    for fi, (json_repo_p, wav_repo_p) in enumerate(chosen):
-        if len(sessions) >= max_sessions and len(bc_index) >= 120 and len(noise_index) >= 80 and len(ref_index) >= 120:
-            break
+    def _download_pair(item: Tuple[int, str, str]) -> Tuple[int, str, str, Optional[str], Optional[str], Optional[str]]:
+        fi_i, j_p, w_p = item
         try:
-            j_local = hf_hub_download("qualialabsAI/SmoothConv", filename=json_repo_p, repo_type="dataset")
-            w_local = hf_hub_download("qualialabsAI/SmoothConv", filename=wav_repo_p, repo_type="dataset")
-            meta = json.loads(Path(j_local).read_text(encoding="utf-8"))
-            wav_raw, sr = sf.read(w_local, dtype="float32")
-            if wav_raw.ndim != 2 or wav_raw.shape[1] < 2:
-                continue
-            ch0 = _resample_1d(wav_raw[:, 0], sr, SR_16K)
-            ch1 = _resample_1d(wav_raw[:, 1], sr, SR_16K)
-            insts = meta.get("instances", [])
-            if not insts:
-                continue
-        except Exception as e:
-            print(f"   ⚠️ Skipping {json_repo_p}: {e}", flush=True)
-            continue
+            j_loc = hf_hub_download("qualialabsAI/SmoothConv", filename=j_p, repo_type="dataset")
+            w_loc = hf_hub_download("qualialabsAI/SmoothConv", filename=w_p, repo_type="dataset")
+            return fi_i, j_p, w_p, j_loc, w_loc, None
+        except Exception as exc:
+            return fi_i, j_p, w_p, None, None, str(exc)
 
-        for seg in insts:
-            ch = int(seg.get("channelIndex", 0))
-            if ch not in (0, 1):
-                continue
-            src_ch = ch0 if ch == 0 else ch1
-            st_s = float(seg.get("start", 0.0))
-            en_s = float(seg.get("end", 0.0))
-            dur = en_s - st_s
-            s0 = max(0, int(round(st_s * SR_16K)))
-            s1 = min(len(src_ch), int(round(en_s * SR_16K)))
-            if s1 <= s0:
-                continue
-            clip = src_ch[s0:s1]
-            attr = seg.get("attributes") or {}
-            turn = attr.get("turn")
-            raw_txt = str(seg.get("text") or "")
+    def _targets_met() -> bool:
+        return (
+            len(sessions) >= max_sessions
+            and len(bc_index) >= 120
+            and len(noise_index) >= 80
+            and len(ref_index) >= 120
+        )
 
-            if turn == "backchannel" and 0.22 <= dur <= 0.95 and len(bc_index) < 180:
-                clean = _clean_smoothconv_text(raw_txt)
-                if clean and len(clean) <= 6:
-                    wp = bc_dir / f"bc_{len(bc_index):04d}.wav"
-                    sf.write(str(wp), _norm_rms(clip, 0.075), SR_16K)
-                    bc_index.append({"wav_path": str(wp.relative_to(out_dir)), "text": clean})
+    def _flush_smoothconv_state(done_flag: bool) -> None:
+        _atomic_write_jsonl(sessions_path, sessions)
+        _atomic_write_json(
+            bank_meta_path,
+            {"backchannels": bc_index, "noises": noise_index, "speaker_refs": ref_index},
+        )
+        _atomic_write_json(
+            progress_path,
+            {
+                "done": done_flag,
+                "max_files": max_files,
+                "max_sessions": max_sessions,
+                "completed_files": sorted(completed_files),
+            },
+            indent=1,
+        )
 
-            elif "<噪声>" in raw_txt and dur >= 1.0 and len(noise_index) < 120:
-                wp = noise_dir / f"noise_{len(noise_index):04d}.wav"
-                sf.write(str(wp), np.clip(clip[:UNIT_SAMPLES], -0.95, 0.95), SR_16K)
-                noise_index.append(str(wp.relative_to(out_dir)))
-
-            elif turn == "complete" and 3.0 <= dur <= 7.0 and "<" not in raw_txt and len(ref_index) < 160:
-                clean = _clean_smoothconv_text(raw_txt)
-                if 10 <= len(clean) <= 45 and len(_ZH_CHAR_RE.findall(clean)) >= 8:
-                    wp = ref_dir / f"ref_{len(ref_index):04d}.wav"
-                    sf.write(str(wp), _norm_rms(clip, 0.09), SR_16K)
-                    ref_index.append({
-                        "wav_path": str(wp.relative_to(out_dir)),
-                        "text": clean,
-                        "speaker": f"sc_{fi}_{attr.get('speaker', ch)}",
-                    })
-
-        total_sec = int(min(len(ch0), len(ch1)) // SR_16K)
-        all_ch1_speech = [
-            seg for seg in insts
-            if int(seg.get("channelIndex", -1)) == 1 and "<噪声>" not in str(seg.get("text") or "")
-        ]
-        ch1_segs = []
-        for seg in all_ch1_speech:
-            if (seg.get("attributes") or {}).get("turn") != "complete":
-                continue
-            clean = _clean_smoothconv_text(str(seg.get("text") or ""))
-            if len(clean) < 6 or _SHORT_BC_CH1_RE.match(clean):
-                continue
-            ch1_segs.append(seg)
-
-        ch0_segs = [
-            seg for seg in insts
-            if int(seg.get("channelIndex", -1)) == 0 and "<噪声>" not in str(seg.get("text") or "")
-        ]
-        if not ch1_segs or not ch0_segs:
-            continue
-
-        unit_asst: Dict[int, Tuple[str, bool]] = {}
-        for seg in ch1_segs:
-            raw_clean = _clean_smoothconv_text(str(seg.get("text") or ""))
-            if len(raw_clean) < 6 or _SHORT_BC_CH1_RE.match(raw_clean):
-                continue
-            u_start = max(0, int(math.floor(float(seg["start"]))))
-            u_end = max(u_start + 1, int(math.ceil(float(seg["end"]))))
-            n_u = min(6, u_end - u_start)
-            clean = truncate_clean_spoken_sentences(raw_clean, max_chars=min(88, max(18, n_u * 18)))
-            if len(clean) < 6 or _SHORT_BC_CH1_RE.match(clean):
-                continue
-            chunks = _split_text_evenly_across_units(clean, n_u)
-            valid_chunks = [c for c in chunks if 3 <= len(c) <= 22]
-            if len(valid_chunks) != len(chunks) or not valid_chunks:
-                continue
-            for ci, txt in enumerate(valid_chunks):
-                u_idx = u_start + ci
-                if u_idx >= total_sec:
-                    break
-                unit_asst[u_idx] = (txt, ci == len(valid_chunks) - 1)
-
-        win_sec = 14
-        all_boundary_segs = ch0_segs + all_ch1_speech
-        next_free_w0 = 0
-        for w0 in range(0, max(0, total_sec - win_sec), 2):
-            if len(sessions) >= max_sessions:
+    batch_sz = 32
+    with ThreadPoolExecutor(max_workers=n_dl_workers) as dl_pool:
+        for b0 in range(0, len(pending), batch_sz):
+            if _targets_met():
                 break
-            if w0 < next_free_w0:
-                continue
-            w1 = w0 + win_sec
-            if any(float(sg.get("start", 0.0)) < float(w0) < float(sg.get("end", 0.0)) for sg in all_boundary_segs):
-                continue
-            asst_in_win = [u for u in range(w0, w1) if u in unit_asst]
-            user_in_win = [
-                s for s in ch0_segs
-                if float(s.get("end", 0)) > w0 and float(s.get("start", 0)) < w1
-            ]
-            if len(asst_in_win) < 1 or len(user_in_win) < 1:
-                continue
-            if asst_in_win[0] == w0:
-                continue
+            batch_items = pending[b0 : b0 + batch_sz]
+            downloaded = list(dl_pool.map(_download_pair, batch_items))
+            downloaded.sort(key=lambda x: x[0])
 
-            seg_wav = ch0[w0 * UNIT_SAMPLES : w1 * UNIT_SAMPLES]
-            if len(seg_wav) != win_sec * UNIT_SAMPLES or not np.isfinite(seg_wav).all():
-                continue
-            seg_c = seg_wav - float(np.mean(seg_wav))
-            if float(np.sqrt(np.mean(seg_c**2))) < 1e-4:
-                continue
-            seg_wav = np.clip(seg_wav, -0.98, 0.98).astype(np.float32)
+            for fi, json_repo_p, wav_repo_p, j_local, w_local, dl_err in downloaded:
+                if _targets_met():
+                    break
+                if dl_err is not None or not j_local or not w_local:
+                    print(f"   ⚠️ Skipping {json_repo_p}: {dl_err}", flush=True)
+                    completed_files.add(json_repo_p)
+                    continue
+                try:
+                    meta = json.loads(Path(j_local).read_text(encoding="utf-8"))
+                    wav_raw, sr = sf.read(w_local, dtype="float32")
+                    if wav_raw.ndim != 2 or wav_raw.shape[1] < 2:
+                        completed_files.add(json_repo_p)
+                        continue
+                    ch0 = _resample_1d(wav_raw[:, 0], sr, SR_16K)
+                    ch1 = _resample_1d(wav_raw[:, 1], sr, SR_16K)
+                    insts = meta.get("instances", [])
+                    if not insts:
+                        completed_files.add(json_repo_p)
+                        continue
+                except Exception as e:
+                    print(f"   ⚠️ Skipping {json_repo_p}: {e}", flush=True)
+                    completed_files.add(json_repo_p)
+                    continue
 
-            units = []
-            for u in range(w0, w1):
-                if u in unit_asst:
-                    txt, is_end = unit_asst[u]
-                    next_is_asst = (u + 1 < w1) and ((u + 1) in unit_asst)
-                    eos_tok = T_TURN if (is_end or not next_is_asst) else T_CHUNK
-                    units.append({"obs": "", "target": f"{T_SPEAK}{txt}{eos_tok}{U_END}"})
-                else:
-                    units.append({"obs": "", "target": f"{T_LISTEN}{U_END}"})
+                for seg in insts:
+                    ch = int(seg.get("channelIndex", 0))
+                    if ch not in (0, 1):
+                        continue
+                    src_ch = ch0 if ch == 0 else ch1
+                    st_s = float(seg.get("start", 0.0))
+                    en_s = float(seg.get("end", 0.0))
+                    dur = en_s - st_s
+                    s0 = max(0, int(round(st_s * SR_16K)))
+                    s1 = min(len(src_ch), int(round(en_s * SR_16K)))
+                    if s1 <= s0:
+                        continue
+                    clip = src_ch[s0:s1]
+                    attr = seg.get("attributes") or {}
+                    turn = attr.get("turn")
+                    raw_txt = str(seg.get("text") or "")
 
-            sys_p = _make_sys_prompt()
-            rel_wav = _write_ingested_audio(
-                out_dir, f"audio_smoothconv/sc_{len(sessions):06d}", seg_wav, audio_format=audio_format, sr=SR_16K
-            )
-            head_c = seg_wav[: int(0.3 * SR_16K)] - float(np.mean(seg_wav[: int(0.3 * SR_16K)]))
-            sessions.append({
-                "id": f"smoothconv_{len(sessions):06d}",
-                "source": f"smoothconv:{json_repo_p}",
-                "kind": "real_duplex_smoothconv",
-                "system_prompt": sys_p,
-                "session_wav": rel_wav,
-                "units": units,
-                "expected_calls": [],
-                "forbidden_values": [],
-                "subsecond_turn_takes": 0,
-                "first_0p3s_rms": round(float(np.sqrt(np.mean(head_c**2))), 5),
-            })
-            next_free_w0 = w1
+                    if turn == "backchannel" and 0.22 <= dur <= 0.95 and len(bc_index) < 180:
+                        clean = _clean_smoothconv_text(raw_txt)
+                        if clean and len(clean) <= 6:
+                            wp = bc_dir / f"bc_{len(bc_index):04d}.wav"
+                            sf.write(str(wp), _norm_rms(clip, 0.075), SR_16K)
+                            bc_index.append({"wav_path": str(wp.relative_to(out_dir)), "text": clean})
 
-        if (fi + 1) % 10 == 0 or fi + 1 == len(chosen):
+                    elif "<噪声>" in raw_txt and dur >= 1.0 and len(noise_index) < 120:
+                        wp = noise_dir / f"noise_{len(noise_index):04d}.wav"
+                        sf.write(str(wp), np.clip(clip[:UNIT_SAMPLES], -0.95, 0.95), SR_16K)
+                        noise_index.append(str(wp.relative_to(out_dir)))
+
+                    elif turn == "complete" and 3.0 <= dur <= 7.0 and "<" not in raw_txt and len(ref_index) < 160:
+                        clean = _clean_smoothconv_text(raw_txt)
+                        if 10 <= len(clean) <= 45 and len(_ZH_CHAR_RE.findall(clean)) >= 8:
+                            wp = ref_dir / f"ref_{len(ref_index):04d}.wav"
+                            sf.write(str(wp), _norm_rms(clip, 0.09), SR_16K)
+                            ref_index.append({
+                                "wav_path": str(wp.relative_to(out_dir)),
+                                "text": clean,
+                                "speaker": f"sc_{fi}_{attr.get('speaker', ch)}",
+                            })
+
+                total_sec = int(min(len(ch0), len(ch1)) // SR_16K)
+                all_ch1_speech = [
+                    seg for seg in insts
+                    if int(seg.get("channelIndex", -1)) == 1 and "<噪声>" not in str(seg.get("text") or "")
+                ]
+                ch1_segs = []
+                for seg in all_ch1_speech:
+                    if (seg.get("attributes") or {}).get("turn") != "complete":
+                        continue
+                    clean = _clean_smoothconv_text(str(seg.get("text") or ""))
+                    if len(clean) < 6 or _SHORT_BC_CH1_RE.match(clean):
+                        continue
+                    ch1_segs.append(seg)
+
+                ch0_segs = [
+                    seg for seg in insts
+                    if int(seg.get("channelIndex", -1)) == 0 and "<噪声>" not in str(seg.get("text") or "")
+                ]
+                if not ch1_segs or not ch0_segs:
+                    completed_files.add(json_repo_p)
+                    continue
+
+                unit_asst: Dict[int, Tuple[str, bool]] = {}
+                for seg in ch1_segs:
+                    raw_clean = _clean_smoothconv_text(str(seg.get("text") or ""))
+                    if len(raw_clean) < 6 or _SHORT_BC_CH1_RE.match(raw_clean):
+                        continue
+                    u_start = max(0, int(math.floor(float(seg["start"]))))
+                    u_end = max(u_start + 1, int(math.ceil(float(seg["end"]))))
+                    n_u = min(6, u_end - u_start)
+                    clean = truncate_clean_spoken_sentences(raw_clean, max_chars=min(88, max(18, n_u * 18)))
+                    if len(clean) < 6 or _SHORT_BC_CH1_RE.match(clean):
+                        continue
+                    chunks = _split_text_evenly_across_units(clean, n_u)
+                    valid_chunks = [c for c in chunks if 3 <= len(c) <= 22]
+                    if len(valid_chunks) != len(chunks) or not valid_chunks:
+                        continue
+                    for ci, txt in enumerate(valid_chunks):
+                        u_idx = u_start + ci
+                        if u_idx >= total_sec:
+                            break
+                        unit_asst[u_idx] = (txt, ci == len(valid_chunks) - 1)
+
+                win_sec = 14
+                all_boundary_segs = ch0_segs + all_ch1_speech
+                next_free_w0 = 0
+                for w0 in range(0, max(0, total_sec - win_sec), 2):
+                    if len(sessions) >= max_sessions:
+                        break
+                    if w0 < next_free_w0:
+                        continue
+                    w1 = w0 + win_sec
+                    if any(float(sg.get("start", 0.0)) < float(w0) < float(sg.get("end", 0.0)) for sg in all_boundary_segs):
+                        continue
+                    asst_in_win = [u for u in range(w0, w1) if u in unit_asst]
+                    user_in_win = [
+                        s for s in ch0_segs
+                        if float(s.get("end", 0)) > w0 and float(s.get("start", 0)) < w1
+                    ]
+                    if len(asst_in_win) < 1 or len(user_in_win) < 1:
+                        continue
+                    if asst_in_win[0] == w0:
+                        continue
+
+                    seg_wav = ch0[w0 * UNIT_SAMPLES : w1 * UNIT_SAMPLES]
+                    if len(seg_wav) != win_sec * UNIT_SAMPLES or not np.isfinite(seg_wav).all():
+                        continue
+                    seg_c = seg_wav - float(np.mean(seg_wav))
+                    if float(np.sqrt(np.mean(seg_c**2))) < 1e-4:
+                        continue
+                    seg_wav = np.clip(seg_wav, -0.98, 0.98).astype(np.float32)
+
+                    units = []
+                    for u in range(w0, w1):
+                        if u in unit_asst:
+                            txt, is_end = unit_asst[u]
+                            next_is_asst = (u + 1 < w1) and ((u + 1) in unit_asst)
+                            eos_tok = T_TURN if (is_end or not next_is_asst) else T_CHUNK
+                            units.append({"obs": "", "target": f"{T_SPEAK}{txt}{eos_tok}{U_END}"})
+                        else:
+                            units.append({"obs": "", "target": f"{T_LISTEN}{U_END}"})
+
+                    sys_p = _make_sys_prompt()
+                    rel_wav = _write_ingested_audio(
+                        out_dir, f"audio_smoothconv/sc_{len(sessions):06d}", seg_wav, audio_format=audio_format, sr=SR_16K
+                    )
+                    head_c = seg_wav[: int(0.3 * SR_16K)] - float(np.mean(seg_wav[: int(0.3 * SR_16K)]))
+                    sessions.append({
+                        "id": f"smoothconv_{len(sessions):06d}",
+                        "source": f"smoothconv:{json_repo_p}",
+                        "kind": "real_duplex_smoothconv",
+                        "system_prompt": sys_p,
+                        "session_wav": rel_wav,
+                        "units": units,
+                        "expected_calls": [],
+                        "forbidden_values": [],
+                        "subsecond_turn_takes": 0,
+                        "first_0p3s_rms": round(float(np.sqrt(np.mean(head_c**2))), 5),
+                    })
+                    next_free_w0 = w1
+
+                completed_files.add(json_repo_p)
+
+            _flush_smoothconv_state(done_flag=False)
             print(
-                f"   SmoothConv [{fi+1}/{len(chosen)}]: sessions={len(sessions)} | "
+                f"   SmoothConv [{len(completed_files)}/{len(chosen)}]: sessions={len(sessions)} | "
                 f"bc={len(bc_index)} | noise={len(noise_index)} | refs={len(ref_index)}",
                 flush=True,
             )
 
-    sessions_path.write_text(
-        "\n".join(json.dumps(s, ensure_ascii=False) for s in sessions) + ("\n" if sessions else ""),
-        encoding="utf-8",
-    )
-    bank_meta_path.write_text(
-        json.dumps({"backchannels": bc_index, "noises": noise_index, "speaker_refs": ref_index}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _flush_smoothconv_state(done_flag=True)
     return {
         "mode": "real_hf",
-        "files_processed": len(chosen),
+        "files_processed": len(completed_files),
         "smoothconv_sessions": len(sessions),
         "backchannels": len(bc_index),
         "noises": len(noise_index),
@@ -1320,7 +1504,7 @@ def ingest_semantic_vad_phrases(out_dir: Path, *, offline_mock: bool = False) ->
 def _self_distill_gemma4(
     questions: Sequence[str],
     base_model: str,
-    batch_size: int = 16,
+    batch_size: int = 0,
     *,
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
@@ -1404,7 +1588,7 @@ def ingest_real_spoken_qa(
     answer_mode: str = "self_distill",
     base_model: str = "google/gemma-4-E2B-it",
     teacher_model: str = "Qwen/Qwen2.5-32B-Instruct",
-    distill_batch_size: int = 16,
+    distill_batch_size: int = 0,
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
     audio_format: str = "flac",
@@ -1445,82 +1629,130 @@ def ingest_real_spoken_qa(
                 "answer_source": "mock",
                 "wav_path": rel_audio,
             })
-        qa_out_path.write_text(
-            "\n".join(json.dumps(x, ensure_ascii=False) for x in items) + ("\n" if items else ""),
-            encoding="utf-8",
-        )
+        _atomic_write_jsonl(qa_out_path, items)
         return {"real_qa_items": len(items), "answer_mode": "mock", "audio_format": audio_format}
 
-    from datasets import Audio, load_dataset
-
+    seen_q: set[str] = set()
     if qa_out_path.is_file():
-        cached_qa: List[Dict[str, Any]] = []
-        for ln in qa_out_path.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
+        try:
+            for ln in qa_out_path.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
                 row_c = json.loads(ln)
-                if row_c.get("wav_path") and (out_dir / str(row_c["wav_path"])).is_file():
-                    cached_qa.append(row_c)
-        if len(cached_qa) >= max_items:
-            items = cached_qa[:max_items]
+                wp_rel = str(row_c.get("wav_path") or "")
+                q_c = str(row_c.get("question") or "")
+                q_norm_c = _TRAJ_NORM_RE.sub("", q_c)
+                if wp_rel and (out_dir / wp_rel).is_file() and q_norm_c and q_norm_c not in seen_q:
+                    seen_q.add(q_norm_c)
+                    items.append(row_c)
+        except Exception:
+            items = []
+            seen_q = set()
 
-    if not items:
-        print(f"📥 Streaming up to {max_items} real Chinese spoken QA from `JerryAGENDD/chinese_speech_cosy_audio`...", flush=True)
+    if len(items) >= max_items:
+        items = items[:max_items]
+        print(f"♻️ Resuming cached CosyQA ({len(items)} items) without re-streaming.", flush=True)
+    else:
+        from datasets import Audio, load_dataset
+
+        start_count = len(items)
+        print(
+            f"📥 Streaming CosyQA up to {max_items} real Chinese spoken QA "
+            f"(resuming from {start_count}) from `JerryAGENDD/chinese_speech_cosy_audio`...",
+            flush=True,
+        )
         ds = load_dataset("JerryAGENDD/chinese_speech_cosy_audio", split="train", streaming=True)
         ds = ds.cast_column("audio", Audio(sampling_rate=SR_16K))
 
         ext = ".flac" if audio_format == "flac" else ".wav"
-        seen_q: set[str] = set()
-        for row in ds:
-            if len(items) >= max_items:
-                break
-            q = sanitize_spoken_text(str(row.get("transcript") or "").strip())
-            ds_ans = truncate_clean_spoken_sentences(str(row.get("answer") or "").strip(), max_chars=56)
-            aud = row.get("audio")
-            q_norm = _TRAJ_NORM_RE.sub("", q)
-            if not aud or not q_norm or q_norm in seen_q:
-                continue
-            if len(q) < 4 or len(q) > 65 or len(_ZH_CHAR_RE.findall(q)) < 3:
-                continue
-            arr = np.asarray(aud["array"], dtype=np.float32)
-            if arr.ndim > 1:
-                arr = arr.mean(axis=-1)
-            dur = len(arr) / float(SR_16K)
-            if dur < 0.7 or dur > 9.0 or not np.isfinite(arr).all():
-                continue
-            seen_q.add(q_norm)
-            idx = len(items)
-            norm_arr = _norm_rms(arr, 0.085)
-            rel_audio = f"audio_real_qa/qa_{idx:06d}{ext}"
-            if not (out_dir / rel_audio).is_file():
-                rel_audio = _write_ingested_audio(
-                    out_dir, f"audio_real_qa/qa_{idx:06d}", norm_arr, audio_format=audio_format, sr=SR_16K
+        new_since_flush = 0
+        next_file_idx = start_count
+        pending_futs: List[Any] = []
+
+        def _drain_pending() -> None:
+            for fut in pending_futs:
+                fut.result()
+            pending_futs.clear()
+
+        with ThreadPoolExecutor(max_workers=8) as enc_pool:
+            for row in ds:
+                if len(items) >= max_items:
+                    break
+                q = sanitize_spoken_text(str(row.get("transcript") or "").strip())
+                ds_ans = truncate_clean_spoken_sentences(str(row.get("answer") or "").strip(), max_chars=56)
+                aud = row.get("audio")
+                q_norm = _TRAJ_NORM_RE.sub("", q)
+                if not aud or not q_norm or q_norm in seen_q:
+                    continue
+                if len(q) < 4 or len(q) > 65 or len(_ZH_CHAR_RE.findall(q)) < 3:
+                    continue
+                arr = np.asarray(aud["array"], dtype=np.float32)
+                if arr.ndim > 1:
+                    arr = arr.mean(axis=-1)
+                dur = len(arr) / float(SR_16K)
+                if dur < 0.7 or dur > 9.0 or not np.isfinite(arr).all():
+                    continue
+                seen_q.add(q_norm)
+                idx = next_file_idx
+                while (out_dir / f"audio_real_qa/qa_{idx:06d}{ext}").is_file():
+                    idx += 1
+                next_file_idx = idx + 1
+                norm_arr = _norm_rms(arr, 0.085)
+                rel_audio = f"audio_real_qa/qa_{idx:06d}{ext}"
+                pending_futs.append(
+                    enc_pool.submit(
+                        _write_ingested_audio,
+                        out_dir,
+                        f"audio_real_qa/qa_{idx:06d}",
+                        norm_arr,
+                        audio_format,
+                        SR_16K,
+                    )
                 )
-            items.append({
-                "id": f"real_qa_{idx:06d}",
-                "question": q,
-                "dataset_answer": ds_ans,
-                "dur_sec": round(dur, 2),
-                "wav_path": rel_audio,
-            })
-            if 3.0 <= dur <= 6.2 and len(extra_refs) < 100:
-                rp = ref_dir / f"cosy_ref_{len(extra_refs):04d}.wav"
-                sf.write(str(rp), norm_arr, SR_16K)
-                extra_refs.append({"wav_path": str(rp.relative_to(out_dir)), "text": q, "speaker": f"cosy_{idx}"})
-            if (idx + 1) % 1000 == 0 or idx + 1 == max_items:
-                print(f"   Streamed {idx+1}/{max_items} real Chinese spoken questions...", flush=True)
+                items.append({
+                    "id": f"real_qa_{idx:06d}",
+                    "question": q,
+                    "dataset_answer": ds_ans,
+                    "dur_sec": round(dur, 2),
+                    "wav_path": rel_audio,
+                })
+                if 3.0 <= dur <= 6.2 and len(extra_refs) < 100:
+                    rp = ref_dir / f"cosy_ref_{len(extra_refs):04d}.wav"
+                    pending_futs.append(enc_pool.submit(sf.write, str(rp), norm_arr, SR_16K))
+                    extra_refs.append({"wav_path": str(rp.relative_to(out_dir)), "text": q, "speaker": f"cosy_{idx}"})
+                new_since_flush += 1
+                if len(pending_futs) >= 64:
+                    _drain_pending()
+                if len(items) % 1000 == 0 or len(items) == max_items:
+                    print(f"   Streamed {len(items)}/{max_items} real Chinese spoken questions...", flush=True)
+                if new_since_flush >= 2000:
+                    _drain_pending()
+                    _atomic_write_jsonl(qa_out_path, items)
+                    new_since_flush = 0
+            _drain_pending()
 
-        qa_out_path.write_text(
-            "\n".join(json.dumps(x, ensure_ascii=False) for x in items) + ("\n" if items else ""),
-            encoding="utf-8",
-        )
+        _atomic_write_jsonl(qa_out_path, items)
 
-    if extra_refs and bank_meta_path.is_file():
-        bm = json.loads(bank_meta_path.read_text(encoding="utf-8"))
-        bm.setdefault("speaker_refs", []).extend(extra_refs)
-        bank_meta_path.write_text(json.dumps(bm, ensure_ascii=False, indent=2), encoding="utf-8")
+    if extra_refs:
+        bm = json.loads(bank_meta_path.read_text(encoding="utf-8")) if bank_meta_path.is_file() else {
+            "backchannels": [],
+            "noises": [],
+            "speaker_refs": [],
+        }
+        existing_ref_paths = {str(r.get("wav_path") or "") for r in bm.get("speaker_refs", [])}
+        for ref in extra_refs:
+            if ref["wav_path"] not in existing_ref_paths:
+                bm.setdefault("speaker_refs", []).append(ref)
+                existing_ref_paths.add(ref["wav_path"])
+        _atomic_write_json(bank_meta_path, bm)
 
     fb_map = {it["question"]: it.get("dataset_answer", "") for it in items if it.get("dataset_answer")}
-    cache: Dict[str, Dict[str, str]] = json.loads(ans_cache_path.read_text(encoding="utf-8")) if ans_cache_path.is_file() else {}
+    cache: Dict[str, Dict[str, str]] = {}
+    if ans_cache_path.is_file():
+        try:
+            cache = json.loads(ans_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
     missing = [it["question"] for it in items if it["question"] not in cache]
     if missing:
         if answer_mode == "dataset":
@@ -1528,7 +1760,7 @@ def ingest_real_spoken_qa(
                 if it["question"] not in cache:
                     ans_d = it.get("dataset_answer") or _question_specific_fallback(it["question"], idx)
                     cache[it["question"]] = {"answer": ans_d, "source": "dataset"}
-            ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+            _atomic_write_json(ans_cache_path, cache, indent=1)
         elif answer_mode == "self_distill":
             own_dist = distiller is None
             dist_use = (
@@ -1550,7 +1782,7 @@ def ingest_real_spoken_qa(
                     )
                     for q, a in sd.items():
                         cache[q] = {"answer": a, "source": "gemma4_self_distill"}
-                    ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+                    _atomic_write_json(ans_cache_path, cache, indent=1)
             finally:
                 if own_dist:
                     dist_use.close()
@@ -1569,14 +1801,14 @@ def ingest_real_spoken_qa(
                 )
                 for q, a in sd.items():
                     cache[q] = {"answer": a, "source": "gemma4_self_distill"}
-                ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+                _atomic_write_json(ans_cache_path, cache, indent=1)
             if tc_qs:
                 if distiller is not None:
                     distiller.close()
                 tc = _polish_with_local_teacher(tc_qs, teacher_model)
                 for q, a in tc.items():
                     cache[q] = {"answer": a, "source": f"teacher:{teacher_model}"}
-                ans_cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+                _atomic_write_json(ans_cache_path, cache, indent=1)
 
     for idx, it in enumerate(items):
         fb_default = it["dataset_answer"] or _question_specific_fallback(it["question"], idx)
@@ -1584,10 +1816,7 @@ def ingest_real_spoken_qa(
         it["answer"] = truncate_clean_spoken_sentences(c["answer"], max_chars=56) or _question_specific_fallback(it["question"], idx)
         it["answer_source"] = c["source"]
 
-    qa_out_path.write_text(
-        "\n".join(json.dumps(x, ensure_ascii=False) for x in items) + ("\n" if items else ""),
-        encoding="utf-8",
-    )
+    _atomic_write_jsonl(qa_out_path, items)
     return {
         "real_qa_items": len(items),
         "extra_speaker_refs": len(extra_refs),
@@ -1956,7 +2185,7 @@ def stream_real_multi_turn_trajectories(
 def _distill_multi_turn_gemma4(
     trajectories: List[Dict[str, Any]],
     base_model: str,
-    batch_size: int = 16,
+    batch_size: int = 0,
     cache_path: Optional[Path] = None,
     *,
     distill_backend: str = "auto",
@@ -1984,7 +2213,7 @@ def _distill_multi_turn_gemma4(
             "你是温暖自然的全双工中文语音伙伴。请根据上下文用1到2句简短地道口语回应用户，"
             "每次不超过48字，严禁Markdown符号、星号、分点列表或生硬套话。"
         )
-        step_chunk = 2048 if dist.backend == "vllm" else max(1, batch_size)
+        step_chunk = 2048 if dist.backend == "vllm" else max(1024, dist.batch_size * 16)
         print(
             f"🧠 Multi-turn in-context self-distilling {len(todo_indices)} daily chats via `{dist.backend}` ({base_model})...",
             flush=True,
@@ -2002,7 +2231,16 @@ def _distill_multi_turn_gemma4(
                     prompts: List[str] = []
                     for idx in active_idxs:
                         turns = trajectories[idx]["turns"]
-                        parts = [f"<|turn>system\n{sys_p}<turn|>\n"]
+                        is_non_final = t_step < len(turns) - 1
+                        partner_hint = str(turns[t_step].get("partner_hint") or "").strip() if is_non_final else ""
+                        if partner_hint:
+                            turn_sys_p = (
+                                f"{sys_p}\n"
+                                f"本轮回答请自然顺应以下对话走向，保证用户下一句能流畅衔接，不可照抄原话：{partner_hint[:60]}"
+                            )
+                        else:
+                            turn_sys_p = sys_p
+                        parts = [f"<|turn>system\n{turn_sys_p}<turn|>\n"]
                         for prev_k in range(t_step):
                             parts.append(f"<|turn>user\n{turns[prev_k]['user']}<turn|>\n")
                             parts.append(f"<|turn>model\n{gen_replies[idx][prev_k]}<turn|>\n")
@@ -2023,12 +2261,8 @@ def _distill_multi_turn_gemma4(
 
                 for idx in batch_idxs:
                     cache[_traj_key(trajectories[idx])] = gen_replies[idx]
-                if cache_path is not None and (
-                    dist.backend == "vllm"
-                    or (bi // step_chunk + 1) % 5 == 0
-                    or bi + step_chunk >= len(todo_indices)
-                ):
-                    cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+                if cache_path is not None:
+                    _atomic_write_json(cache_path, cache, indent=1)
         finally:
             if own_distiller:
                 dist.close()
@@ -2038,14 +2272,20 @@ def _distill_multi_turn_gemma4(
         replies = cache.get(_traj_key(tr))
         turns_out: List[Dict[str, Any]] = []
         for ti, t in enumerate(tr["turns"]):
-            ans = replies[ti] if (replies and ti < len(replies)) else t["assistant"]
+            ans = replies[ti] if (replies and ti < len(replies)) else str(t.get("assistant") or "")
             clean_ans = truncate_clean_spoken_sentences(ans, max_chars=52)
             if len(clean_ans) < 4:
                 clean_ans = _question_specific_fallback(t["user"], i * 4 + ti)
-            row = {
+            row: Dict[str, Any] = {
                 "user": t["user"],
                 "assistant": clean_ans,
             }
+            if t.get("wav_path"):
+                row["wav_path"] = t["wav_path"]
+            if t.get("hesitation_wav1") and t.get("hesitation_wav2"):
+                row["hesitation_wav1"] = t["hesitation_wav1"]
+                row["hesitation_wav2"] = t["hesitation_wav2"]
+                row["hesitation_pause_sec"] = float(t.get("hesitation_pause_sec", 1.0))
             if t.get("hesitation_part1") and t.get("hesitation_part2"):
                 row["hesitation_part1"] = t["hesitation_part1"]
                 row["hesitation_part2"] = t["hesitation_part2"]
@@ -2059,12 +2299,795 @@ def _distill_multi_turn_gemma4(
     return out_items
 
 
+def _parse_ramc_transcript(txt_path: Path) -> Tuple[List[Tuple[float, float, str, str, bool]], List[Tuple[float, float]]]:
+    speech_segs: List[Tuple[float, float, str, str, bool]] = []
+    noise_spans: List[Tuple[float, float]] = []
+    for raw_ln in txt_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = raw_ln.rstrip("\r\n")
+        if not ln.strip() or "爱数智慧" in ln:
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 2:
+            continue
+        m = _RAMC_TS_RE.match(parts[0].strip())
+        if not m:
+            continue
+        st = float(m.group(1))
+        en = float(m.group(2))
+        if en <= st or st < 0.0:
+            continue
+        spk = parts[1].strip()
+        if spk == _RAMC_NOISE_SPEAKER:
+            noise_spans.append((st, en))
+            continue
+        if len(parts) < 4:
+            continue
+        raw_txt = parts[3].strip()
+        has_bad = any(tok in raw_txt for tok in _RAMC_REJECT_TOKENS) or ("[" in raw_txt and "]" in raw_txt)
+        clean = "" if has_bad else sanitize_spoken_text(raw_txt)
+        speech_segs.append((st, en, spk, clean, bool(clean)))
+    speech_segs.sort(key=lambda x: (x[0], x[1]))
+    return speech_segs, noise_spans
+
+
+def _slice_ramc_conversation_worker(
+    args: Tuple[str, str, str, str, str, int, int, int, bool, int],
+) -> Dict[str, Any]:
+    (
+        conv_id,
+        txt_path_str,
+        wav_path_str,
+        out_dir_str,
+        audio_format,
+        max_bc_file,
+        max_noise_file,
+        max_barge_file,
+        cleanup_raw,
+        conv_seed,
+    ) = args
+    txt_p = Path(txt_path_str)
+    wav_p = Path(wav_path_str)
+    out_dir = Path(out_dir_str)
+    local_rng = random.Random(conv_seed)
+    daily_out: List[Dict[str, Any]] = []
+    barge_out: List[Dict[str, Any]] = []
+    bc_out: List[Dict[str, Any]] = []
+    noise_out: List[str] = []
+
+    try:
+        speech_segs, noise_spans = _parse_ramc_transcript(txt_p)
+        if not speech_segs:
+            return {"conv_id": conv_id, "daily": [], "barge": [], "backchannels": [], "noises": []}
+        wav_raw, sr = sf.read(str(wav_p), dtype="float32")
+        if wav_raw.ndim > 1:
+            wav_raw = wav_raw.mean(axis=-1)
+        wav = _resample_1d(wav_raw, int(sr), SR_16K) if int(sr) != SR_16K else np.asarray(wav_raw, dtype=np.float32)
+        n_samples = len(wav)
+        if n_samples < UNIT_SAMPLES:
+            return {"conv_id": conv_id, "daily": [], "barge": [], "backchannels": [], "noises": []}
+
+        noise_dir = out_dir / "acoustic_bank" / "noises"
+        bc_dir = out_dir / "acoustic_bank" / "backchannels"
+        noise_dir.mkdir(parents=True, exist_ok=True)
+        bc_dir.mkdir(parents=True, exist_ok=True)
+
+        for st_n, en_n in noise_spans:
+            if len(noise_out) >= max_noise_file:
+                break
+            if en_n - st_n < 1.0:
+                continue
+            s0 = max(0, int(round(st_n * SR_16K)))
+            s1 = s0 + UNIT_SAMPLES
+            if s1 > n_samples:
+                continue
+            clip = wav[s0:s1]
+            if not np.isfinite(clip).all():
+                continue
+            clip_c = clip - float(np.mean(clip))
+            rms = float(np.sqrt(np.mean(clip_c**2)))
+            if 0.0005 <= rms <= 0.04:
+                np_out = noise_dir / f"ramc_noise_{conv_id}_{len(noise_out):02d}.wav"
+                sf.write(str(np_out), np.clip(clip, -0.95, 0.95).astype(np.float32), SR_16K)
+                noise_out.append(str(np_out.relative_to(out_dir)))
+
+        non_overlap: List[Tuple[float, float, str, str]] = []
+        for idx_s, (st, en, spk, clean, is_clean) in enumerate(speech_segs):
+            if not is_clean:
+                continue
+            overlapped = False
+            for j in range(idx_s - 1, -1, -1):
+                st2, en2, spk2, _, _ = speech_segs[j]
+                if en2 <= st:
+                    if st - en2 > 15.0:
+                        break
+                    continue
+                if spk2 != spk and st2 < en and en2 > st:
+                    overlapped = True
+                    break
+            if not overlapped:
+                for j in range(idx_s + 1, len(speech_segs)):
+                    st2, en2, spk2, _, _ = speech_segs[j]
+                    if st2 >= en:
+                        break
+                    if spk2 != spk and st2 < en and en2 > st:
+                        overlapped = True
+                        break
+            if not overlapped:
+                non_overlap.append((st, en, spk, clean))
+
+        collapsed: List[Dict[str, Any]] = []
+        for st, en, spk, txt in non_overlap:
+            if collapsed:
+                prev = collapsed[-1]
+                gap = st - prev["end"]
+                merged_dur = en - prev["start"]
+                merged_txt = prev["text"] + ("，" if prev["text"][-1] not in "，。！？?!" else "") + txt
+                if prev["spk"] == spk and 0.0 <= gap <= 2.2 and merged_dur <= 9.0 and len(merged_txt) <= 68:
+                    prev["end"] = en
+                    prev["text"] = merged_txt
+                    prev["segs"].append((st, en, txt))
+                    continue
+            collapsed.append({
+                "spk": spk,
+                "start": st,
+                "end": en,
+                "text": txt,
+                "segs": [(st, en, txt)],
+            })
+
+        def _extract_valid_clip(st_s: float, en_s: float, target_rms: float = 0.085) -> Optional[np.ndarray]:
+            s0 = max(0, int(round(st_s * SR_16K)))
+            s1 = min(n_samples, int(round(en_s * SR_16K)))
+            if s1 - s0 < int(0.20 * SR_16K):
+                return None
+            seg = wav[s0:s1]
+            if not np.isfinite(seg).all():
+                return None
+            seg_c = seg - float(np.mean(seg))
+            if float(np.sqrt(np.mean(seg_c**2))) < 0.002:
+                return None
+            normed = _norm_rms(seg, target_rms)
+            if is_mock_harmonic_tone(normed, sr=SR_16K):
+                return None
+            return normed
+
+        def _find_hesitation_split(turn_obj: Dict[str, Any]) -> Optional[Tuple[float, float, float, float, float]]:
+            segs = turn_obj["segs"]
+            if len(segs) < 2:
+                return None
+            best: Optional[Tuple[float, float, float, float, float, float]] = None
+            for k in range(len(segs) - 1):
+                gap = segs[k + 1][0] - segs[k][1]
+                if not (0.65 <= gap <= 1.65):
+                    continue
+                p1_s, p1_e = segs[0][0], segs[k][1]
+                p2_s, p2_e = segs[k + 1][0], segs[-1][1]
+                if (p1_e - p1_s) >= 0.40 and (p2_e - p2_s) >= 0.40:
+                    score = abs(gap - 1.1)
+                    if best is None or score < best[0]:
+                        best = (score, p1_s, p1_e, p2_s, p2_e, gap)
+            if best is None:
+                return None
+            return best[1], best[2], best[3], best[4], best[5]
+
+        used_user_turn_idxs: set[int] = set()
+        used_window_turn_idxs: set[int] = set()
+        idx = 0
+        win_i = 0
+        while idx + 4 <= len(collapsed):
+            n_u = 3 if (idx + 6 <= len(collapsed) and local_rng.random() < 0.25) else 2
+            stride = 2 * n_u
+            if idx + stride > len(collapsed):
+                n_u = 2
+                stride = 4
+            block = collapsed[idx : idx + stride]
+            spk_u = block[0]["spk"]
+            spk_p = block[1]["spk"]
+            if spk_u == spk_p:
+                idx += 1
+                continue
+            alt_ok = all(block[2 * k]["spk"] == spk_u and block[2 * k + 1]["spk"] == spk_p for k in range(n_u))
+            if not alt_ok:
+                idx += 1
+                continue
+
+            emitted_any = False
+            for view_off in (0, 1):
+                prepared_turns: List[Tuple[int, Dict[str, Any], np.ndarray, Optional[Tuple[np.ndarray, np.ndarray, float]], str]] = []
+                view_ok = True
+                for k in range(n_u):
+                    u_pos = 2 * k + view_off
+                    ut = block[u_pos]
+                    pt = block[u_pos + 1] if (u_pos + 1) < stride else None
+                    dur_u = ut["end"] - ut["start"]
+                    u_txt = ut["text"]
+                    p_txt = pt["text"] if pt is not None else ""
+                    if not (0.7 <= dur_u <= 9.0) or not (4 <= len(u_txt) <= 68) or len(_ZH_CHAR_RE.findall(u_txt)) < 3:
+                        view_ok = False
+                        break
+                    if k < n_u - 1 and len(p_txt) < 2:
+                        view_ok = False
+                        break
+                    w_full = _extract_valid_clip(ut["start"], ut["end"], target_rms=0.085)
+                    if w_full is None:
+                        view_ok = False
+                        break
+                    hes_pair: Optional[Tuple[np.ndarray, np.ndarray, float]] = None
+                    hes_bounds = _find_hesitation_split(ut)
+                    if hes_bounds is not None:
+                        w1 = _extract_valid_clip(hes_bounds[0], hes_bounds[1], target_rms=0.085)
+                        w2 = _extract_valid_clip(hes_bounds[2], hes_bounds[3], target_rms=0.085)
+                        if w1 is not None and w2 is not None:
+                            hes_pair = (w1, w2, hes_bounds[4])
+                    prepared_turns.append((idx + u_pos, ut, w_full, hes_pair, p_txt))
+
+                if not view_ok:
+                    continue
+
+                turns_meta: List[Dict[str, Any]] = []
+                for k, (abs_i, ut, w_full, hes_pair, p_txt) in enumerate(prepared_turns):
+                    rel_w = _write_ingested_audio(
+                        out_dir, f"audio_ramc/{conv_id}_d{win_i:03d}_t{k}", w_full, audio_format=audio_format, sr=SR_16K
+                    )
+                    t_row: Dict[str, Any] = {
+                        "user": ut["text"],
+                        "assistant": truncate_clean_spoken_sentences(p_txt, max_chars=52) or "",
+                        "wav_path": rel_w,
+                    }
+                    if k < n_u - 1 and p_txt:
+                        t_row["partner_hint"] = p_txt[:80]
+                    if hes_pair is not None:
+                        rel_h1 = _write_ingested_audio(
+                            out_dir, f"audio_ramc/{conv_id}_d{win_i:03d}_t{k}_h1", hes_pair[0], audio_format=audio_format, sr=SR_16K
+                        )
+                        rel_h2 = _write_ingested_audio(
+                            out_dir, f"audio_ramc/{conv_id}_d{win_i:03d}_t{k}_h2", hes_pair[1], audio_format=audio_format, sr=SR_16K
+                        )
+                        t_row["hesitation_wav1"] = rel_h1
+                        t_row["hesitation_wav2"] = rel_h2
+                        t_row["hesitation_pause_sec"] = round(hes_pair[2], 3)
+                    turns_meta.append(t_row)
+                    used_user_turn_idxs.add(abs_i)
+
+                daily_out.append({
+                    "category": "magicdata_ramc_daily",
+                    "conv_id": conv_id,
+                    "turns": turns_meta,
+                })
+                win_i += 1
+                emitted_any = True
+
+            if not emitted_any:
+                idx += 1
+                continue
+            for k in range(stride):
+                used_window_turn_idxs.add(idx + k)
+            idx += stride
+
+        candidate_order = [i for i in range(len(collapsed)) if i not in used_window_turn_idxs] + [
+            i for i in range(len(collapsed)) if i in used_window_turn_idxs and i not in used_user_turn_idxs
+        ]
+        for ti in candidate_order:
+            if len(barge_out) >= max_barge_file:
+                break
+            ut = collapsed[ti]
+            dur_u = ut["end"] - ut["start"]
+            u_txt = ut["text"]
+            if not (0.8 <= dur_u <= 4.5) or not (5 <= len(u_txt) <= 34) or len(_ZH_CHAR_RE.findall(u_txt)) < 4:
+                continue
+            w_b = _extract_valid_clip(ut["start"], ut["end"], target_rms=0.085)
+            if w_b is None:
+                continue
+            rel_b = _write_ingested_audio(
+                out_dir, f"audio_ramc/{conv_id}_b{len(barge_out):03d}", w_b, audio_format=audio_format, sr=SR_16K
+            )
+            barge_out.append({
+                "id": f"ramc_barge_{conv_id}_{len(barge_out):03d}",
+                "question": u_txt,
+                "dur_sec": round(dur_u, 2),
+                "wav_path": rel_b,
+            })
+            used_user_turn_idxs.add(ti)
+
+        for ti in range(len(collapsed)):
+            if len(bc_out) >= max_bc_file:
+                break
+            if ti in used_user_turn_idxs:
+                continue
+            ut = collapsed[ti]
+            dur_u = ut["end"] - ut["start"]
+            u_txt = ut["text"]
+            if not (0.22 <= dur_u <= 0.95) or not (1 <= len(u_txt) <= 6) or len(_ZH_CHAR_RE.findall(u_txt)) < 1:
+                continue
+            w_bc = _extract_valid_clip(ut["start"], ut["end"], target_rms=0.075)
+            if w_bc is None:
+                continue
+            wp_bc = bc_dir / f"ramc_bc_{conv_id}_{len(bc_out):02d}.wav"
+            sf.write(str(wp_bc), w_bc, SR_16K)
+            bc_out.append({"wav_path": str(wp_bc.relative_to(out_dir)), "text": u_txt})
+            used_user_turn_idxs.add(ti)
+
+        return {
+            "conv_id": conv_id,
+            "daily": daily_out,
+            "barge": barge_out,
+            "backchannels": bc_out,
+            "noises": noise_out,
+        }
+    except Exception:
+        return {"conv_id": conv_id, "daily": [], "barge": [], "backchannels": [], "noises": []}
+    finally:
+        if cleanup_raw:
+            wav_p.unlink(missing_ok=True)
+            txt_p.unlink(missing_ok=True)
+
+
+def _merge_ramc_acoustic_bank(
+    out_dir: Path,
+    ramc_bcs: Sequence[Dict[str, Any]],
+    ramc_noises: Sequence[str],
+) -> Tuple[int, int]:
+    bank_meta_path = out_dir / "acoustic_bank" / "bank_index.json"
+    bm: Dict[str, Any] = {"backchannels": [], "noises": [], "speaker_refs": []}
+    if bank_meta_path.is_file():
+        try:
+            bm = json.loads(bank_meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            bm = {"backchannels": [], "noises": [], "speaker_refs": []}
+
+    existing_bc_paths = {str(x.get("wav_path") or "") for x in bm.get("backchannels", [])}
+    added_bc = 0
+    for bc in ramc_bcs:
+        wp = str(bc.get("wav_path") or "")
+        if wp and wp not in existing_bc_paths and (out_dir / wp).is_file():
+            bm.setdefault("backchannels", []).append(bc)
+            existing_bc_paths.add(wp)
+            added_bc += 1
+
+    existing_noise_paths = {str(x) for x in bm.get("noises", [])}
+    added_noise = 0
+    for np_rel in ramc_noises:
+        if np_rel and np_rel not in existing_noise_paths and (out_dir / np_rel).is_file():
+            bm.setdefault("noises", []).append(np_rel)
+            existing_noise_paths.add(np_rel)
+            added_noise += 1
+
+    _atomic_write_json(bank_meta_path, bm)
+    return added_bc, added_noise
+
+
+def ingest_magicdata_ramc(
+    out_dir: Path,
+    *,
+    max_daily_sessions: int = 21000,
+    max_barge_items: int = 6500,
+    splits: Tuple[str, ...] = ("train", "dev"),
+    audio_format: str = "flac",
+    base_model: str = "google/gemma-4-E2B-it",
+    distill_batch_size: int = 0,
+    distill_backend: str = "auto",
+    distiller: Optional[Gemma4Distiller] = None,
+    workers: int = 8,
+    offline_mock: bool = False,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Ingest 100% real human Mandarin dialogues, barge-ins & acoustics from `EaseZh/magicdata_ramc`."""
+    for sp in splits:
+        if sp not in ("train", "dev"):
+            raise ValueError(f"Forbidden or unknown RAMC split `{sp}`; only train/dev are permitted.")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "audio_ramc").mkdir(parents=True, exist_ok=True)
+    (out_dir / "acoustic_bank" / "backchannels").mkdir(parents=True, exist_ok=True)
+    (out_dir / "acoustic_bank" / "noises").mkdir(parents=True, exist_ok=True)
+
+    rng = random.Random(seed)
+    daily_out_path = out_dir / "daily_chat_items.jsonl"
+    barge_out_path = out_dir / "ramc_barge_items.jsonl"
+    manifest_path = out_dir / "ramc_raw_manifest.json"
+    daily_cache_path = out_dir / "daily_chat_cache.json"
+    barge_cache_path = out_dir / "ramc_barge_cache.json"
+
+    daily_raw: List[Dict[str, Any]] = []
+    barge_raw: List[Dict[str, Any]] = []
+    ramc_bcs: List[Dict[str, Any]] = []
+    ramc_noises: List[str] = []
+    resumed_raw = False
+
+    if manifest_path.is_file():
+        try:
+            mf = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cand_daily: List[Dict[str, Any]] = []
+            for tr in mf.get("daily_raw", []):
+                turns_v: List[Dict[str, Any]] = []
+                all_ok = True
+                for t in tr.get("turns", []):
+                    wp = str(t.get("wav_path") or "")
+                    if not wp or not (out_dir / wp).is_file():
+                        all_ok = False
+                        break
+                    t_clean = dict(t)
+                    h1 = str(t_clean.get("hesitation_wav1") or "")
+                    h2 = str(t_clean.get("hesitation_wav2") or "")
+                    if not (h1 and h2 and (out_dir / h1).is_file() and (out_dir / h2).is_file()):
+                        t_clean.pop("hesitation_wav1", None)
+                        t_clean.pop("hesitation_wav2", None)
+                        t_clean.pop("hesitation_pause_sec", None)
+                    turns_v.append(t_clean)
+                if all_ok and len(turns_v) >= 2:
+                    cand_daily.append({**tr, "turns": turns_v})
+
+            cand_barge = [
+                it for it in mf.get("barge_raw", [])
+                if it.get("wav_path") and (out_dir / str(it["wav_path"])).is_file()
+            ]
+            min_resume = min(max_daily_sessions, 1) if offline_mock else min(max_daily_sessions, 1000)
+            if len(cand_daily) >= min_resume:
+                daily_raw = cand_daily[:max_daily_sessions]
+                barge_raw = cand_barge[:max_barge_items]
+                resumed_raw = True
+                print(
+                    f"♻️ Resuming cached RAMC manifest ({len(daily_raw)} daily | {len(barge_raw)} barge) "
+                    "without re-downloading tar archives.",
+                    flush=True,
+                )
+        except Exception:
+            resumed_raw = False
+
+    if not resumed_raw and offline_mock:
+        mock_daily_n = max_daily_sessions if max_daily_sessions <= 300 else 120
+        mock_barge_n = max_barge_items if max_barge_items <= 300 else 60
+        base_trajs = _expand_daily_chat_trajectories(mock_daily_n, rng)
+        for di, tr in enumerate(base_trajs):
+            turns_m: List[Dict[str, Any]] = []
+            for ti, t in enumerate(tr["turns"]):
+                u_txt = str(t["user"])
+                dur_u = max(0.85, min(3.8, 0.14 * max(5, len(u_txt))))
+                w_full = synth_broadband_speech_proxy(f"ramc_d_{di}_{ti}:{u_txt}", dur_u, target_rms=0.085)
+                rel_w = _write_ingested_audio(
+                    out_dir, f"audio_ramc/mock_d{di:04d}_t{ti}", w_full, audio_format=audio_format, sr=SR_16K
+                )
+                row_m: Dict[str, Any] = {
+                    "user": u_txt,
+                    "assistant": str(t.get("assistant") or ""),
+                    "wav_path": rel_w,
+                }
+                if ti < len(tr["turns"]) - 1:
+                    row_m["partner_hint"] = str(t.get("assistant") or "")
+                if (t.get("hesitation_part1") and t.get("hesitation_part2")) or (ti == 0 and di % 3 == 0):
+                    w_h1 = synth_broadband_speech_proxy(f"ramc_h1_{di}_{ti}:{u_txt}", 0.72, target_rms=0.085)
+                    w_h2 = synth_broadband_speech_proxy(f"ramc_h2_{di}_{ti}:{u_txt}", 0.78, target_rms=0.085)
+                    row_m["hesitation_wav1"] = _write_ingested_audio(
+                        out_dir, f"audio_ramc/mock_d{di:04d}_t{ti}_h1", w_h1, audio_format=audio_format, sr=SR_16K
+                    )
+                    row_m["hesitation_wav2"] = _write_ingested_audio(
+                        out_dir, f"audio_ramc/mock_d{di:04d}_t{ti}_h2", w_h2, audio_format=audio_format, sr=SR_16K
+                    )
+                    row_m["hesitation_pause_sec"] = round(rng.uniform(0.75, 1.45), 3)
+                turns_m.append(row_m)
+            daily_raw.append({"category": "magicdata_ramc_daily", "turns": turns_m})
+
+        for bi in range(mock_barge_n):
+            q_b, a_b = MOCK_QA_POOL[bi % len(MOCK_QA_POOL)]
+            q_short = q_b[:26]
+            dur_b = 1.15 + 0.15 * (bi % 7)
+            w_b = synth_broadband_speech_proxy(f"ramc_b_{bi}:{q_short}", dur_b, target_rms=0.085)
+            rel_b = _write_ingested_audio(
+                out_dir, f"audio_ramc/mock_b{bi:04d}", w_b, audio_format=audio_format, sr=SR_16K
+            )
+            barge_raw.append({
+                "id": f"ramc_barge_{bi:06d}",
+                "question": q_short,
+                "answer": truncate_clean_spoken_sentences(a_b, max_chars=52),
+                "dur_sec": round(dur_b, 2),
+                "wav_path": rel_b,
+            })
+
+        bc_dir = out_dir / "acoustic_bank" / "backchannels"
+        noise_dir = out_dir / "acoustic_bank" / "noises"
+        for ci, ph in enumerate(DEFAULT_BACKCHANNEL_PHRASES[:6]):
+            wp = bc_dir / f"ramc_bc_mock_{ci:02d}.wav"
+            sf.write(str(wp), synth_broadband_speech_proxy(f"ramc_bc:{ph}", 0.45, target_rms=0.075), SR_16K)
+            ramc_bcs.append({"wav_path": str(wp.relative_to(out_dir)), "text": ph})
+        for ni in range(4):
+            wp = noise_dir / f"ramc_noise_mock_{ni:02d}.wav"
+            np_r = np.random.RandomState(900 + ni)
+            b_lp, a_lp = butter(1, 900.0 / (0.5 * SR_16K), btype="lowpass")
+            w_n = lfilter(b_lp, a_lp, np_r.randn(UNIT_SAMPLES).astype(np.float32)).astype(np.float32) * 0.01
+            sf.write(str(wp), w_n, SR_16K)
+            ramc_noises.append(str(wp.relative_to(out_dir)))
+
+        _merge_ramc_acoustic_bank(out_dir, ramc_bcs, ramc_noises)
+        _atomic_write_json(
+            manifest_path,
+            {
+                "daily_raw": daily_raw,
+                "barge_raw": barge_raw,
+                "splits": list(splits),
+                "ramc_backchannels": len(ramc_bcs),
+                "ramc_noises": len(ramc_noises),
+            },
+            indent=1,
+        )
+
+    elif not resumed_raw:
+        from huggingface_hub import hf_hub_download
+
+        seen_first_user: set[str] = set()
+        seen_user_keys: set[str] = set()
+        seen_barge_q: set[str] = set()
+        eff_workers = max(1, int(workers))
+        extract_dir = out_dir / "_ramc_extract"
+
+        def _accept_worker_result(res: Dict[str, Any]) -> None:
+            for tr in res.get("daily", []):
+                if len(daily_raw) >= max_daily_sessions:
+                    break
+                turns_c = tr.get("turns") or []
+                if len(turns_c) < 2:
+                    continue
+                u_first = _TRAJ_NORM_RE.sub("", str(turns_c[0].get("user") or ""))
+                u_key = "||".join(_TRAJ_NORM_RE.sub("", str(t.get("user") or "")) for t in turns_c)
+                if not u_first or not u_key or u_first in seen_first_user or u_key in seen_user_keys:
+                    continue
+                seen_first_user.add(u_first)
+                seen_user_keys.add(u_key)
+                daily_raw.append(tr)
+
+            for it in res.get("barge", []):
+                if len(barge_raw) >= max_barge_items:
+                    break
+                q_norm = _TRAJ_NORM_RE.sub("", str(it.get("question") or ""))
+                if not q_norm or q_norm in seen_barge_q:
+                    continue
+                seen_barge_q.add(q_norm)
+                barge_raw.append(it)
+
+            for bc in res.get("backchannels", []):
+                if len(ramc_bcs) < 240:
+                    ramc_bcs.append(bc)
+            for np_rel in res.get("noises", []):
+                if len(ramc_noises) < 160:
+                    ramc_noises.append(np_rel)
+
+        for sp_idx, sp in enumerate(splits):
+            if len(daily_raw) >= max_daily_sessions and len(barge_raw) >= max_barge_items:
+                break
+            print(f"📥 Downloading `EaseZh/magicdata_ramc` `{sp}.tar.gz`...", flush=True)
+            tar_local = hf_hub_download("EaseZh/magicdata_ramc", filename=f"{sp}.tar.gz", repo_type="dataset")
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            txt_dir = extract_dir / "txt"
+            wav_dir = extract_dir / "wav"
+            txt_dir.mkdir(parents=True, exist_ok=True)
+            wav_dir.mkdir(parents=True, exist_ok=True)
+
+            max_barge_per_file = max(35, int(math.ceil(max_barge_items / 260.0)) + 25)
+            txt_ready: Dict[str, Path] = {}
+            wav_ready: Dict[str, Path] = {}
+            submitted_ids: set[str] = set()
+            processed_convs = 0
+            in_flight: List[Any] = []
+
+            def _make_job(cid: str) -> Tuple[str, str, str, str, str, int, int, int, bool, int]:
+                c_hash = int(hashlib.md5(f"{seed}:{sp}:{cid}".encode("utf-8")).hexdigest()[:8], 16)
+                rem_bc = 3 if len(ramc_bcs) < 240 else 0
+                rem_ns = 2 if len(ramc_noises) < 160 else 0
+                rem_bg = max_barge_per_file if len(barge_raw) < max_barge_items else 0
+                return (
+                    f"{sp}_{cid}",
+                    str(txt_ready[cid]),
+                    str(wav_ready[cid]),
+                    str(out_dir),
+                    audio_format,
+                    rem_bc,
+                    rem_ns,
+                    rem_bg,
+                    True,
+                    c_hash,
+                )
+
+            try:
+                pool_ctx = (
+                    ProcessPoolExecutor(max_workers=eff_workers, mp_context=multiprocessing.get_context("spawn"))
+                    if eff_workers > 1
+                    else None
+                )
+                try:
+                    with tarfile.open(tar_local, "r|gz") as tf:
+                        for member in tf:
+                            if not member.isfile():
+                                continue
+                            low_name = member.name.lower()
+                            is_txt = low_name.endswith(".txt") and "/txt/" in f"/{low_name}"
+                            is_wav = low_name.endswith(".wav") and "/wav/" in f"/{low_name}"
+                            if not (is_txt or is_wav):
+                                continue
+                            if len(daily_raw) >= max_daily_sessions and len(barge_raw) >= max_barge_items:
+                                break
+
+                            cid = Path(member.name).stem
+                            dst = (txt_dir / f"{cid}.txt") if is_txt else (wav_dir / f"{cid}.wav")
+                            f_obj = tf.extractfile(member)
+                            if f_obj is None:
+                                continue
+                            with f_obj, open(dst, "wb") as out_f:
+                                shutil.copyfileobj(f_obj, out_f, length=1024 * 1024)
+                            if is_txt:
+                                txt_ready[cid] = dst
+                            else:
+                                wav_ready[cid] = dst
+
+                            if cid in txt_ready and cid in wav_ready and cid not in submitted_ids:
+                                submitted_ids.add(cid)
+                                job = _make_job(cid)
+                                if pool_ctx is not None:
+                                    in_flight.append(pool_ctx.submit(_slice_ramc_conversation_worker, job))
+                                    if len(in_flight) >= eff_workers * 3:
+                                        done_futs: List[Any] = []
+                                        for fut in as_completed(in_flight):
+                                            _accept_worker_result(fut.result())
+                                            processed_convs += 1
+                                            done_futs.append(fut)
+                                            if len(done_futs) >= eff_workers:
+                                                break
+                                        in_flight = [f for f in in_flight if f not in done_futs]
+                                        if processed_convs % 20 == 0:
+                                            print(
+                                                f"   RAMC [{sp}] convs={processed_convs} | "
+                                                f"daily={len(daily_raw)}/{max_daily_sessions} | "
+                                                f"barge={len(barge_raw)}/{max_barge_items} | "
+                                                f"bc={len(ramc_bcs)} | noise={len(ramc_noises)}",
+                                                flush=True,
+                                            )
+                                else:
+                                    _accept_worker_result(_slice_ramc_conversation_worker(job))
+                                    processed_convs += 1
+                                    if processed_convs % 20 == 0:
+                                        print(
+                                            f"   RAMC [{sp}] convs={processed_convs} | "
+                                            f"daily={len(daily_raw)}/{max_daily_sessions} | "
+                                            f"barge={len(barge_raw)}/{max_barge_items}",
+                                            flush=True,
+                                        )
+
+                    for fut in as_completed(in_flight):
+                        _accept_worker_result(fut.result())
+                        processed_convs += 1
+                finally:
+                    if pool_ctx is not None:
+                        pool_ctx.shutdown(wait=True)
+
+                print(
+                    f"   ✅ RAMC split `{sp}` done (convs={processed_convs} | daily={len(daily_raw)} | "
+                    f"barge={len(barge_raw)} | bc={len(ramc_bcs)} | noise={len(ramc_noises)})",
+                    flush=True,
+                )
+            finally:
+                shutil.rmtree(extract_dir, ignore_errors=True)
+
+        _merge_ramc_acoustic_bank(out_dir, ramc_bcs, ramc_noises)
+        _atomic_write_json(
+            manifest_path,
+            {
+                "daily_raw": daily_raw,
+                "barge_raw": barge_raw,
+                "splits": list(splits),
+                "ramc_backchannels": len(ramc_bcs),
+                "ramc_noises": len(ramc_noises),
+            },
+            indent=1,
+        )
+
+    if offline_mock:
+        daily_items: List[Dict[str, Any]] = []
+        for i, tr in enumerate(daily_raw):
+            turns_out: List[Dict[str, Any]] = []
+            for ti, t in enumerate(tr["turns"]):
+                row_d: Dict[str, Any] = {
+                    "user": t["user"],
+                    "assistant": truncate_clean_spoken_sentences(str(t.get("assistant") or ""), max_chars=52)
+                    or _question_specific_fallback(t["user"], i * 4 + ti),
+                    "wav_path": t["wav_path"],
+                }
+                if t.get("hesitation_wav1") and t.get("hesitation_wav2"):
+                    row_d["hesitation_wav1"] = t["hesitation_wav1"]
+                    row_d["hesitation_wav2"] = t["hesitation_wav2"]
+                    row_d["hesitation_pause_sec"] = float(t.get("hesitation_pause_sec", 1.0))
+                turns_out.append(row_d)
+            daily_items.append({
+                "id": f"daily_chat_{i:06d}",
+                "category": tr.get("category", "magicdata_ramc_daily"),
+                "turns": turns_out,
+                "answer_source": "mock",
+            })
+        barge_items = [
+            {
+                "id": it.get("id") or f"ramc_barge_{bi:06d}",
+                "question": it["question"],
+                "answer": truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=52)
+                or _question_specific_fallback(it["question"], bi),
+                "dur_sec": float(it.get("dur_sec", 1.5)),
+                "wav_path": it["wav_path"],
+            }
+            for bi, it in enumerate(barge_raw)
+        ]
+    else:
+        own_dist = distiller is None
+        dist_use = (
+            distiller
+            if distiller is not None
+            else Gemma4Distiller(base_model, backend=distill_backend, batch_size=distill_batch_size)
+        )
+        try:
+            daily_items = _distill_multi_turn_gemma4(
+                daily_raw,
+                base_model=base_model,
+                batch_size=distill_batch_size,
+                cache_path=daily_cache_path,
+                distill_backend=distill_backend,
+                distiller=dist_use,
+            )
+
+            barge_cache: Dict[str, str] = {}
+            if barge_cache_path.is_file():
+                try:
+                    barge_cache = json.loads(barge_cache_path.read_text(encoding="utf-8"))
+                except Exception:
+                    barge_cache = {}
+            missing_barge = [it["question"] for it in barge_raw if it["question"] not in barge_cache]
+            if missing_barge:
+                ckpt_step = 2048
+                for c0 in range(0, len(missing_barge), ckpt_step):
+                    sub_qs = missing_barge[c0 : c0 + ckpt_step]
+                    sd_b = _self_distill_gemma4(
+                        sub_qs,
+                        base_model=base_model,
+                        batch_size=distill_batch_size,
+                        distill_backend=distill_backend,
+                        distiller=dist_use,
+                    )
+                    for q, a in sd_b.items():
+                        barge_cache[q] = a
+                    _atomic_write_json(barge_cache_path, barge_cache, indent=1)
+
+            barge_items = []
+            for bi, it in enumerate(barge_raw):
+                ans_b = truncate_clean_spoken_sentences(
+                    str(barge_cache.get(it["question"]) or ""), max_chars=52
+                ) or _question_specific_fallback(it["question"], bi)
+                barge_items.append({
+                    "id": it.get("id") or f"ramc_barge_{bi:06d}",
+                    "question": it["question"],
+                    "answer": ans_b,
+                    "dur_sec": float(it.get("dur_sec", 1.5)),
+                    "wav_path": it["wav_path"],
+                })
+        finally:
+            if own_dist:
+                dist_use.close()
+
+    _atomic_write_jsonl(daily_out_path, daily_items)
+    _atomic_write_jsonl(barge_out_path, barge_items)
+    hes_cnt = sum(
+        1 for it in daily_items if any(t.get("hesitation_wav1") and t.get("hesitation_wav2") for t in it["turns"])
+    )
+    return {
+        "daily_chat_sessions": len(daily_items),
+        "daily_hesitation_sessions": hes_cnt,
+        "ramc_barge_items": len(barge_items),
+        "ramc_backchannels": len(ramc_bcs),
+        "ramc_noises": len(ramc_noises),
+        "resumed_raw": resumed_raw,
+        "mode": "mock" if offline_mock else "gemma4_self_distill",
+    }
+
+
 def ingest_multi_turn_daily_chat(
     out_dir: Path,
     *,
     max_sessions: int = 21000,
     base_model: str = "google/gemma-4-E2B-it",
-    distill_batch_size: int = 16,
+    distill_batch_size: int = 0,
     distill_backend: str = "auto",
     distiller: Optional[Gemma4Distiller] = None,
     source_mode: str = "auto",
@@ -2093,10 +3116,7 @@ def ingest_multi_turn_daily_chat(
             trajectories = cached_trajs[:target_n]
         else:
             trajectories = stream_real_multi_turn_trajectories(target_n, rng)
-            raw_traj_cache.write_text(
-                "\n".join(json.dumps(x, ensure_ascii=False) for x in trajectories) + ("\n" if trajectories else ""),
-                encoding="utf-8",
-            )
+            _atomic_write_jsonl(raw_traj_cache, trajectories)
     else:
         trajectories = _expand_daily_chat_trajectories(target_n, rng)
 
@@ -2130,10 +3150,7 @@ def ingest_multi_turn_daily_chat(
             distiller=distiller,
         )
 
-    out_path.write_text(
-        "\n".join(json.dumps(it, ensure_ascii=False) for it in items) + ("\n" if items else ""),
-        encoding="utf-8",
-    )
+    _atomic_write_jsonl(out_path, items)
     cats = Counter(it["category"] for it in items)
     return {
         "daily_chat_sessions": len(items),
@@ -2156,7 +3173,7 @@ def main() -> None:
     ap.add_argument("--audio-format", choices=list(VALID_INGEST_AUDIO_FORMATS), default="flac")
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
     ap.add_argument("--teacher-model", default="Qwen/Qwen2.5-32B-Instruct")
-    ap.add_argument("--distill-batch-size", type=int, default=16)
+    ap.add_argument("--distill-batch-size", type=int, default=0)
     ap.add_argument("--offline-mock", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()

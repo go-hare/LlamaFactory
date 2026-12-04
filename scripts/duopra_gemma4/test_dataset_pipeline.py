@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import soundfile as sf
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -49,9 +51,17 @@ from dataset_validator import (
     validate_materialized_session,
     validate_tool_script,
 )
+from ingest_real_duplex import (
+    Gemma4Distiller,
+    _slice_ramc_conversation_worker,
+    ingest_magicdata_ramc,
+    resolve_distill_batch_size,
+    synth_broadband_speech_proxy,
+)
 from materialize_dataset import (
     AcousticBank,
     MultiSpeakerTTSRenderer,
+    _materialize_daily_chat_sessions,
     synth_broadband_mock_speech,
     write_session_audio,
 )
@@ -385,9 +395,10 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     assert SCALE_TIERS["prod"] == 60000 and SCALE_TIERS["pilot"] == 3000 and SCALE_TIERS["ci"] == 120, SCALE_TIERS
     db_def_args = build_duplex_arg_parser().parse_args([])
     assert resolve_total_sessions(db_def_args) == 60000
-    assert resolve_daily_chat_source(db_def_args) == "hf"
+    assert resolve_daily_chat_source(db_def_args) == "ramc"
     assert db_def_args.audio_format == "flac" and db_def_args.max_duplicate_rate == 0.05
-    assert db_def_args.smoothconv_files == 2503 and db_def_args.distill_backend == "auto"
+    assert db_def_args.smoothconv_files == 180 and db_def_args.distill_backend == "auto"
+    assert db_def_args.distill_batch_size == 0
 
     dp_def_args = build_duopra_arg_parser().parse_args([])
     assert dp_def_args.train_tool_count == 4200
@@ -396,6 +407,216 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     assert dp_def_args.audio_format == "flac" and dp_def_args.max_duplicate_rate == 0.05
 
     print("✅ All adversarial validator (Rules 1-12), FLAC & scale-tier tests PASSED!", flush=True)
+
+
+def _run_ramc_and_distiller_tests() -> None:
+    assert resolve_distill_batch_size(32) == 32
+    assert resolve_distill_batch_size(0) >= 16
+
+    class _StubBatch(dict):
+        def to(self, _device):
+            return self
+
+    class _StubTokenizer:
+        pad_token = "<pad>"
+        eos_token_id = 1
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            if text == "<turn|>":
+                return [2]
+            return [10 + (ord(ch) % 200) for ch in text]
+
+        def __call__(self, texts, return_tensors="pt", padding=True, truncation=True, max_length=768):
+            encoded = [[ord(ch) for ch in t[:max_length]] for t in texts]
+            max_l = max(len(seq) for seq in encoded)
+            padded = [[0] * (max_l - len(seq)) + seq for seq in encoded]
+            return _StubBatch({"input_ids": torch.tensor(padded, dtype=torch.long)})
+
+        def decode(self, ids, skip_special_tokens: bool = False):
+            return "".join(chr(int(x)) for x in ids.tolist() if int(x) >= 32)
+
+    seen_batch_lengths: list[list[int]] = []
+
+    class _StubModel:
+        def generate(self, input_ids, **kwargs):
+            lens = [int((row != 0).sum().item()) for row in input_ids]
+            seen_batch_lengths.append(lens)
+            out_rows = []
+            for row in input_ids:
+                txt = "".join(chr(int(x)) for x in row.tolist() if int(x) >= 32)
+                tag = txt.split("::")[0]
+                reply = f"R:{tag}"
+                out_rows.append(row.tolist() + [ord(c) for c in reply] + [0] * max(0, 12 - len(reply)))
+            max_w = max(len(r) for r in out_rows)
+            return torch.tensor([r + [0] * (max_w - len(r)) for r in out_rows], dtype=torch.long)
+
+    dist = Gemma4Distiller("stub-gemma4", backend="hf", batch_size=2)
+    dist._tok = _StubTokenizer()
+    dist._hf_model = _StubModel()
+    dist._device = "cpu"
+    dist._initialized = True
+
+    unsorted_prompts = [
+        "P0::" + "很长的中文日常口语对话上下文内容" * 3,
+        "P1::短句测试",
+        "P2::中等长度的日常聊天问题示例内容",
+        "P3::嗨",
+        "P4::" + "最长的一段多轮全双工语音对话测试输入" * 4,
+    ]
+    outs = dist.generate_prompts(unsorted_prompts, max_new_tokens=16, temperature=0.0)
+    assert outs == ["R:P0", "R:P1", "R:P2", "R:P3", "R:P4"], outs
+    flat_lens = [x for batch in seen_batch_lengths for x in batch]
+    assert flat_lens == sorted(flat_lens), f"Expected ascending length-sorted batches, got {seen_batch_lengths}"
+
+    with tempfile.TemporaryDirectory(prefix="ramc_zero_tts_") as td:
+        td_p = Path(td)
+        work_0b = td_p / "work_0b"
+        out_dir = td_p / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        rep1 = ingest_magicdata_ramc(
+            work_0b,
+            max_daily_sessions=12,
+            max_barge_items=8,
+            audio_format="flac",
+            offline_mock=True,
+            seed=42,
+        )
+        assert rep1["daily_chat_sessions"] == 12, rep1
+        assert rep1["ramc_barge_items"] == 8, rep1
+        assert rep1["daily_hesitation_sessions"] >= 1, rep1
+        assert not rep1["resumed_raw"], rep1
+
+        daily_items = [
+            json.loads(ln)
+            for ln in (work_0b / "daily_chat_items.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        barge_items = [
+            json.loads(ln)
+            for ln in (work_0b / "ramc_barge_items.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert len(daily_items) == 12 and len(barge_items) == 8
+        has_hes_wavs = False
+        for it in daily_items:
+            for t in it["turns"]:
+                assert t.get("wav_path") and (work_0b / t["wav_path"]).is_file(), t
+                if t.get("hesitation_wav1") and t.get("hesitation_wav2"):
+                    assert (work_0b / t["hesitation_wav1"]).is_file()
+                    assert (work_0b / t["hesitation_wav2"]).is_file()
+                    assert 0.65 <= float(t["hesitation_pause_sec"]) <= 1.65
+                    has_hes_wavs = True
+        assert has_hes_wavs, "Expected RAMC mock daily_chat_items to include hesitation wav pairs"
+        for bi in barge_items:
+            assert bi.get("id") and bi.get("question") and bi.get("answer")
+            assert bi.get("wav_path") and (work_0b / bi["wav_path"]).is_file(), bi
+
+        bank_idx_1 = json.loads((work_0b / "acoustic_bank" / "bank_index.json").read_text(encoding="utf-8"))
+        assert len(bank_idx_1["backchannels"]) >= 4 and len(bank_idx_1["noises"]) >= 2
+
+        rep2 = ingest_magicdata_ramc(
+            work_0b,
+            max_daily_sessions=12,
+            max_barge_items=8,
+            audio_format="flac",
+            offline_mock=True,
+            seed=42,
+        )
+        assert rep2["resumed_raw"] is True, rep2
+        bank_idx_2 = json.loads((work_0b / "acoustic_bank" / "bank_index.json").read_text(encoding="utf-8"))
+        assert len(bank_idx_2["backchannels"]) == len(bank_idx_1["backchannels"])
+        assert len(bank_idx_2["noises"]) == len(bank_idx_1["noises"])
+
+        class _ForbiddenTTSRenderer:
+            def sample_session_voice(self, _rng):
+                raise AssertionError("TTS sample_session_voice must never be called for real-wav RAMC items")
+
+            def render_all(self, _specs):
+                raise AssertionError("TTS render_all must never be called for real-wav RAMC items")
+
+        bank = AcousticBank(work_0b)
+        daily_sess, calib_daily, drop_tts = _materialize_daily_chat_sessions(
+            daily_items,
+            _ForbiddenTTSRenderer(),
+            None,
+            bank,
+            out_dir,
+            random.Random(42),
+            duplex_base=True,
+            id_prefix="ramc_daily",
+            audio_format="flac",
+            real_0b_dir=work_0b,
+            workers=2,
+        )
+        assert len(daily_sess) == 12 and drop_tts == 0, (len(daily_sess), drop_tts)
+        assert len(calib_daily) >= 1
+        assert any(bool(s.get("hesitation_units")) for s in daily_sess)
+        for row in daily_sess:
+            assert row["session_wav"].endswith(".flac") and (out_dir / row["session_wav"]).is_file()
+            ok_s, errs_s = validate_materialized_session(row, out_dir, check_audio=True, allow_mock_audio=False)
+            assert ok_s, f"RAMC real-audio daily session failed strict validation: {errs_s}"
+
+        synth_dir = td_p / "ramc_parser_test"
+        synth_dir.mkdir(parents=True, exist_ok=True)
+        total_s = 30
+        conv_wav = np.random.RandomState(7).randn(total_s * SR_16K).astype(np.float32) * 0.008
+
+        def _place(st_s: float, en_s: float, tag: str) -> None:
+            seg = synth_broadband_speech_proxy(tag, en_s - st_s, target_rms=0.085)
+            s0 = int(round(st_s * SR_16K))
+            s1 = min(len(conv_wav), s0 + len(seg))
+            conv_wav[s0:s1] = seg[: s1 - s0]
+
+        _place(2.0, 3.0, "u1a")
+        _place(4.0, 5.2, "u1b")
+        _place(6.0, 7.6, "p1")
+        _place(8.2, 9.8, "u2")
+        _place(10.5, 12.1, "p2")
+        _place(14.0, 15.6, "ov_a")
+        _place(15.0, 16.5, "ov_b")
+        _place(18.0, 19.6, "barge1")
+        _place(21.0, 21.5, "bc1")
+
+        txt_p = synth_dir / "CTS-CN-F2F-TEST.txt"
+        wav_p = synth_dir / "CTS-CN-F2F-TEST.wav"
+        sf.write(str(wav_p), conv_wav, SR_16K, format="WAV", subtype="PCM_16")
+        txt_lines = [
+            "[0.000,1.500]\tG00000000\t无,无\t爱数智慧版权声明",
+            "[2.000,3.000]\tG00000580\t男,普通话\t哎你知道周末",
+            "[4.000,5.200]\tG00000580\t男,普通话\t咱们去哪儿逛逛好",
+            "[6.000,7.600]\tG00000581\t女,普通话\t去江边吹吹风挺不错呀",
+            "[8.200,9.800]\tG00000580\t男,普通话\t行那顺路还能吃顿热面",
+            "[10.500,12.100]\tG00000581\t女,普通话\t好嘞就这么定下来吧",
+            "[13.000,13.800]\tG00000580\t男,普通话\t[*]听不清[噪音]",
+            "[14.000,15.600]\tG00000580\t男,普通话\t重叠说话应该被过滤掉",
+            "[15.000,16.500]\tG00000581\t女,普通话\t对方同时开口也应该过滤",
+            "[18.000,19.600]\tG00000580\t男,普通话\t等一下帮我换个轻松话题吧",
+            "[21.000,21.500]\tG00000581\t女,普通话\t嗯嗯对",
+            "[24.000,26.000]\tG00000000\t无,无\t",
+        ]
+        txt_p.write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
+
+        parsed_res = _slice_ramc_conversation_worker(
+            ("test_conv", str(txt_p), str(wav_p), str(synth_dir), "flac", 3, 2, 10, False, 42)
+        )
+        assert len(parsed_res["daily"]) == 2, parsed_res
+        d0_turns = parsed_res["daily"][0]["turns"]
+        d1_turns = parsed_res["daily"][1]["turns"]
+        assert len(d0_turns) == 2 and len(d1_turns) == 2
+        assert d0_turns[0].get("hesitation_wav1") and d0_turns[0].get("hesitation_wav2"), d0_turns[0]
+        assert 0.95 <= float(d0_turns[0]["hesitation_pause_sec"]) <= 1.05, d0_turns[0]
+        assert d0_turns[0].get("partner_hint") == "去江边吹吹风挺不错呀"
+        assert "partner_hint" not in d0_turns[1]
+        assert d1_turns[0].get("partner_hint") == "行那顺路还能吃顿热面"
+        assert "partner_hint" not in d1_turns[1]
+        assert {t["user"] for t in d0_turns}.isdisjoint({t["user"] for t in d1_turns})
+        assert any("换个轻松话题" in b["question"] for b in parsed_res["barge"]), parsed_res["barge"]
+        assert not any("重叠说话" in b["question"] or "听不清" in b["question"] for b in parsed_res["barge"])
+        assert len(parsed_res["backchannels"]) == 1 and parsed_res["backchannels"][0]["text"] == "嗯嗯对"
+        assert len(parsed_res["noises"]) == 1
+
+    print("✅ RAMC ingestion, zero-TTS parallel daily-chat, and Gemma4Distiller length-sorting tests PASSED!", flush=True)
 
 
 def _verify_gemma4_feature_extractor_alignment(fe, session_row: dict, data_root: Path) -> int:
@@ -425,6 +646,7 @@ def main() -> None:
     print(f"✅ All {len(cat.tools)}/68 tools schema + Top-3 discovery recall PASSED!", flush=True)
 
     _run_adversarial_validator_tests(cat)
+    _run_ramc_and_distiller_tests()
 
     from transformers import AutoTokenizer
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
