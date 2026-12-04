@@ -23,11 +23,10 @@ import json
 import math
 import os
 import random
-import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -100,6 +99,85 @@ STAGE1_PRESETS: Dict[str, Dict[str, Any]] = {
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _atomic_copy_fsync(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    try:
+        with src.open("rb") as f_in, tmp.open("wb") as f_out:
+            while True:
+                chunk = f_in.read(1024 * 1024)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+        raise
+
+
+def sync_stage1_backup_to_drive(
+    out_dir: Path,
+    drive_backup_dir: str,
+    subpaths: Sequence[str],
+) -> int:
+    if not str(drive_backup_dir or "").strip():
+        return 0
+    drv = Path(drive_backup_dir).resolve()
+    out_resolved = Path(out_dir).resolve()
+    if drv == out_resolved:
+        return 0
+    synced = 0
+    for sub in subpaths:
+        src = out_resolved / sub
+        if src.is_file():
+            _atomic_copy_fsync(src, drv / sub)
+            synced += 1
+        elif src.is_dir():
+            for child in sorted(src.rglob("*")):
+                if not child.is_file() or ".tmp." in child.name:
+                    continue
+                rel = child.relative_to(src)
+                _atomic_copy_fsync(child, drv / sub / rel)
+                synced += 1
+    if hasattr(os, "sync"):
+        os.sync()
+    return synced
+
+
+def verify_dataset_audio_files(
+    rows: Sequence[Dict[str, Any]],
+    data_root: Path,
+    *,
+    max_missing_ratio: float = 0.02,
+) -> Tuple[int, int]:
+    root = Path(data_root)
+    present_count = 0
+    missing_count = 0
+    missing_samples: List[str] = []
+    for row in rows:
+        rel = str(row.get("session_wav") or "").strip()
+        wav_path = (root / rel) if rel else None
+        if wav_path is not None and wav_path.is_file():
+            present_count += 1
+        else:
+            missing_count += 1
+            if len(missing_samples) < 5:
+                missing_samples.append(rel or "<empty>")
+    allowed_missing = max(10, int(len(rows) * max_missing_ratio))
+    if present_count == 0 or (missing_count > 0 and missing_count > allowed_missing):
+        sample_str = ", ".join(missing_samples)
+        raise FileNotFoundError(
+            f"Incomplete dataset audio under {root}: "
+            f"present={present_count}, missing={missing_count}/{len(rows)} "
+            f"(allowed<={allowed_missing}); sample missing: [{sample_str}]"
+        )
+    return present_count, missing_count
 
 
 def build_public_spoken_kl_mask(
@@ -394,6 +472,31 @@ def export_merged_bf16(model, tokenizer, emb_w: torch.nn.Parameter, merged_dir: 
     print(f"✅ Merged BF16 Thinker saved at {merged_dir}", flush=True)
 
 
+def merge_adapter_to_bf16(base_model: str, adapter_dir: Path, merged_dir: Path) -> None:
+    adapter_path = Path(adapter_dir)
+    embed_rows_path = adapter_path / "protocol_embed_rows.pt"
+    if not embed_rows_path.is_file():
+        raise FileNotFoundError(f"Missing protocol_embed_rows.pt in adapter dir: {adapter_path}")
+
+    from peft import PeftModel
+
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(str(adapter_path))
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(base_model)
+
+    print(f"♻️  Merging adapter {adapter_path} + {base_model} on CPU (BF16) -> {merged_dir}...", flush=True)
+    best_rows = torch.load(embed_rows_path, map_location="cpu")["rows"]
+    base_fresh = Gemma4ForConditionalGeneration.from_pretrained(base_model, dtype=torch.bfloat16)
+    best_peft = PeftModel.from_pretrained(base_fresh, str(adapter_path))
+    with torch.no_grad():
+        emb_w_fresh = unwrap_gemma4_base(best_peft).get_input_embeddings().weight
+        emb_w_fresh[6:14].copy_(best_rows.to(device=emb_w_fresh.device, dtype=emb_w_fresh.dtype))
+    export_merged_bf16(best_peft, tokenizer, emb_w_fresh, Path(merged_dir))
+    del best_peft, base_fresh
+    gc.collect()
+
+
 @contextlib.contextmanager
 def reference_forward_context(
     model,
@@ -526,10 +629,15 @@ def resolve_sft_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="custom",
         help="Low-drift hyperparameter preset (overridden by explicit CLI flags)",
     )
-    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--data-dir", default="")
     ap.add_argument("--base-model", default="google/gemma-4-E2B-it")
     ap.add_argument("--out-dir", default="saves/duopra_stage1_sft")
     ap.add_argument("--drive-backup-dir", default="")
+    ap.add_argument(
+        "--merge-adapter-dir",
+        default="",
+        help="Merge saved LoRA adapter + protocol_embed_rows.pt on CPU to <out-dir>/merged without training",
+    )
     ap.add_argument("--epochs", type=float, default=2.0)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=1, help="GPU micro-batch size (4 on 96GB PRO 6000 / 80GB A100!)")
@@ -558,11 +666,25 @@ def resolve_sft_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     preset_defaults = STAGE1_PRESETS.get(pre_args.preset, {})
     if preset_defaults:
         ap.set_defaults(**preset_defaults)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if not str(args.merge_adapter_dir).strip() and not str(args.data_dir).strip():
+        ap.error("--data-dir is required unless --merge-adapter-dir is set")
+    return args
 
 
 def main() -> None:
     args = resolve_sft_args()
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if str(args.merge_adapter_dir).strip():
+        merge_adapter_to_bf16(
+            args.base_model,
+            Path(args.merge_adapter_dir).resolve(),
+            out_dir / "merged",
+        )
+        return
 
     enable_gpu_fast_math()
     random.seed(args.seed)
@@ -570,13 +692,13 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     data_root = Path(args.data_dir).resolve()
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     train_rows = _load_jsonl(data_root / "train.jsonl")
     valid_rows = _load_jsonl(data_root / "valid_id.jsonl")
+    present_wavs, missing_wavs = verify_dataset_audio_files(train_rows + valid_rows, data_root)
     print(
         f"📚 Stage-1 Protocol SFT [preset={args.preset}]: train={len(train_rows)} | valid_id={len(valid_rows)} | "
+        f"wavs={present_wavs}/{len(train_rows) + len(valid_rows)} (missing={missing_wavs}) | "
         f"bs={args.batch_size} × accum={args.grad_accum} (eff_bs={args.batch_size * args.grad_accum}) | "
         f"lr={args.lr:.2e} embed_lr={args.embed_lr:.2e} r={args.lora_r}/{args.lora_alpha} "
         f"kl_beta={args.kl_beta} spk_first_kl={args.kl_include_speak_first} | "
@@ -810,11 +932,30 @@ def main() -> None:
                     )
                     metrics["step"] = global_step
                     history.append(metrics)
+                    (out_dir / "stage1_history.json").write_text(
+                        json.dumps(history, indent=2), encoding="utf-8"
+                    )
                     print(f"📊 Eval @ step {global_step}: {json.dumps(metrics)}", flush=True)
                     if metrics["val_ce"] < best_val_ce:
                         best_val_ce = metrics["val_ce"]
                         save_stage1_adapter(model, tokenizer, emb_w, out_dir / "best_adapter")
                         print(f"   🏆 New best adapter saved (val_ce={best_val_ce:.4f})", flush=True)
+                        n_synced = sync_stage1_backup_to_drive(
+                            out_dir,
+                            args.drive_backup_dir,
+                            ("best_adapter", "stage1_history.json"),
+                        )
+                        if n_synced > 0:
+                            print(
+                                f"   ☁️  Synced best_adapter + stage1_history.json ({n_synced} files) -> {args.drive_backup_dir}",
+                                flush=True,
+                            )
+                    else:
+                        sync_stage1_backup_to_drive(
+                            out_dir,
+                            args.drive_backup_dir,
+                            ("stage1_history.json",),
+                        )
 
                 if global_step % args.save_steps == 0:
                     save_stage1_adapter(model, tokenizer, emb_w, out_dir / f"ckpt_step_{global_step}")
@@ -822,45 +963,27 @@ def main() -> None:
     save_stage1_adapter(model, tokenizer, emb_w, out_dir / "final_adapter")
     (out_dir / "stage1_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-    if args.drive_backup_dir:
-        drv = Path(args.drive_backup_dir)
-        drv.mkdir(parents=True, exist_ok=True)
-        for sub in ("best_adapter", "final_adapter", "stage1_history.json"):
-            src = out_dir / sub
-            if src.exists():
-                dst = drv / sub
-                if src.is_dir():
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src, dst)
-        print(f"☁️  Backed up Stage-1 adapters + metrics to {drv}", flush=True)
+    n_final_synced = sync_stage1_backup_to_drive(
+        out_dir,
+        args.drive_backup_dir,
+        ("best_adapter", "final_adapter", "stage1_history.json"),
+    )
+    if n_final_synced > 0:
+        print(
+            f"☁️  Backed up Stage-1 adapters + metrics ({n_final_synced} files) to {args.drive_backup_dir}",
+            flush=True,
+        )
 
     if not args.skip_merge:
         best_p = out_dir / "best_adapter"
         if (best_p / "protocol_embed_rows.pt").is_file():
-            from peft import PeftModel
-
             del optimizer, scheduler, lora_params, param_groups, emb_w, orig_ctrl_rows, model
             gc.collect()
             if device == "cuda":
                 torch.cuda.empty_cache()
 
             print(f"♻️  Reloading best_adapter ({best_val_ce:.4f}) on CPU for zero-VRAM BF16 merge...", flush=True)
-            best_rows = torch.load(best_p / "protocol_embed_rows.pt", map_location="cpu")["rows"]
-            base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.base_model, dtype=torch.bfloat16)
-            best_peft = PeftModel.from_pretrained(base_fresh, str(best_p))
-            with torch.no_grad():
-                unwrap_gemma4_base(best_peft).get_input_embeddings().weight[6:14].copy_(
-                    best_rows.to(device="cpu", dtype=torch.bfloat16)
-                )
-            export_merged_bf16(
-                best_peft,
-                tokenizer,
-                unwrap_gemma4_base(best_peft).get_input_embeddings().weight,
-                out_dir / "merged",
-            )
-            del best_peft, base_fresh
-            gc.collect()
+            merge_adapter_to_bf16(args.base_model, best_p, out_dir / "merged")
         else:
             model = model.to("cpu")
             emb_w_cpu = unwrap_gemma4_base(model).get_input_embeddings().weight

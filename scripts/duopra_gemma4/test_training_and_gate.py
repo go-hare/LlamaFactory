@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import sys
@@ -55,8 +56,11 @@ from train_stage1_protocol_sft import (  # noqa: E402
     compute_selected_sft_loss,
     encode_session_for_sft,
     install_protocol_row_mask_hook,
+    merge_adapter_to_bf16,
     reference_forward_context,
     resolve_sft_args,
+    sync_stage1_backup_to_drive,
+    verify_dataset_audio_files,
 )
 from train_stage2_dr_grpo import compute_episode_reward  # noqa: E402
 
@@ -572,10 +576,103 @@ def test_real_mic_gate_and_live_alignment() -> None:
     print("✅ Test 3 PASSED: 20-clip prompts, FastAPI recorder 16kHz WAV roundtrip, gate aggregator, and live alignment verified.", flush=True)
 
 
+def test_stage1_resilience_and_merge_args() -> None:
+    with tempfile.TemporaryDirectory(prefix="sft_drive_sync_") as td:
+        td_p = Path(td)
+        out_dir = td_p / "out"
+        drv_dir = td_p / "drive"
+        (out_dir / "best_adapter" / "nested").mkdir(parents=True, exist_ok=True)
+
+        hist_v1 = json.dumps([{"step": 50, "val_ce": 1.25}], indent=2)
+        (out_dir / "stage1_history.json").write_text(hist_v1, encoding="utf-8")
+        (out_dir / "best_adapter" / "adapter_config.json").write_text('{"r": 32}', encoding="utf-8")
+        (out_dir / "best_adapter" / "nested" / "weights.bin").write_bytes(b"\x01\x02\x03\x04" * 1024)
+        (out_dir / "best_adapter" / ".stale.tmp.99999").write_bytes(b"partial")
+
+        assert sync_stage1_backup_to_drive(out_dir, "", ("best_adapter", "stage1_history.json")) == 0
+        assert sync_stage1_backup_to_drive(out_dir, "   ", ("best_adapter", "stage1_history.json")) == 0
+        assert sync_stage1_backup_to_drive(out_dir, str(out_dir), ("best_adapter", "stage1_history.json")) == 0
+        assert not drv_dir.exists()
+
+        n1 = sync_stage1_backup_to_drive(out_dir, str(drv_dir), ("best_adapter", "stage1_history.json"))
+        assert n1 == 3, n1
+        assert (drv_dir / "stage1_history.json").read_text(encoding="utf-8") == hist_v1
+        assert (drv_dir / "best_adapter" / "adapter_config.json").read_text(encoding="utf-8") == '{"r": 32}'
+        assert (drv_dir / "best_adapter" / "nested" / "weights.bin").read_bytes() == b"\x01\x02\x03\x04" * 1024
+        assert not (drv_dir / "best_adapter" / ".stale.tmp.99999").exists()
+        assert [p for p in drv_dir.rglob("*") if ".tmp." in p.name] == []
+
+        hist_v2 = json.dumps([{"step": 50, "val_ce": 1.25}, {"step": 100, "val_ce": 0.91}], indent=2)
+        (out_dir / "stage1_history.json").write_text(hist_v2, encoding="utf-8")
+        (out_dir / "best_adapter" / "nested" / "weights.bin").write_bytes(b"\x09\x08\x07\x06" * 512)
+
+        n2 = sync_stage1_backup_to_drive(out_dir, str(drv_dir), ("best_adapter", "stage1_history.json"))
+        assert n2 == 3, n2
+        assert (drv_dir / "stage1_history.json").read_text(encoding="utf-8") == hist_v2
+        assert (drv_dir / "best_adapter" / "nested" / "weights.bin").read_bytes() == b"\x09\x08\x07\x06" * 512
+        assert [p for p in drv_dir.rglob("*") if ".tmp." in p.name] == []
+
+    with tempfile.TemporaryDirectory(prefix="sft_audio_verify_") as td:
+        data_root = Path(td)
+        wav_dir = data_root / "wavs"
+        wav_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(5):
+            (wav_dir / f"s{idx}.wav").write_bytes(b"RIFF")
+
+        rows_ok = [{"session_wav": f"wavs/s{idx}.wav"} for idx in range(5)]
+        assert verify_dataset_audio_files(rows_ok, data_root) == (5, 0)
+
+        rows_minor_missing = rows_ok[:4] + [{"session_wav": "wavs/missing_one.wav"}]
+        assert verify_dataset_audio_files(rows_minor_missing, data_root) == (4, 1)
+
+        rows_all_missing = [{"session_wav": f"wavs/nope_{idx}.wav"} for idx in range(4)]
+        try:
+            verify_dataset_audio_files(rows_all_missing, data_root)
+            raise AssertionError("Expected FileNotFoundError when all audio files are missing")
+        except FileNotFoundError as exc:
+            assert "wavs/nope_0.wav" in str(exc)
+
+        rows_at_2pct = [{"session_wav": f"wavs/s{idx % 5}.wav"} for idx in range(980)] + [
+            {"session_wav": f"wavs/miss_{idx}.wav"} for idx in range(20)
+        ]
+        assert verify_dataset_audio_files(rows_at_2pct, data_root) == (980, 20)
+
+        rows_over_2pct = [{"session_wav": f"wavs/s{idx % 5}.wav"} for idx in range(979)] + [
+            {"session_wav": f"wavs/miss_{idx}.wav"} for idx in range(21)
+        ]
+        try:
+            verify_dataset_audio_files(rows_over_2pct, data_root)
+            raise AssertionError("Expected FileNotFoundError when >2% and >10 audio files are missing")
+        except FileNotFoundError as exc:
+            assert "wavs/miss_0.wav" in str(exc)
+
+        empty_adapter = data_root / "empty_adapter"
+        empty_adapter.mkdir(parents=True, exist_ok=True)
+        try:
+            merge_adapter_to_bf16("google/gemma-4-E2B-it", empty_adapter, data_root / "merged")
+            raise AssertionError("Expected FileNotFoundError when protocol_embed_rows.pt is missing")
+        except FileNotFoundError:
+            pass
+
+    a_merge = resolve_sft_args(["--merge-adapter-dir", "/tmp/a", "--out-dir", "/tmp/b"])
+    assert a_merge.merge_adapter_dir == "/tmp/a" and a_merge.out_dir == "/tmp/b" and a_merge.data_dir == ""
+
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+        try:
+            resolve_sft_args(["--out-dir", "/tmp/b"])
+            raise AssertionError("Expected SystemExit when neither --data-dir nor --merge-adapter-dir is passed")
+        except SystemExit as exc:
+            assert exc.code != 0
+
+    print("✅ Test 4 PASSED: Atomic Drive sync, dataset audio completeness check, and --merge-adapter-dir CLI verified.", flush=True)
+
+
 def main() -> None:
     test_stage1_kl_mask_loss_and_presets()
     test_stage2_dr_grpo_rewards()
     test_real_mic_gate_and_live_alignment()
+    test_stage1_resilience_and_merge_args()
     print("\n🎉 ALL Training, Reward, Live Alignment & 20-Clip Real-Mic Gate Tests PASSED!", flush=True)
 
 
