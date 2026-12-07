@@ -21,6 +21,10 @@ from .audio_window import (
     slice_lookback_windows,
     unwrap_gemma4_base,
 )
+from .checkpoint_io import (
+    atomic_copy_fsync,
+    sync_backup_to_drive,
+)
 from .protocol import (
     BACKEND_CLOSE,
     BACKEND_OPEN,
@@ -118,6 +122,7 @@ __all__ = [
     "apply_gemma4_lm_head",
     "apply_utterance_acoustics",
     "assert_no_split_leakage",
+    "atomic_copy_fsync",
     "build_duopra_system_prompt",
     "build_duplex_base_system_prompt",
     "build_lookback_inputs_embeds",
@@ -145,6 +150,7 @@ __all__ = [
     "sanitize_spoken_text",
     "slice_lookback_windows",
     "strict_json_loads",
+    "sync_backup_to_drive",
     "synthesize_room_rir",
     "tokenize_capability_terms",
     "truncate_clean_spoken_sentences",

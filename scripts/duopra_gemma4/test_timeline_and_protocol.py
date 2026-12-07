@@ -225,7 +225,25 @@ def test_subsecond_turn_taking_law() -> None:
     assert comp_b.units[2]["target"].startswith(DUOPRA_TOKENS["speak"])
     speak_idxs_b = [i for i, u in enumerate(comp_b.units) if u["target"].startswith(DUOPRA_TOKENS["speak"])]
     assert comp_b.units[speak_idxs_b[-1]]["target"].endswith(f"{DUOPRA_TOKENS['turn_eos']}{DUOPRA_TOKENS['unit_end']}")
-    print("✅ Test 3 PASSED: Sub-second turn-taking law verified at 1.22s (unit 1 speaks) vs 1.82s (unit 2 speaks).", flush=True)
+
+    u_mid = _synth_broadband_speech_like(1.48, seed=3)
+    comp_m = compile_continuous_session(
+        [
+            UserUtteranceTurn(wav=u_mid),
+            AssistantSpeakTurn(spoken_text=reply_txt, reaction_delay_sec=0.30),
+        ],
+        prof,
+        random.Random(204),
+        leading_silence_sec=0.0,
+        trailing_silence_sec=0.5,
+    )
+    assert len(comp_m.wav) == len(comp_m.units) * UNIT_SAMPLES
+    assert comp_m.subsecond_turn_takes == 1, comp_m
+    assert comp_m.units[0]["target"] == f"{DUOPRA_TOKENS['listen']}{DUOPRA_TOKENS['unit_end']}"
+    assert comp_m.units[1]["target"].startswith(DUOPRA_TOKENS["speak"]), comp_m.units
+    speak_idxs_m = [i for i, u in enumerate(comp_m.units) if u["target"].startswith(DUOPRA_TOKENS["speak"])]
+    assert comp_m.units[speak_idxs_m[-1]]["target"].endswith(f"{DUOPRA_TOKENS['turn_eos']}{DUOPRA_TOKENS['unit_end']}")
+    print("✅ Test 3 PASSED: Sub-second turn-taking law verified at 1.22s/1.48s (unit 1 speaks) vs 1.82s (unit 2 speaks).", flush=True)
 
 
 def test_overlapping_barge_in_and_strict_closure() -> None:

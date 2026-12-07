@@ -27,11 +27,10 @@ import math
 import os
 import random
 import re
-import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("DISABLE_VERSION_CHECK", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -69,12 +68,35 @@ from gemma4_duopra import (  # noqa: E402
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
     slice_lookback_windows,
+    sync_backup_to_drive,
     unwrap_gemma4_base,
 )
 
 IGNORE_INDEX = -100
 _MARKDOWN_BAD_RE = re.compile(r"(\*\*|__|```|<\|channel>|\{\s*\"op\")")
 _BACKCHANNEL_LOOP_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对)+[。！？!?]?$")
+_PARROT_PUNCT_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
+
+
+def is_user_question_parrot(spoken_text: str, user_texts: Sequence[str]) -> bool:
+    sp_norm = _PARROT_PUNCT_RE.sub("", str(spoken_text or ""))
+    if len(sp_norm) < 8:
+        return False
+    sp_bg = {sp_norm[i : i + 2] for i in range(len(sp_norm) - 1)}
+    if not sp_bg:
+        return False
+    for u_raw in user_texts:
+        u_norm = _PARROT_PUNCT_RE.sub("", str(u_raw or ""))
+        if len(u_norm) < 8:
+            continue
+        u_bg = {u_norm[i : i + 2] for i in range(len(u_norm) - 1)}
+        if not u_bg:
+            continue
+        overlap = len(sp_bg & u_bg) / float(len(sp_bg))
+        novel = len(sp_bg - u_bg)
+        if overlap >= 0.76 and novel <= 6 and len(sp_norm) <= int(len(u_norm) * 1.25):
+            return True
+    return False
 
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -133,6 +155,7 @@ def compute_episode_reward(
         "timely_speak": False,
         "speak_delay_units": None,
         "degenerate_speech": False,
+        "user_parrot": False,
     }
 
     if private_errors:
@@ -233,6 +256,19 @@ def compute_episode_reward(
             diag["tool_pass"] = True
             diag["tool_schema_pass"] = True
             r += 0.7
+
+    user_texts: List[str] = [str(u).strip() for u in (episode.get("user_texts") or []) if str(u or "").strip()]
+    prompt_txt = episode.get("prompt")
+    if isinstance(prompt_txt, str) and prompt_txt.strip():
+        user_texts.append(prompt_txt.strip())
+    if (
+        (not expected_calls or not diag["tool_pass"])
+        and spoken_nonempty
+        and is_user_question_parrot("".join(spoken_nonempty), user_texts)
+    ):
+        diag["user_parrot"] = True
+        diag["degenerate_speech"] = True
+        r -= 0.8
 
     if kind == "mid_request_revision" and abandoned and revised:
         if biz_calls:
@@ -1008,7 +1044,8 @@ def main() -> None:
             history.append(ev)
             print(f"📊 OOD Valid Eval @ step {step}: {json.dumps(ev)}", flush=True)
             sc = ev["ood_pass1"] + 0.15 * ev["ood_tool_schema"] + 0.25 * ev["ood_reward"]
-            if sc >= best_score:
+            is_new_best = sc >= best_score
+            if is_new_best:
                 best_score = sc
                 model.save_pretrained(str(out_dir / "best_rl_adapter"))
                 tokenizer.save_pretrained(str(out_dir / "best_rl_adapter"))
@@ -1018,20 +1055,49 @@ def main() -> None:
                     flush=True,
                 )
             (out_dir / "stage2_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+            if is_new_best:
+                n_synced = sync_backup_to_drive(
+                    out_dir,
+                    args.drive_backup_dir,
+                    ("best_rl_adapter", "stage2_history.json"),
+                )
+                if n_synced > 0:
+                    print(
+                        f"   ☁️  Synced best_rl_adapter + stage2_history.json ({n_synced} files) -> {args.drive_backup_dir}",
+                        flush=True,
+                    )
+            else:
+                sync_backup_to_drive(
+                    out_dir,
+                    args.drive_backup_dir,
+                    ("stage2_history.json",),
+                )
 
     model.save_pretrained(str(out_dir / "final_rl_adapter"))
     tokenizer.save_pretrained(str(out_dir / "final_rl_adapter"))
+    (out_dir / "stage2_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    n_final_synced = sync_backup_to_drive(
+        out_dir,
+        args.drive_backup_dir,
+        ("best_rl_adapter", "final_rl_adapter", "stage2_history.json"),
+    )
+    if n_final_synced > 0:
+        print(
+            f"☁️  Backed up Stage-2 RL adapters + metrics ({n_final_synced} files) to {args.drive_backup_dir}",
+            flush=True,
+        )
 
     if not args.skip_merge:
         from peft import PeftModel
         import gc
 
-        print(f"📦 Merging best Stage-2 Dr. GRPO adapter -> {out_dir / 'merged_rl'}...", flush=True)
+        print(f"📦 Merging best Stage-2 Dr. GRPO adapter on CPU BF16 -> {out_dir / 'merged_rl'}...", flush=True)
         del model, optimizer, trainable
         gc.collect()
         if device == "cuda":
             torch.cuda.empty_cache()
-        base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.stage1_model, dtype=dtype).to(device)
+        base_fresh = Gemma4ForConditionalGeneration.from_pretrained(args.stage1_model, dtype=torch.bfloat16)
         best_peft = PeftModel.from_pretrained(base_fresh, str(out_dir / "best_rl_adapter"))
         merged = best_peft.merge_and_unload()
         merged_dir = out_dir / "merged_rl"
@@ -1039,19 +1105,6 @@ def main() -> None:
         merged.save_pretrained(str(merged_dir), safe_serialization=True)
         tokenizer.save_pretrained(str(merged_dir))
         print(f"✅ Merged RL BF16 Thinker saved at {merged_dir}", flush=True)
-
-    if args.drive_backup_dir:
-        drv = Path(args.drive_backup_dir)
-        drv.mkdir(parents=True, exist_ok=True)
-        for sub in ("best_rl_adapter", "stage2_history.json"):
-            src = out_dir / sub
-            if src.exists():
-                dst = drv / sub
-                if src.is_dir():
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src, dst)
-        print(f"☁️  Backed up Stage-2 RL best_rl_adapter + metrics to {drv}", flush=True)
 
     print(f"✅ Stage-2 Full-Duplex Dr. GRPO Complete!", flush=True)
 

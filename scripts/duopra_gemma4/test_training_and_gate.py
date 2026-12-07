@@ -38,6 +38,7 @@ from gemma4_duopra import (  # noqa: E402
     format_delegate_call,
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
+    sync_backup_to_drive,
 )
 from eval_real_mic_gate import (  # noqa: E402
     DEFAULT_PROMPTS_PATH,
@@ -62,7 +63,10 @@ from train_stage1_protocol_sft import (  # noqa: E402
     sync_stage1_backup_to_drive,
     verify_dataset_audio_files,
 )
-from train_stage2_dr_grpo import compute_episode_reward  # noqa: E402
+from train_stage2_dr_grpo import (
+    compute_episode_reward,
+    is_user_question_parrot,
+)
 
 
 def _synth_speech_proxy(dur_sec: float, sr: int = SR_16K, seed: int = 0) -> np.ndarray:
@@ -330,7 +334,77 @@ def test_stage2_dr_grpo_rewards() -> None:
     r_loop, d_loop = compute_episode_reward(ep_qa, ro_loop)
     assert d_loop["degenerate_speech"] is True
     assert abs((r_timely - r_loop) - 1.0) < 1e-6, (r_timely, r_loop)
-    print("✅ Test 2 PASSED: Idle +0.85/false-speak, unit-#3 cut-in, late/mute penalties, and -1.0 echo/loop penalties verified.", flush=True)
+
+    assert is_user_question_parrot(
+        "总共花了五百三十四块，小王没喝酒少出了六十块，帮我算一下每个人该给多少钱。",
+        ["三个人聚餐一共花了五百三十四块，小王没喝酒少出六十块，帮我算下每个人该给多少钱。"],
+    ) is True
+    assert is_user_question_parrot(
+        "周目在家看什么电影比较放松呀。",
+        ["我想问一下那个，周末在家看什么电影比较放松呀？"],
+    ) is True
+    assert is_user_question_parrot(
+        "您晚上吃点清淡的粥或者面条会比较好。",
+        ["今天忙了一整天累死我了，晚上吃点什么简单又舒服的呀？"],
+    ) is False
+    assert is_user_question_parrot(
+        "海边吹吹风散散心这个季节海边会比较凉一些。",
+        ["我下周准备去海边吹吹风散散心，这个季节海边会不会特别冷啊？"],
+    ) is False
+
+    ep_qa_with_user = dict(
+        ep_qa,
+        user_texts=["我想问一下那个，周末在家看什么电影比较放松呀？"],
+    )
+    ro_genuine = _mk_rollout(
+        ["listen"] * 5 + ["speak"] + ["listen"] * 4,
+        [""] * 5 + ["周末在家看部轻松喜剧片会很放松。"] + [""] * 4,
+    )
+    ro_parrot = _mk_rollout(
+        ["listen"] * 5 + ["speak"] + ["listen"] * 4,
+        [""] * 5 + ["周目在家看什么电影比较放松呀。"] + [""] * 4,
+    )
+    r_gen, d_gen = compute_episode_reward(ep_qa_with_user, ro_genuine)
+    r_par, d_par = compute_episode_reward(ep_qa_with_user, ro_parrot)
+    assert d_gen["user_parrot"] is False and d_gen["degenerate_speech"] is False
+    assert d_par["user_parrot"] is True and d_par["degenerate_speech"] is True
+    assert abs((r_gen - r_par) - 0.8) < 1e-6, (r_gen, r_par)
+
+    ep_tool = {
+        "kind": "direct_speak_while_act",
+        "primary_tool": "assistant.query",
+        "expected_calls": [
+            {"tool": "assistant.query", "arguments": {"task": "算AA费用"}},
+        ],
+        "user_texts": ["三个人聚餐一共花了五百三十四块，小王没喝酒少出六十块，帮我算下每个人该给多少钱。"],
+        "units": [u_listen] * 5 + [u_speak] + [u_listen] * 4,
+    }
+    ro_tool_pass = {
+        "accepted_calls": [
+            {"op": "call", "tool": "assistant.query", "arguments": {"task": "算AA费用"}},
+        ],
+        "rejected_calls": [],
+        "unit_modes": ["listen"] * 5 + ["speak"] + ["listen"] * 4,
+        "private_errors": [],
+        "public_texts": [""] * 5 + ["总共花了五百三十四块，小王没喝酒少出了六十块，帮我算一下每个人该给多少钱。"] + [""] * 4,
+    }
+    _, d_tool_pass = compute_episode_reward(ep_tool, ro_tool_pass)
+    assert d_tool_pass["tool_pass"] is True and d_tool_pass["user_parrot"] is False
+
+    ro_tool_fail_parrot = _mk_rollout(
+        ["listen"] * 5 + ["speak"] + ["listen"] * 4,
+        [""] * 5 + ["总共花了五百三十四块，小王没喝酒少出了六十块，帮我算一下每个人该给多少钱。"] + [""] * 4,
+    )
+    ro_tool_fail_clean = _mk_rollout(
+        ["listen"] * 5 + ["speak"] + ["listen"] * 4,
+        [""] * 5 + ["不好意思我这边算一下马上告诉您。"] + [""] * 4,
+    )
+    r_tf_par, d_tf_par = compute_episode_reward(ep_tool, ro_tool_fail_parrot)
+    r_tf_cln, d_tf_cln = compute_episode_reward(ep_tool, ro_tool_fail_clean)
+    assert d_tf_par["tool_pass"] is False and d_tf_par["user_parrot"] is True
+    assert d_tf_cln["tool_pass"] is False and d_tf_cln["user_parrot"] is False
+    assert abs((r_tf_cln - r_tf_par) - 0.8) < 1e-6, (r_tf_cln, r_tf_par)
+    print("✅ Test 2 PASSED: Idle +0.85/false-speak, unit-#3 cut-in, late/mute, -1.0 echo/loop, and -0.8 user-parrot penalties verified.", flush=True)
 
 
 def test_real_mic_gate_and_live_alignment() -> None:
@@ -611,6 +685,19 @@ def test_stage1_resilience_and_merge_args() -> None:
         assert (drv_dir / "stage1_history.json").read_text(encoding="utf-8") == hist_v2
         assert (drv_dir / "best_adapter" / "nested" / "weights.bin").read_bytes() == b"\x09\x08\x07\x06" * 512
         assert [p for p in drv_dir.rglob("*") if ".tmp." in p.name] == []
+
+        drv_dot = td_p / "drive_dot"
+        (out_dir / ".root.tmp.12345").write_bytes(b"ignore_me")
+        (out_dir / "stage3_repair_report.json").write_text('{"cos_after": 0.992}', encoding="utf-8")
+        n_dot = sync_backup_to_drive(out_dir, str(drv_dot), (".",))
+        assert n_dot == 4, n_dot
+        assert (drv_dot / "stage1_history.json").read_text(encoding="utf-8") == hist_v2
+        assert (drv_dot / "stage3_repair_report.json").read_text(encoding="utf-8") == '{"cos_after": 0.992}'
+        assert (drv_dot / "best_adapter" / "adapter_config.json").read_text(encoding="utf-8") == '{"r": 32}'
+        assert (drv_dot / "best_adapter" / "nested" / "weights.bin").read_bytes() == b"\x09\x08\x07\x06" * 512
+        assert not (drv_dot / ".root.tmp.12345").exists()
+        assert not (drv_dot / "best_adapter" / ".stale.tmp.99999").exists()
+        assert [p for p in drv_dot.rglob("*") if ".tmp." in p.name] == []
 
     with tempfile.TemporaryDirectory(prefix="sft_audio_verify_") as td:
         data_root = Path(td)

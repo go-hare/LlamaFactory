@@ -9,7 +9,7 @@ Combines:
 
 Upgrades over v1:
   - Compiles every synthetic/hybrid session through `compile_continuous_session(...)` with randomized
-    leading/trailing room silence, sub-second turn-taking (`0.28-0.64s`), mid-utterance hesitation holds,
+    leading/trailing room silence, sub-second turn-taking (`0.18-0.42s`), mid-utterance hesitation holds,
     mid-second overlapping barge-in + speaker echo bleed, and room RIR acoustics.
   - Zero mock sine-wave poisoning: `f5tts` and `edge` NEVER silently fall back to mock audio on failure
     (failed renders are omitted & counted in `failed_renders` / `dropped_tts`), ASCII-alphanumeric lines
@@ -239,7 +239,16 @@ def _sample_trailing_silence(rng: random.Random) -> float:
 
 
 def _sample_reaction_delay(rng: random.Random) -> float:
-    return rng.uniform(0.28, 0.64)
+    return rng.uniform(0.18, 0.42)
+
+
+def _extract_turn_user_text(turn: Dict[str, Any]) -> str:
+    raw = str(turn.get("user") or turn.get("text") or "").strip()
+    if raw:
+        return raw
+    p1 = str(turn.get("hesitation_part1") or "").strip()
+    p2 = str(turn.get("hesitation_part2") or "").strip()
+    return f"{p1}{p2}".strip()
 
 
 def _first_0p3s_rms(wav: np.ndarray) -> float:
@@ -749,6 +758,11 @@ def _materialize_tool_script(
         return None, "sandbox_failed"
 
     rel_wav = write_session_audio(out_dir, f"{audio_subdir}/{session_id}", comp.wav, audio_format=audio_format, sr=SR_16K)
+    user_texts = [
+        str(t.get("text") or "").strip()
+        for t in turns
+        if t.get("role") == "user" and str(t.get("text") or "").strip()
+    ]
 
     return {
         "id": session_id,
@@ -761,6 +775,7 @@ def _materialize_tool_script(
         "system_prompt": sys_prompt,
         "session_wav": rel_wav,
         "units": comp.units,
+        "user_texts": user_texts,
         "expected_calls": expected_calls,
         "abandoned_value": str(script.get("abandoned_value") or ""),
         "revised_value": str(script.get("revised_value") or ""),
@@ -873,7 +888,11 @@ def _compile_single_session_job(
             return None, None, 0
         tl_turns: List[TimelineTurnItem] = []
         all_asst_texts: List[str] = []
+        user_texts: List[str] = []
         for ti, t in enumerate(turns):
+            u_txt = _extract_turn_user_text(t)
+            if u_txt:
+                user_texts.append(u_txt)
             gap_s = 0.0 if ti == 0 else rng.uniform(0.35, 1.15)
             h1_rel = str(t.get("hesitation_wav1") or "")
             h2_rel = str(t.get("hesitation_wav2") or "")
@@ -935,6 +954,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "abandoned_value": "",
             "revised_value": "",
@@ -972,11 +992,15 @@ def _compile_single_session_job(
             tl_turns.append(UserUtteranceTurn(wav=w_q))
 
         ans_clean = truncate_clean_spoken_sentences(str(job.get("answer") or ""), max_chars=56) or "好呀，这个问题我明白。"
+        user_texts = [t for t in (str(job.get("question") or "").strip(),) if t]
         barge_wav_raw = str(job.get("barge_wav_path") or "")
         if barge_wav_raw and len(ans_clean) >= 18:
             w_barge = _read_mono_16k(_resolve_audio_path(barge_wav_raw, real_0b_dir))
             if w_barge is None:
                 return None, None, 1
+            barge_txt = str(job.get("barge_text") or "").strip()
+            if barge_txt:
+                user_texts.append(barge_txt)
             tl_turns.append(
                 AssistantBargeInTurn(
                     spoken_text=ans_clean,
@@ -1025,6 +1049,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "abandoned_value": "",
             "revised_value": "",
@@ -1079,6 +1104,7 @@ def _compile_single_session_job(
             trailing_silence_sec=_sample_trailing_silence(rng),
         )
         rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        user_texts = [str(u).strip() for u in (job.get("user_texts") or []) if str(u or "").strip()]
         sess = {
             "id": sid,
             "source": str(job.get("source") or "duplex_barge_real_human"),
@@ -1087,6 +1113,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "hesitation_units": comp.hesitation_units,
             "barge_unit_idx": comp.barge_unit_idx,
@@ -1120,6 +1147,7 @@ def _compile_single_session_job(
             trailing_silence_sec=_sample_trailing_silence(rng),
         )
         rel_wav = write_session_audio(out_dir, f"audio_sessions/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        user_texts = [str(u).strip() for u in (job.get("user_texts") or []) if str(u or "").strip()]
         sess = {
             "id": sid,
             "source": "duplex_backchannel_hold",
@@ -1128,6 +1156,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "hesitation_units": comp.hesitation_units,
             "barge_unit_idx": None,
@@ -1178,6 +1207,7 @@ def _compile_single_session_job(
             trailing_silence_sec=_sample_trailing_silence(rng),
         )
         rel_wav = write_session_audio(out_dir, f"audio_smoothconv/{sid}", comp.wav, audio_format=audio_format, sr=SR_16K)
+        user_texts = [str(u).strip() for u in (job.get("user_texts") or []) if str(u or "").strip()]
         sess = {
             "id": sid,
             "source": "cosy_real_2turn_duplex",
@@ -1185,6 +1215,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "hesitation_units": comp.hesitation_units,
             "barge_unit_idx": None,
@@ -1218,6 +1249,7 @@ def _compile_single_session_job(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": [],
             "expected_calls": [],
             "abandoned_value": "",
             "revised_value": "",
@@ -1389,10 +1421,12 @@ def _materialize_real_qa_sessions(
                 "system_prompt": sys_prompt,
                 "hot_tools": hot,
                 "wav_path": it["wav_path"],
+                "question": str(it.get("question") or ""),
                 "answer": str(it.get("answer") or ""),
                 "answer_source": str(it.get("answer_source") or "unknown"),
                 "hesitation_prob": hesitation_prob,
                 "barge_wav_path": barge_wav_abs,
+                "barge_text": str(barge_plan[i][0]) if i in barge_plan else "",
                 "kind_override_normal": kind_override_normal,
                 "kind_override_barge": kind_override_barge,
             })
@@ -1436,7 +1470,11 @@ def _materialize_real_qa_sessions(
             tl_turns.append(UserUtteranceTurn(wav=w_q))
 
         ans_clean = truncate_clean_spoken_sentences(str(it.get("answer") or ""), max_chars=56) or "好呀，这个问题我明白。"
+        user_texts = [t for t in (str(it.get("question") or "").strip(),) if t]
         if i in barge_plan and len(ans_clean) >= 18:
+            barge_txt = str(barge_plan[i][0]).strip()
+            if barge_txt:
+                user_texts.append(barge_txt)
             w_barge = barge_wavs[barge_plan[i]]
             tl_turns.append(
                 AssistantBargeInTurn(
@@ -1489,6 +1527,7 @@ def _materialize_real_qa_sessions(
             "system_prompt": sys_prompt,
             "session_wav": rel_wav,
             "units": comp.units,
+            "user_texts": user_texts,
             "expected_calls": [],
             "abandoned_value": "",
             "revised_value": "",
@@ -1620,6 +1659,8 @@ def _materialize_daily_chat_sessions(
                             break
                         job_turns.append({
                             "assistant": str(t.get("assistant") or ""),
+                            "hesitation_part1": k1[0],
+                            "hesitation_part2": k2[0],
                             "hesitation_wav1": str(renderer._cache_path(*k1)),
                             "hesitation_wav2": str(renderer._cache_path(*k2)),
                             "hesitation_pause_sec": rng.uniform(0.75, 1.45),
@@ -1630,6 +1671,7 @@ def _materialize_daily_chat_sessions(
                             missing_any = True
                             break
                         job_turns.append({
+                            "user": ku[0],
                             "assistant": str(t.get("assistant") or ""),
                             "wav_path": str(renderer._cache_path(*ku)),
                         })
@@ -1671,8 +1713,12 @@ def _materialize_daily_chat_sessions(
             missing_any = False
             tl_turns: List[TimelineTurnItem] = []
             all_asst_texts: List[str] = []
+            user_texts: List[str] = []
 
             for ti, t in enumerate(turns):
+                u_txt = _extract_turn_user_text(t)
+                if u_txt:
+                    user_texts.append(u_txt)
                 gap_s = 0.0 if ti == 0 else rng.uniform(0.35, 1.15)
                 if t.get("hesitation_part1") and t.get("hesitation_part2"):
                     k1 = (str(t["hesitation_part1"]).strip(), v, r)
@@ -1736,6 +1782,7 @@ def _materialize_daily_chat_sessions(
                 "system_prompt": sys_prompt,
                 "session_wav": rel_wav,
                 "units": comp.units,
+                "user_texts": user_texts,
                 "expected_calls": [],
                 "abandoned_value": "",
                 "revised_value": "",

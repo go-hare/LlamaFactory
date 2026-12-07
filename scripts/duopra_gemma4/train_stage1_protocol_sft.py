@@ -54,6 +54,7 @@ from gemma4_duopra import (  # noqa: E402
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
     slice_lookback_windows,
+    sync_backup_to_drive,
     unwrap_gemma4_base,
 )
 
@@ -101,53 +102,12 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _atomic_copy_fsync(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
-    try:
-        with src.open("rb") as f_in, tmp.open("wb") as f_out:
-            while True:
-                chunk = f_in.read(1024 * 1024)
-                if not chunk:
-                    break
-                f_out.write(chunk)
-            f_out.flush()
-            os.fsync(f_out.fileno())
-        os.replace(tmp, dst)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            if tmp.exists():
-                tmp.unlink()
-        raise
-
-
 def sync_stage1_backup_to_drive(
     out_dir: Path,
     drive_backup_dir: str,
     subpaths: Sequence[str],
 ) -> int:
-    if not str(drive_backup_dir or "").strip():
-        return 0
-    drv = Path(drive_backup_dir).resolve()
-    out_resolved = Path(out_dir).resolve()
-    if drv == out_resolved:
-        return 0
-    synced = 0
-    for sub in subpaths:
-        src = out_resolved / sub
-        if src.is_file():
-            _atomic_copy_fsync(src, drv / sub)
-            synced += 1
-        elif src.is_dir():
-            for child in sorted(src.rglob("*")):
-                if not child.is_file() or ".tmp." in child.name:
-                    continue
-                rel = child.relative_to(src)
-                _atomic_copy_fsync(child, drv / sub / rel)
-                synced += 1
-    if hasattr(os, "sync"):
-        os.sync()
-    return synced
+    return sync_backup_to_drive(out_dir, drive_backup_dir, subpaths)
 
 
 def verify_dataset_audio_files(

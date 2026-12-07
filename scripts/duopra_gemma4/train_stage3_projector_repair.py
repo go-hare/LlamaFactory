@@ -23,7 +23,6 @@ import argparse
 import gc
 import json
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -53,6 +52,7 @@ from gemma4_duopra import (  # noqa: E402
     resolve_audio_special_ids,
     resolve_duopra_token_ids,
     slice_lookback_windows,
+    sync_backup_to_drive,
 )
 from gemma4_omni_route2.talker import Gemma4SpeechGenerator  # noqa: E402
 
@@ -329,10 +329,9 @@ def main() -> None:
     (out_dir / "stage3_repair_report.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(f"✅ Stage-3 Cosine Projector Repair saved at {out_dir}\n{json.dumps(metrics, indent=2)}", flush=True)
 
-    if args.drive_backup_dir:
-        drv = Path(args.drive_backup_dir)
-        shutil.copytree(out_dir, drv, dirs_exist_ok=True)
-        print(f"☁️  Backed up repaired Talker to {drv}", flush=True)
+    n_synced = sync_backup_to_drive(out_dir, args.drive_backup_dir, (".",))
+    if n_synced > 0:
+        print(f"☁️  Backed up repaired Talker ({n_synced} files) to {args.drive_backup_dir}", flush=True)
 
 
 if __name__ == "__main__":

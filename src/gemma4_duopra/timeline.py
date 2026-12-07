@@ -4,7 +4,7 @@ Single owner for:
   - Room impulse response (RIR) synthesis & far-field/MacBook utterance acoustics,
   - Deterministic mock sine-comb / zero-audio detector (`is_mock_harmonic_tone`),
   - Continuous floating-point sample timeline (`compile_continuous_session`) with:
-      * Sub-second turn-taking law (`rem >= 0.35s` emits `<|speak|>` on `u_end` itself),
+      * Sub-second turn-taking law (`rem >= 0.15s` emits `<|speak|>` on `u_end` itself),
       * Overlapping mid-second user barge-in + reverberant speaker echo bleed,
       * Mid-utterance user hesitation holding (`hesitation_units` stay `<|listen|>`),
       * Idle room silence with soft non-speech transients (`100%` `<|listen|>`),
@@ -524,7 +524,7 @@ def compile_continuous_session(
             t_spk = t_end + delay
             u_end = int(math.floor(max(0.0, t_end - 1e-9)))
             rem = (float(u_end) + 1.0) - t_spk
-            if rem >= 0.35 and u_end >= len(units) and u_end >= min_speak_unit:
+            if rem >= 0.15 and u_end >= len(units) and u_end >= min_speak_unit:
                 _flush_listen_until(u_end)
                 first_max = max(3, min(14, int(round(16.0 * rem))))
                 subsecond_turn_takes += 1
