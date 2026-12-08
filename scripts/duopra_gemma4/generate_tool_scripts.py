@@ -844,10 +844,12 @@ def generate_split_scripts(
     rng = random.Random(seed)
 
     existing: List[Dict[str, Any]] = []
+    raw_nonempty_lines = 0
     if out_path.is_file():
         for line in out_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
+            raw_nonempty_lines += 1
             try:
                 obj = json.loads(line)
                 ok, _ = validate_tool_script(obj, catalog, allowed_splits=allowed_splits, forbidden_splits=forbidden_splits)
@@ -855,6 +857,17 @@ def generate_split_scripts(
                     existing.append(obj)
             except Exception:
                 continue
+        if raw_nonempty_lines > len(existing):
+            tmp_path = out_path.with_suffix(".jsonl.tmp")
+            tmp_path.write_text(
+                "\n".join(json.dumps(o, ensure_ascii=False) for o in existing) + ("\n" if existing else ""),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, out_path)
+            print(
+                f"🧹 Pruned {raw_nonempty_lines - len(existing)} invalid/stale rows from `{out_path.name}` before resuming.",
+                flush=True,
+            )
         if existing:
             print(f"♻️  Resuming `{split_label}` with {len(existing)}/{target_count} already validated scripts.", flush=True)
 

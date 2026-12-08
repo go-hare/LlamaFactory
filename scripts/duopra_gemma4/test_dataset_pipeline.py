@@ -61,6 +61,7 @@ from generate_tool_scripts import (
     _build_mock_discover_query,
     _plan_specs,
     _synthesize_mock_script,
+    generate_split_scripts,
 )
 from ingest_real_duplex import (
     Gemma4Distiller,
@@ -460,6 +461,88 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     }
     ok_cp, errs_cp = validate_tool_script(bad_copy_script, cat, allowed_splits=TRAIN_SPLITS)
     assert not ok_cp and any("rule4_discover_query" in e for e in errs_cp), f"Failed to reject copied discover query: {errs_cp}"
+
+    with tempfile.TemporaryDirectory(prefix="stage0a_resume_prune_") as td_rp:
+        resume_p = Path(td_rp) / "train_scripts.jsonl"
+        valid_seed = _synthesize_mock_script(
+            {
+                "spec_id": 0,
+                "archetype": "discover_then_call",
+                "primary_tool": "stock.item",
+                "secondary_tool": None,
+                "hot_tools": ["weather.day"],
+                "personal_authorized": False,
+                "session_date": "2026-11-30",
+                "style_hint": "",
+            },
+            cat,
+            random.Random(7),
+        )
+        ok_vs, errs_vs = validate_tool_script(
+            valid_seed, cat, allowed_splits=TRAIN_SPLITS, forbidden_splits=VALID_SPLITS | TEST_SPLITS
+        )
+        assert ok_vs, errs_vs
+
+        stale_row = dict(bad_copy_script, script_id="stale_copied_desc_000")
+        resume_p.write_text(
+            json.dumps(stale_row, ensure_ascii=False)
+            + "\n"
+            + json.dumps(valid_seed, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        res_rp = generate_split_scripts(
+            "train",
+            TRAIN_SPLITS,
+            VALID_SPLITS | TEST_SPLITS,
+            target_count=3,
+            out_path=resume_p,
+            catalog=cat,
+            backend="mock",
+            generator=None,
+            batch_size=4,
+            seed=42,
+        )
+        assert res_rp["validated"] == 3, res_rp
+        raw_after = resume_p.read_text(encoding="utf-8")
+        assert "stale_copied_desc_000" not in raw_after
+        assert not resume_p.with_suffix(".jsonl.tmp").exists()
+        disk_rows = [json.loads(ln) for ln in raw_after.splitlines() if ln.strip()]
+        assert len(disk_rows) == 3, len(disk_rows)
+        for dr in disk_rows:
+            assert dr.get("script_id") != "stale_copied_desc_000"
+            for tr in dr.get("turns", []):
+                act = tr.get("action") or {}
+                if act.get("tool") == "tools.discover":
+                    assert (act.get("arguments") or {}).get("query") != "查询指定门店单个SKU的现货数量"
+            ok_dr, errs_dr = validate_tool_script(
+                dr, cat, allowed_splits=TRAIN_SPLITS, forbidden_splits=VALID_SPLITS | TEST_SPLITS
+            )
+            assert ok_dr, errs_dr
+
+        resume_p.write_text(
+            json.dumps(stale_row, ensure_ascii=False)
+            + "\n"
+            + "\n".join(json.dumps(dr, ensure_ascii=False) for dr in disk_rows[:2])
+            + "\n",
+            encoding="utf-8",
+        )
+        res_rp2 = generate_split_scripts(
+            "train",
+            TRAIN_SPLITS,
+            VALID_SPLITS | TEST_SPLITS,
+            target_count=2,
+            out_path=resume_p,
+            catalog=cat,
+            backend="mock",
+            generator=None,
+            batch_size=4,
+            seed=42,
+        )
+        assert res_rp2["validated"] == 2, res_rp2
+        raw_after2 = resume_p.read_text(encoding="utf-8")
+        assert "stale_copied_desc_000" not in raw_after2
+        assert len([ln for ln in raw_after2.splitlines() if ln.strip()]) == 2
 
     plan_9500 = _plan_specs(cat, TRAIN_SPLITS, 9500, random.Random(42))
     arch_counts = Counter(s["archetype"] for s in plan_9500)
@@ -1046,9 +1129,14 @@ def main() -> None:
     for short_q, exp_tool in [
         ("恢复日程", "calendar.restore"),
         ("改期日程", "calendar.update"),
+        ("改日程", "calendar.update"),
         ("修改待办", "task.update"),
+        ("改待办", "task.update"),
         ("恢复待办", "task.restore"),
         ("创建日程", "calendar.create"),
+        ("加日程", "calendar.create"),
+        ("加待办", "task.create"),
+        ("删日程", "calendar.delete"),
         ("删待办", "task.delete"),
         ("充电枪", "charging.connector"),
         ("报销状态", "expense.status"),

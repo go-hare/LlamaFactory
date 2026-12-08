@@ -341,9 +341,10 @@ def test_stage2_dr_grpo_rewards() -> None:
     assert "personal_auth_boundary" in HARD_ARCHETYPES
     assert "excluded_or_no_tool" in HARD_ARCHETYPES
 
+    assert has_short_phrase_repetition_loop(["对啊对，对啊对，对啊对"]) is True
     assert has_short_phrase_repetition_loop(["对啊对", "对啊对", "对啊对", "对啊对。"]) is True
-    assert has_short_phrase_repetition_loop(["稍等", "好的呀", "稍等", "马上来", "稍等"]) is True
     assert has_short_phrase_repetition_loop(["对啊", "嗯嗯"]) is True
+    assert has_short_phrase_repetition_loop(["好的，", "今天下雨。", "好的，", "明天晴天。", "好的，", "后天多云。"]) is False
     assert has_short_phrase_repetition_loop(["好的，", "正在查询", "今天杭州的花粉等级是低，", "可以放心出门"]) is False
     assert has_short_phrase_repetition_loop(["对啊对"]) is False
 

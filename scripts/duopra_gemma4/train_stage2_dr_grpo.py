@@ -78,21 +78,20 @@ _BACKCHANNEL_LOOP_RE = re.compile(r"^(对啊对|对啊|嗯嗯|好好|是啊|行�
 _PARROT_PUNCT_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
 
 
+_INTRA_UNIT_REPEAT_RE = re.compile(r"([\u3400-\u9fff]{2,5})\1{2,}")
+
+
 def has_short_phrase_repetition_loop(spoken_nonempty: Sequence[str]) -> bool:
-    if len(spoken_nonempty) < 2:
+    if not spoken_nonempty:
         return False
     norms: List[str] = [_PARROT_PUNCT_RE.sub("", str(s or "").strip()) for s in spoken_nonempty]
+    if any(_INTRA_UNIT_REPEAT_RE.search(nm) for nm in norms):
+        return True
     for k in range(len(spoken_nonempty) - 1):
         if _BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k]) and _BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k + 1]):
             return True
         if 1 <= len(norms[k]) <= 6 and norms[k] == norms[k + 1]:
             return True
-    short_counts: Dict[str, int] = {}
-    for nm in norms:
-        if 1 <= len(nm) <= 6:
-            short_counts[nm] = short_counts.get(nm, 0) + 1
-            if short_counts[nm] >= 3:
-                return True
     return False
 
 
