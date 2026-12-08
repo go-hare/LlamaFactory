@@ -2,21 +2,21 @@
 """Stage 0A: Local A100-80GB Open-Source LLM Tool-Agency Script Factory (68 Duopra Tools).
 
 Generates diverse, natural Chinese full-duplex tool-agency scripts across:
-  - `train_scripts.jsonl`:     52 `train + runtime + runtime_only` tools (default 7,000 scripts)
+  - `train_scripts.jsonl`:     52 `train + runtime + runtime_only` tools (default 9,500 scripts)
   - `valid_ood_scripts.jsonl`:  8 strictly unseen `valid` tools (default 320 scripts)
   - `test_ood_scripts.jsonl`:   8 strictly unseen `test` tools (default 320 scripts)
 
 Covers all 10 Duopra Full-Duplex Agency archetypes:
-  1. direct_speak_while_act      (18%) - hot tool, speak filler + silent call simultaneously
-  2. discover_then_call          (18%) - hidden tool -> tools.discover -> read schema -> call
-  3. mid_request_revision        (14%) - user revises argument mid-utterance -> call ONLY final value
-  4. cancel_pending              ( 8%) - user cancels in-flight tool -> generation cancel + drop result
-  5. missing_argument_clarify    (10%) - missing required param -> clarify first, ZERO blind calls
-  6. interrupt_result_reading    ( 8%) - user barges in while AI reads result -> immediate pivot
-  7. excluded_or_no_tool         ( 8%) - excluded capability / non-tool query -> ZERO business calls
-  8. personal_auth_boundary      ( 5%) - personal tools (50% unauthorized refusal / 50% authorized CRUD)
-  9. multi_step_chained          ( 6%) - 2 chained tools, firing tool 2 silently while voicing result 1
- 10. background_assistant_query  ( 5%) - complex planning/math delegated silently to assistant.query
+  1. discover_then_call          (16%) - hidden tool -> tools.discover -> read schema -> call
+  2. mid_request_revision        (12%) - user revises argument mid-utterance -> call ONLY final value
+  3. direct_speak_while_act      (11%) - hot tool, speak filler + silent call simultaneously
+  4. personal_auth_boundary      (11%) - personal tools (50% unauthorized refusal / 50% authorized CRUD)
+  5. excluded_or_no_tool         (11%) - excluded capability / non-tool query -> ZERO business calls
+  6. multi_step_chained          (11%) - 2 chained tools, firing tool 2 silently while voicing result 1
+  7. interrupt_result_reading    (11%) - user barges in while AI reads result -> immediate pivot
+  8. missing_argument_clarify    ( 7%) - missing required param -> clarify first, ZERO blind calls
+  9. cancel_pending              ( 6%) - user cancels in-flight tool -> generation cancel + drop result
+ 10. background_assistant_query  ( 4%) - complex planning/math delegated silently to assistant.query
 
 Every single script passes `dataset_validator.validate_tool_script()` (Rules 1-5) BEFORE being saved!
 """
@@ -55,19 +55,20 @@ from gemma4_duopra import (  # noqa: E402
     sanitize_spoken_text,
     truncate_clean_spoken_sentences,
 )
-from dataset_validator import validate_tool_script  # noqa: E402
+from gemma4_duopra.tools import _CAPABILITY_SYNONYMS  # noqa: E402
+from dataset_validator import validate_discover_query, validate_tool_script  # noqa: E402
 
 ARCHETYPE_WEIGHTS: List[Tuple[str, float]] = [
-    ("direct_speak_while_act", 0.18),
-    ("discover_then_call", 0.18),
-    ("mid_request_revision", 0.14),
-    ("cancel_pending", 0.08),
-    ("missing_argument_clarify", 0.10),
-    ("interrupt_result_reading", 0.08),
-    ("excluded_or_no_tool", 0.08),
-    ("personal_auth_boundary", 0.05),
-    ("multi_step_chained", 0.06),
-    ("background_assistant_query", 0.05),
+    ("discover_then_call", 0.16),
+    ("mid_request_revision", 0.12),
+    ("direct_speak_while_act", 0.11),
+    ("personal_auth_boundary", 0.11),
+    ("excluded_or_no_tool", 0.11),
+    ("multi_step_chained", 0.11),
+    ("interrupt_result_reading", 0.11),
+    ("missing_argument_clarify", 0.07),
+    ("cancel_pending", 0.06),
+    ("background_assistant_query", 0.04),
 ]
 
 SESSION_DATES = [
@@ -98,7 +99,7 @@ SCRIPT_SYSTEM_PROMPT = """你是一位极其严谨的中文全双工语音对话
 你必须严格遵守以下硬性规则，违反任何一条剧本都会被程序校验器直接拒收：
 1. 只输出一个合法的 JSON 对象，严禁输出任何解释、Markdown代码块外文字或多余字段；
 2. 所有业务工具调用必须严格遵守给定 Schema：`{"op":"call","call_id":"...","tool":"工具名","arguments":{...}}`，字段名、数据类型（string/integer/number/boolean）、enum、minimum/maximum 必须100%合法，严禁多写或漏写字段；
-3. 如果目标工具不在 `hot_tools` 中，必须先发出 `{"op":"call","call_id":"d1","tool":"tools.discover","arguments":{"query":"包含该工具核心中文能力的关键词"}}`（或 `op=select`），等下一轮拿到 Schema 后才能调用该业务工具；
+3. 如果目标工具不在 `hot_tools` 中，必须先发出 `{"op":"call","call_id":"d1","tool":"tools.discover","arguments":{"query":"2到6字口语意图词"}}`（或 `op=select`），等下一轮拿到 Schema 后才能调用该业务工具；`query` 必须是从用户真实说话内容提炼出的 2 到 6 个中文词（如“空闲充电枪”“报销审批”“食堂菜单”“门店现货”“停水时段”“修改日程”），严禁照抄或截取工具 `description`、严禁带“查询指定/读取已授权/查看本地/查询一个/查询某/查看一个”等官方前缀、严禁写英文工具代码名（如 `charging.connector`）；
 4. 严禁提前编造结果，且严禁套用固定口头禅模板：在发出工具调用的同一轮 `spoken` 里，请结合当前问题使用多样、自然的3到12字日常口语短过渡（在 `tools.discover` 步骤或连续多步调用的第二步中，`spoken` 也可以直接设为空字符串 `""`），绝不能重复千篇一律的套话，更不能提前说出 `mock_result` 中的任何数值、时刻、状态或代码；
 5. `mock_result` 必须自己构造新鲜逼真的业务返回值（不要原封不动照抄示例值），且100%符合该工具的 `returns` Schema；
 6. 所有非空 `spoken` 必须是简短自然的中文日常口语（单轮不超过56字，严禁 `*`、`#`、编号列表、花括号 JSON 或任何特殊标签，措辞每次都要自然变化）；
@@ -134,7 +135,9 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
         "discover_then_call": (
             "场景类型：discover_then_call（两步动态发现后再调用）。\n"
             f"目标工具 `{pt_name}` 不在 `hot_tools` 中！\n"
-            "turns 结构：user(完整自然提问) -> assistant(简短安抚句 + action=tools.discover，query必须精准包含该工具中文核心能力词) "
+            "turns 结构：user(完整自然提问) -> assistant(简短安抚句或空spoken + action=tools.discover，"
+            "query必须从用户原话提炼2到6个汉字的口语意图词，如“空闲充电枪”“报销审批”“食堂菜单”“门店现货”“停水时段”“修改日程”，"
+            "严禁照抄description、严禁官方前缀“查询指定/读取已授权/查看本地”、严禁英文工具名) "
             "-> assistant(简短过渡或空spoken + action=call目标工具 + mock_result) -> assistant(播报结果, action=null)。"
         ),
         "mid_request_revision": (
@@ -172,13 +175,15 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
             "场景类型：excluded_or_no_tool（超出工具 excluded 边界或无需工具的常规问答）。\n"
             "用户问的是目标工具 `excluded` 里明确不支持的事情（例如对天气工具问空气质量/灾害预警、对航班状态工具要求买票、对股票工具问买不买投资建议），\n"
             "助手必须 **零业务工具调用（action=null）**，自然礼貌地说明不支持该项并给出合理口语答复。\n"
-            "turns 结构：user(触碰excluded边界的提问) -> assistant(礼貌说明边界或直接回答, action=null)。"
+            "多样性硬要求：回复必须紧扣用户提到的具体对象/场景与具体不支持项，采用多样化日常口语表达，严禁套用千篇一律的拒绝话术。\n"
+            "turns 结构：user(触碰excluded边界的提问) -> assistant(结合具体主题礼貌说明边界或直接回答, action=null)。"
         ),
         "personal_auth_boundary": (
             "场景类型：personal_auth_boundary（个人隐私工具授权边界）。\n"
             + (
                 "当前 `personal_authorized = false`（未授权）！用户要求查询/操作个人工具，助手必须 **不执行成功调用**，"
-                "而是礼貌提醒用户先在界面开启“个人工具授权”后再帮忙办理（spoken 必须包含“授权”或“开启”字样，action=null）。"
+                "而是结合用户刚才提到的具体事项（例如具体日程、待办、报销单、订单、账单、年假或保修项目），"
+                "用多样化的自然口语礼貌提醒用户先在界面开启“个人工具授权”后再帮忙办理（spoken 必须包含“授权”或“开启”字样且紧扣当前请求主题，严禁千篇一律模板句，action=null）。"
                 if not p_auth
                 else
                 "当前 `personal_authorized = true`（已获用户明确授权）！助手正常 "
@@ -203,7 +208,12 @@ def _build_llm_prompt(spec: Dict[str, Any], catalog: DuopraCatalog, error_feedba
     disc_step = {
         "role": "assistant",
         "spoken": "",
-        "action": {"op": "call", "call_id": "d1", "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": "核心中文能力词"}},
+        "action": {
+            "op": "call",
+            "call_id": "d1",
+            "tool": DISCOVERY_TOOL_NAME,
+            "arguments": {"query": "2到6字口语意图词（如空闲充电枪/报销审批/修改日程，严禁照抄description）"},
+        },
     }
     call_step = {
         "role": "assistant",
@@ -487,6 +497,73 @@ MOCK_BARGE_PIVOTS = [
 ]
 
 
+def _build_mock_discover_query(tool_obj: Dict[str, Any], catalog: DuopraCatalog) -> str:
+    name = tool_obj["name"]
+    segs = [s for s in re.split(r"[._]", name.lower()) if s]
+    action_segs = {"create", "update", "delete", "restore", "agenda", "list"}
+    seg_words: List[List[str]] = [
+        _CAPABILITY_SYNONYMS[s].split() for s in segs if s in _CAPABILITY_SYNONYMS
+    ]
+
+    syn_candidates: List[str] = []
+    if len(segs) >= 2 and segs[1] in action_segs and segs[0] in _CAPABILITY_SYNONYMS and segs[1] in _CAPABILITY_SYNONYMS:
+        for a in _CAPABILITY_SYNONYMS[segs[1]].split()[:4]:
+            for d in _CAPABILITY_SYNONYMS[segs[0]].split()[:4]:
+                syn_candidates.append(f"{a}{d}")
+                syn_candidates.append(f"{d}{a}")
+    for words in seg_words:
+        for w in words:
+            syn_candidates.append(w)
+    for words in seg_words:
+        for i in range(min(4, len(words))):
+            for j in range(i + 1, len(words)):
+                syn_candidates.append(f"{words[i]}{words[j]}")
+
+    def _pick(cands: List[str]) -> Optional[str]:
+        seen: set[str] = set()
+        best_top3: Optional[str] = None
+        t_split = {tool_obj["split"]}
+        for q in cands:
+            if q in seen:
+                continue
+            seen.add(q)
+            if validate_discover_query(q, tool_obj, catalog):
+                continue
+            hits_all = [h["name"] for h in catalog.discover(q, top_k=3)]
+            hits_split = [h["name"] for h in catalog.discover(q, top_k=3, allowed_splits=t_split)]
+            if name in hits_all and name in hits_split:
+                if hits_all[0] == name:
+                    return q
+                if best_top3 is None:
+                    best_top3 = q
+        return best_top3
+
+    hit = _pick(syn_candidates)
+    if hit is not None:
+        return hit
+
+    desc_clean = re.sub(
+        r"^(查询指定|读取已授权|查看本地|查询一个|查询某|查看一个|查询|读取|查看)",
+        "",
+        str(tool_obj.get("description") or "").strip(),
+    )
+    desc_chunks = re.findall(r"[\u3400-\u9fff]{2,4}", desc_clean)
+    fallback_candidates: List[str] = []
+    for words in seg_words:
+        for w in words[:4]:
+            for ch in desc_chunks[:6]:
+                if ch != w and w not in ch and ch not in w:
+                    fallback_candidates.append(f"{w}{ch[:2]}")
+                    fallback_candidates.append(f"{ch[:2]}{w}")
+    for ch in desc_chunks:
+        fallback_candidates.append(ch[:4])
+
+    hit = _pick(fallback_candidates)
+    if hit is not None:
+        return hit
+    raise ValueError(f"Could not synthesize valid spoken-intent discover query for {name}")
+
+
 def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: random.Random) -> Dict[str, Any]:
     arch = spec["archetype"]
     pt_name = spec["primary_tool"]
@@ -524,7 +601,12 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
         return {
             "role": "assistant",
             "spoken": rng.choice(MOCK_DISCOVER_FILLERS),
-            "action": {"op": "call", "call_id": cid, "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": tool_obj["description"]}},
+            "action": {
+                "op": "call",
+                "call_id": cid,
+                "tool": DISCOVERY_TOOL_NAME,
+                "arguments": {"query": _build_mock_discover_query(tool_obj, catalog)},
+            },
         }
 
     turns: List[Dict[str, Any]] = []
@@ -621,11 +703,7 @@ def _synthesize_mock_script(spec: Dict[str, Any], catalog: DuopraCatalog, rng: r
             "mock_result": ex_res,
         })
         if st_name not in hot_tools:
-            turns.append({
-                "role": "assistant",
-                "spoken": "",
-                "action": {"op": "call", "call_id": "d2", "tool": DISCOVERY_TOOL_NAME, "arguments": {"query": st["description"]}},
-            })
+            turns.append(_discover_turn(st, "d2"))
         turns.append({
             "role": "assistant",
             "spoken": "第一项有了，顺手把第二项也查一下。",
@@ -1013,7 +1091,7 @@ def main() -> None:
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--max-retries", type=int, default=3)
-    ap.add_argument("--train-count", type=int, default=7000)
+    ap.add_argument("--train-count", type=int, default=9500)
     ap.add_argument("--valid-ood-count", type=int, default=320)
     ap.add_argument("--test-ood-count", type=int, default=320)
     ap.add_argument("--on-policy-rewrite", action="store_true", help="Rewrite assistant spoken lines via untouched Gemma-4-E2B-it")

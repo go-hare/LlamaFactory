@@ -14,7 +14,7 @@ Executes the 3 cleanly isolated, checkpointed, VRAM-safe sub-stages in order:
   - Stage 0C (`materialize_dataset.py`):
       Compiles every session onto `compile_continuous_session(...)` with sub-second turn-taking,
       mid-second barge-in overlap, RIR room physics, lossless `FLAC` storage (`--audio-format flac`),
-      balanced tool retention (`--target-tool-ratio 0.32`), ~8% `idle_and_noise_immunity` negative
+      balanced tool retention (`--target-tool-ratio 0.55`), ~8% `idle_and_noise_immunity` negative
       sessions, balanced `sandbox_rl.jsonl`, and 12-rule deterministic validation (`<= 5.0%` duplicate gate).
 """
 
@@ -43,7 +43,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--llm-backend", choices=["vllm", "openai", "mock"], default="vllm")
     ap.add_argument("--teacher-model", default="Qwen/Qwen2.5-32B-Instruct")
     ap.add_argument("--api-base", default="http://127.0.0.1:8000/v1")
-    ap.add_argument("--train-tool-count", type=int, default=4200)
+    ap.add_argument("--train-tool-count", type=int, default=9500)
     ap.add_argument("--valid-ood-count", type=int, default=320)
     ap.add_argument("--test-ood-count", type=int, default=320)
     ap.add_argument("--llm-batch-size", type=int, default=64)
@@ -60,7 +60,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--f5-nfe-step", type=int, default=16)
     ap.add_argument("--audio-format", choices=["flac", "pcm16", "float32"], default="flac")
     ap.add_argument("--max-duplicate-rate", type=float, default=0.05)
-    ap.add_argument("--target-tool-ratio", type=float, default=0.32)
+    ap.add_argument("--target-tool-ratio", type=float, default=0.55)
     ap.add_argument("--idle-immunity-ratio", type=float, default=0.08)
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15)
     ap.add_argument("--skip-0a", action="store_true")

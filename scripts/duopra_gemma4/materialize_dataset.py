@@ -17,7 +17,7 @@ Upgrades over v1:
   - Causal `cancel_pending`: never injects `<backend>` cancel before user speaks; cancels only after
     user's cancel utterance finishes.
   - Lossless `FLAC` (`PCM_16`) default storage (`--audio-format flac`) and balanced Duopra-on-Duplex-Base
-    retention (`--target-tool-ratio 0.32`, ~8% idle immunity, and balanced tool + conversational
+    retention (`--target-tool-ratio 0.55`, ~8% idle immunity, and balanced tool + conversational
     `sandbox_rl.jsonl`) audited by all 12 deterministic rules including `<= 5.0%` duplicate gate.
 """
 
@@ -1964,7 +1964,7 @@ def main() -> None:
     ap.add_argument("--f5-nfe-step", type=int, default=16)
     ap.add_argument("--audio-format", choices=list(VALID_AUDIO_FORMATS), default="flac")
     ap.add_argument("--max-duplicate-rate", type=float, default=0.05)
-    ap.add_argument("--target-tool-ratio", type=float, default=0.32, help="Target tool-agency share (~0.32; <=0 keeps all)")
+    ap.add_argument("--target-tool-ratio", type=float, default=0.55, help="Target tool-agency share (~0.55; <=0 keeps all)")
     ap.add_argument("--idle-immunity-ratio", type=float, default=0.08, help="Share of 5-10s idle & room-transient negative sessions")
     ap.add_argument("--max-smoothconv-ratio", type=float, default=0.15, help="Hard cap on raw human 2ch SmoothConv fraction")
     ap.add_argument("--valid-id-fraction", type=float, default=0.04)

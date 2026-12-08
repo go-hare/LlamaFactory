@@ -78,8 +78,43 @@ _JSON_LEAK_RE = re.compile(r'\{\s*"(?:op|call_id|tool|arguments)"\s*:')
 _AUTH_HINT_RE = re.compile(r"(授权|权限|开启|允许|隐私|个人工具)")
 _CLARIFY_HINT_RE = re.compile(r"([?？]|吗|哪|什么|几|请[问说告提给]|需要您|麻烦您|查哪|哪个|哪天|什么时候|单号|编号|型号|账号)")
 _INTERNAL_TOOL_RE = re.compile(r"\b[a-z]{3,}\.[a-z_]{3,}\b")
-_SHORT_LOOP_BC_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对|嗯嗯)+[。！？!?]?$")
+_BOILERPLATE_DISCOVER_PREFIX_RE = re.compile(r"^(查询指定|读取已授权|查看本地|查询一个|查询某|查看一个)")
+_SHORT_LOOP_BC_RE = re.compile(r"^(对啊对|对啊|是啊|好嘞|好好|行行|对对|嗯嗯|对|嗯|是|好|哦|行)+[。！？!?]?$")
 _SPOKEN_SIG_STRIP_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
+
+
+def validate_discover_query(
+    query: str,
+    target_tool: Optional[Dict[str, Any]],
+    catalog: DuopraCatalog,
+) -> List[str]:
+    """Validate that a `tools.discover` query is a concise 2-to-6 keyword spoken intent, not a copied description."""
+    errs: List[str] = []
+    raw = str(query or "").strip()
+    q_norm = _SPOKEN_SIG_STRIP_RE.sub("", raw)
+    unit_len = len(re.findall(r"[\u3400-\u9fff]", q_norm)) + len(re.findall(r"[A-Za-z0-9_]+", q_norm))
+    if unit_len < 2 or unit_len > 6 or len(q_norm) > 10:
+        errs.append(f"rule4_discover_query:bad_length(units={unit_len},chars={len(q_norm)})")
+    if _INTERNAL_TOOL_RE.search(raw):
+        errs.append("rule4_discover_query:internal_tool_name")
+    if _BOILERPLATE_DISCOVER_PREFIX_RE.match(q_norm):
+        errs.append("rule4_discover_query:boilerplate_prefix")
+
+    if q_norm:
+        desc_norms: List[str] = []
+        if target_tool is not None:
+            dn = _SPOKEN_SIG_STRIP_RE.sub("", str(target_tool.get("description") or "").strip())
+            if dn:
+                desc_norms.append(dn)
+        for t in catalog.tools.values():
+            dn = _SPOKEN_SIG_STRIP_RE.sub("", str(t.get("description") or "").strip())
+            if dn and dn not in desc_norms:
+                desc_norms.append(dn)
+        if any(q_norm == dn for dn in desc_norms):
+            errs.append("rule4_discover_query:verbatim_description_copy")
+        elif len(q_norm) >= 6 and any(q_norm in dn for dn in desc_norms):
+            errs.append("rule4_discover_query:description_substring_copy")
+    return errs
 
 
 def check_spoken_cleanliness(text: str, *, max_chars: int = 90, field_name: str = "spoken") -> List[str]:
@@ -266,6 +301,10 @@ def validate_tool_script(
         if action is not None:
             unit_cursor += 1
             sess.before_unit(unit_cursor)
+
+    target_tool_obj = catalog.tools.get(primary_tool) if primary_tool else None
+    for dc in discover_calls:
+        errs.extend(validate_discover_query(str(dc.get("query") or ""), target_tool_obj, catalog))
 
     if archetype == "direct_speak_while_act":
         if primary_tool not in hot_tools:

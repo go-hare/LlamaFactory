@@ -74,8 +74,26 @@ from gemma4_duopra import (  # noqa: E402
 
 IGNORE_INDEX = -100
 _MARKDOWN_BAD_RE = re.compile(r"(\*\*|__|```|<\|channel>|\{\s*\"op\")")
-_BACKCHANNEL_LOOP_RE = re.compile(r"^(对|嗯|是|好|哦|行|对对)+[。！？!?]?$")
+_BACKCHANNEL_LOOP_RE = re.compile(r"^(对啊对|对啊|嗯嗯|好好|是啊|行行|好嘞|对对|对|嗯|是|好|哦|行)+[。！？!?]?$")
 _PARROT_PUNCT_RE = re.compile(r"[\s，。！？?!、；：,.·—…\"'“”‘’（）()]+")
+
+
+def has_short_phrase_repetition_loop(spoken_nonempty: Sequence[str]) -> bool:
+    if len(spoken_nonempty) < 2:
+        return False
+    norms: List[str] = [_PARROT_PUNCT_RE.sub("", str(s or "").strip()) for s in spoken_nonempty]
+    for k in range(len(spoken_nonempty) - 1):
+        if _BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k]) and _BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k + 1]):
+            return True
+        if 1 <= len(norms[k]) <= 6 and norms[k] == norms[k + 1]:
+            return True
+    short_counts: Dict[str, int] = {}
+    for nm in norms:
+        if 1 <= len(nm) <= 6:
+            short_counts[nm] = short_counts.get(nm, 0) + 1
+            if short_counts[nm] >= 3:
+                return True
+    return False
 
 
 def is_user_question_parrot(spoken_text: str, user_texts: Sequence[str]) -> bool:
@@ -171,11 +189,7 @@ def compute_episode_reward(
         for idx, pt in enumerate(public_texts)
         if pt and pt.strip() and (idx >= len(unit_modes) or unit_modes[idx] == "speak")
     ]
-    has_bc_loop = any(
-        bool(_BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k]))
-        and bool(_BACKCHANNEL_LOOP_RE.match(spoken_nonempty[k + 1]))
-        for k in range(len(spoken_nonempty) - 1)
-    )
+    has_bc_loop = has_short_phrase_repetition_loop(spoken_nonempty)
     if has_prompt_echo or has_bc_loop:
         diag["degenerate_speech"] = True
         r -= 1.0
@@ -816,17 +830,19 @@ HARD_ARCHETYPES = {
     "mid_request_revision",
     "missing_argument_clarify",
     "background_assistant_query",
+    "personal_auth_boundary",
+    "excluded_or_no_tool",
 }
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", required=True, help="Stage-0C final dir (sandbox_rl.jsonl + valid_ood.jsonl)")
     ap.add_argument("--duopra-registry", default=None)
     ap.add_argument("--stage1-model", required=True, help="Path to Stage-1 merged/ BF16 Thinker")
     ap.add_argument("--out-dir", default="saves/duopra_stage2_dr_grpo")
     ap.add_argument("--drive-backup-dir", default="")
-    ap.add_argument("--steps", type=int, default=400, help="Number of RL episodes/updates")
+    ap.add_argument("--steps", type=int, default=520, help="Number of RL episodes/updates")
     ap.add_argument("--group-size", type=int, default=8, help="Dr. GRPO group size G (default 8)")
     ap.add_argument("--rollout-batch", type=int, default=8, help="Parallel GPU rollout batch size (8 on 96GB/80GB, 4 on 40GB)")
     ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable grad checkpointing during RL updates on >=75GB GPUs")
@@ -836,17 +852,26 @@ def main() -> None:
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--clip-eps", type=float, default=0.2)
-    ap.add_argument("--clip-eps-high", type=float, default=0.0, help="DAPO Clip-Higher upper bound (e.g. 0.28; 0=match clip-eps)")
+    ap.add_argument("--clip-eps-high", type=float, default=0.28, help="DAPO Clip-Higher upper bound (default 0.28; 0=match clip-eps)")
     ap.add_argument("--temperature", type=float, default=0.75)
-    ap.add_argument("--focus-archetypes", default="", help="Comma-separated archetypes or 'hard' for DAPO hard-example focus")
+    ap.add_argument("--focus-archetypes", default="hard", help="Comma-separated archetypes or 'hard' for DAPO hard-example focus")
     ap.add_argument("--anti-forget-ratio", type=float, default=0.15, help="Fraction of non-focus anti-forgetting episodes")
-    ap.add_argument("--dapo-dynamic-sampling", action="store_true", help="Resample zero-variance (0/G or G/G) groups per DAPO")
-    ap.add_argument("--max-resample", type=int, default=3, help="Max DAPO dynamic resamples per step")
+    ap.add_argument(
+        "--dapo-dynamic-sampling",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resample zero-variance (0/G or G/G) groups per DAPO (default enabled)",
+    )
+    ap.add_argument("--max-resample", type=int, default=4, help="Max DAPO dynamic resamples per step")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--eval-episodes", type=int, default=32)
     ap.add_argument("--skip-merge", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     enable_gpu_fast_math()
     random.seed(args.seed)

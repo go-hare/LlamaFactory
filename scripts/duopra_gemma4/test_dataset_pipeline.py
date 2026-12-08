@@ -47,13 +47,20 @@ from build_duplex_base_dataset import (
     resolve_daily_chat_source,
     resolve_total_sessions,
 )
+from collections import Counter
 from build_duopra_dataset import build_arg_parser as build_duopra_arg_parser
 from dataset_validator import (
     audit_text_uniqueness,
     enforce_uniqueness_gate,
     extract_session_spoken_signature,
+    validate_discover_query,
     validate_materialized_session,
     validate_tool_script,
+)
+from generate_tool_scripts import (
+    _build_mock_discover_query,
+    _plan_specs,
+    _synthesize_mock_script,
 )
 from ingest_real_duplex import (
     Gemma4Distiller,
@@ -271,6 +278,19 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
         ok, errs = validate_materialized_session(bad_loop_sess, td_p, check_audio=True, allow_mock_audio=False)
         assert not ok and any("rule9_repetitive_short_loop" in e for e in errs), f"Failed to catch Rule 9 short loop: {errs}"
 
+        bad_duia_loop_sess = {
+            "id": "bad_rule9_duia_loop",
+            "system_prompt": build_duplex_base_system_prompt(),
+            "session_wav": "clean.wav",
+            "units": [
+                {"obs": "", "target": f"{t_lis}{u_end}"},
+                {"obs": "", "target": f"{t_spk}对啊对{t_chk}{u_end}"},
+                {"obs": "", "target": f"{t_spk}对啊对。{t_trn}{u_end}"},
+            ],
+        }
+        ok, errs = validate_materialized_session(bad_duia_loop_sess, td_p, check_audio=True, allow_mock_audio=False)
+        assert not ok and any("rule9_repetitive_short_loop" in e for e in errs), f"Failed to catch 对啊对 loop: {errs}"
+
         sine_wav = _legacy_synth_mock_speech_135hz(dur_sec=3.0)
         sf.write(str(td_p / "sine.wav"), sine_wav, SR_16K)
         bad_sine_sess = {
@@ -407,8 +427,56 @@ def _run_adversarial_validator_tests(cat: DuopraCatalog) -> None:
     assert db_def_args.smoothconv_files == 180 and db_def_args.distill_backend == "auto"
     assert db_def_args.distill_batch_size == 0
 
+    for bad_q, expected_tag in [
+        ("查询指定门店单个SKU的现货数量", "verbatim_description_copy"),
+        ("查询门店指定日期营业时段", "verbatim_description_copy"),
+        ("查询保修截止日和项目", "bad_length"),
+        ("查询指定车位", "boilerplate_prefix"),
+        ("门店指定日期", "description_substring_copy"),
+        ("charging.connector", "internal_tool_name"),
+        ("查", "bad_length"),
+    ]:
+        q_errs = validate_discover_query(bad_q, None, cat)
+        assert any(expected_tag in e for e in q_errs), f"Expected {expected_tag} for {bad_q!r}, got {q_errs}"
+
+    for good_q in [
+        "门店现货", "空闲充电枪", "报销审批", "报销状态",
+        "食堂菜单", "剩余车位", "恢复日程", "修改待办", "SKU现货", "停水时段",
+    ]:
+        q_errs = validate_discover_query(good_q, None, cat)
+        assert not q_errs, f"Legitimate discover query {good_q!r} rejected: {q_errs}"
+
+    bad_copy_script = {
+        "archetype": "discover_then_call",
+        "primary_tool": "stock.item",
+        "hot_tools": ["weather.day"],
+        "personal_authorized": False,
+        "turns": [
+            {"role": "user", "text": "帮我看看朝阳门店里SKU1001还有没有现货"},
+            {"role": "assistant", "spoken": "", "action": {"op": "call", "call_id": "d1", "tool": "tools.discover", "arguments": {"query": "查询指定门店单个SKU的现货数量"}}},
+            {"role": "assistant", "spoken": "马上帮您查。", "action": {"op": "call", "call_id": "c1", "tool": "stock.item", "arguments": cat.tools["stock.item"]["example"]["arguments"]}, "mock_result": cat.tools["stock.item"]["example"]["result"]},
+            {"role": "assistant", "spoken": "查到了，门店还有现货。", "action": None},
+        ],
+    }
+    ok_cp, errs_cp = validate_tool_script(bad_copy_script, cat, allowed_splits=TRAIN_SPLITS)
+    assert not ok_cp and any("rule4_discover_query" in e for e in errs_cp), f"Failed to reject copied discover query: {errs_cp}"
+
+    plan_9500 = _plan_specs(cat, TRAIN_SPLITS, 9500, random.Random(42))
+    arch_counts = Counter(s["archetype"] for s in plan_9500)
+    assert len(plan_9500) == 9500, len(plan_9500)
+    assert arch_counts["discover_then_call"] >= 1400, arch_counts
+    for weak_arch in (
+        "personal_auth_boundary",
+        "multi_step_chained",
+        "excluded_or_no_tool",
+        "interrupt_result_reading",
+        "mid_request_revision",
+    ):
+        assert arch_counts[weak_arch] >= 950, (weak_arch, arch_counts[weak_arch])
+
     dp_def_args = build_duopra_arg_parser().parse_args([])
-    assert dp_def_args.train_tool_count == 4200
+    assert dp_def_args.train_tool_count == 9500
+    assert dp_def_args.target_tool_ratio == 0.55
     assert dp_def_args.smoothconv_files == 500 and dp_def_args.smoothconv_sessions == 1800
     assert dp_def_args.cosy_qa_count == 4200 and dp_def_args.daily_chat_count == 3600
     assert dp_def_args.audio_format == "flac" and dp_def_args.max_duplicate_rate == 0.05
@@ -951,12 +1019,49 @@ def main() -> None:
     assert gate["passed"] and gate["private_conditioning_violations"] == 0
     print(f"✅ PrivateSpeechMasker self-test: {gate}", flush=True)
 
+    rng_mock = random.Random(42)
     for name, t in cat.tools.items():
         validate_schema(t["example"]["arguments"], t["parameters"], f"{name}.arguments")
         validate_schema(t["example"]["result"], t["returns"], f"{name}.result")
         hits = [h["name"] for h in cat.discover(t["description"], top_k=3)]
         assert name in hits, f"Discovery missed {name}: got {hits}"
-    print(f"✅ All {len(cat.tools)}/68 tools schema + Top-3 discovery recall PASSED!", flush=True)
+        mock_q = _build_mock_discover_query(t, cat)
+        assert not validate_discover_query(mock_q, t, cat), f"Invalid mock query for {name}: {mock_q!r}"
+        mock_hits = [h["name"] for h in cat.discover(mock_q, top_k=3)]
+        assert name in mock_hits, f"Mock query {mock_q!r} missed {name}: got {mock_hits}"
+        mock_spec = {
+            "spec_id": 0,
+            "archetype": "discover_then_call",
+            "primary_tool": name,
+            "secondary_tool": None,
+            "hot_tools": [],
+            "personal_authorized": bool(t.get("requires_session_authorization")),
+            "session_date": "2026-11-30",
+            "style_hint": "",
+        }
+        sc = _synthesize_mock_script(mock_spec, cat, rng_mock)
+        ok_sc, errs_sc = validate_tool_script(sc, cat, allowed_splits={t["split"]})
+        assert ok_sc, f"Mock discover script failed validation for {name}: {errs_sc}"
+
+    for short_q, exp_tool in [
+        ("恢复日程", "calendar.restore"),
+        ("改期日程", "calendar.update"),
+        ("修改待办", "task.update"),
+        ("恢复待办", "task.restore"),
+        ("创建日程", "calendar.create"),
+        ("删待办", "task.delete"),
+        ("充电枪", "charging.connector"),
+        ("报销状态", "expense.status"),
+        ("食堂菜单", "canteen.menu"),
+        ("球队比赛", "sports.fixture"),
+        ("花粉等级", "pollen.level"),
+        ("停水时段", "water.outage"),
+        ("无障碍", "venue.accessibility"),
+        ("城市时差", "timezone.offset"),
+    ]:
+        short_hits = [h["name"] for h in cat.discover(short_q, top_k=3)]
+        assert exp_tool in short_hits, f"Short query {short_q!r} missed {exp_tool}: got {short_hits}"
+    print(f"✅ All {len(cat.tools)}/68 tools schema + description & spoken-intent Top-3 discovery recall PASSED!", flush=True)
 
     _run_adversarial_validator_tests(cat)
     _run_ramc_and_distiller_tests()
@@ -1051,7 +1156,7 @@ def main() -> None:
         assert audit["ood_leakage_checks"]["valid_ood"]["leaks"] == 0
         assert audit["private_speech_masker_violations"] == 0
         assert all(v == 0 for v in audit["dropped_on_audit"].values()), audit["dropped_on_audit"]
-        assert 0.25 <= audit["tool_train_share"] <= 0.40, audit["tool_train_share"]
+        assert 0.45 <= audit["tool_train_share"] <= 0.65, audit["tool_train_share"]
         assert audit["idle_train_share"] >= 0.05, audit["idle_train_share"]
         assert audit["smoothconv_train_share"] <= 0.16, audit["smoothconv_train_share"]
         assert audit["splits"]["train"]["sessions"] >= 200

@@ -64,7 +64,10 @@ from train_stage1_protocol_sft import (  # noqa: E402
     verify_dataset_audio_files,
 )
 from train_stage2_dr_grpo import (
+    HARD_ARCHETYPES,
+    build_arg_parser as build_stage2_arg_parser,
     compute_episode_reward,
+    has_short_phrase_repetition_loop,
     is_user_question_parrot,
 )
 
@@ -334,6 +337,48 @@ def test_stage2_dr_grpo_rewards() -> None:
     r_loop, d_loop = compute_episode_reward(ep_qa, ro_loop)
     assert d_loop["degenerate_speech"] is True
     assert abs((r_timely - r_loop) - 1.0) < 1e-6, (r_timely, r_loop)
+
+    assert "personal_auth_boundary" in HARD_ARCHETYPES
+    assert "excluded_or_no_tool" in HARD_ARCHETYPES
+
+    assert has_short_phrase_repetition_loop(["对啊对", "对啊对", "对啊对", "对啊对。"]) is True
+    assert has_short_phrase_repetition_loop(["稍等", "好的呀", "稍等", "马上来", "稍等"]) is True
+    assert has_short_phrase_repetition_loop(["对啊", "嗯嗯"]) is True
+    assert has_short_phrase_repetition_loop(["好的，", "正在查询", "今天杭州的花粉等级是低，", "可以放心出门"]) is False
+    assert has_short_phrase_repetition_loop(["对啊对"]) is False
+
+    ro_duia_loop = _mk_rollout(
+        ["listen"] * 5 + ["speak", "speak", "speak", "speak", "listen"],
+        [""] * 5 + ["对啊对", "对啊对", "对啊对", "对啊对。", ""],
+    )
+    r_duia, d_duia = compute_episode_reward(ep_qa, ro_duia_loop)
+    assert d_duia["degenerate_speech"] is True
+    assert abs((r_timely - r_duia) - 1.0) < 1e-6, (r_timely, r_duia)
+
+    ro_multi_clean = _mk_rollout(
+        ["listen"] * 5 + ["speak", "speak", "speak", "speak", "listen"],
+        [""] * 5 + ["好的，", "正在查询", "今天杭州的花粉等级是低，", "可以放心出门", ""],
+    )
+    r_mclean, d_mclean = compute_episode_reward(ep_qa, ro_multi_clean)
+    assert d_mclean["degenerate_speech"] is False
+    assert abs(r_mclean - r_timely) < 1e-6, (r_mclean, r_timely)
+
+    s2_def = build_stage2_arg_parser().parse_args(["--data-dir", "/tmp/d", "--stage1-model", "/tmp/m"])
+    assert s2_def.steps == 520, s2_def.steps
+    assert s2_def.focus_archetypes == "hard", s2_def.focus_archetypes
+    assert s2_def.clip_eps_high == 0.28, s2_def.clip_eps_high
+    assert s2_def.dapo_dynamic_sampling is True, s2_def.dapo_dynamic_sampling
+    assert s2_def.max_resample == 4, s2_def.max_resample
+
+    s2_off = build_stage2_arg_parser().parse_args([
+        "--data-dir", "/tmp/d", "--stage1-model", "/tmp/m",
+        "--focus-archetypes", "", "--no-dapo-dynamic-sampling",
+    ])
+    assert s2_off.focus_archetypes == "" and s2_off.dapo_dynamic_sampling is False
+    s2_on = build_stage2_arg_parser().parse_args([
+        "--data-dir", "/tmp/d", "--stage1-model", "/tmp/m", "--dapo-dynamic-sampling",
+    ])
+    assert s2_on.dapo_dynamic_sampling is True
 
     assert is_user_question_parrot(
         "总共花了五百三十四块，小王没喝酒少出了六十块，帮我算一下每个人该给多少钱。",
