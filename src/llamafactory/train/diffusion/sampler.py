@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from .adapter import get_diffusion_adapter
+from .adapter import _unwrap_model, get_diffusion_adapter
 from .loss import (
     DiffusionHistoryCache,
     _embed_distribution,
@@ -107,10 +107,11 @@ def sample_canvas(
     """Denoise one canvas from uniform noise prior with carried self-conditioning."""
     if sampler not in ("entropy", "ddim"):
         raise ValueError(f"Unknown diffusion sampler: {sampler}")
-    text_config = getattr(model.config, "text_config", model.config)
+    base_config = _unwrap_model(model).config
+    text_config = getattr(base_config, "text_config", base_config)
     if vocab_size <= 0:
-        vocab_size = int(getattr(text_config, "vocab_size", 0) or model.config.vocab_size)
-    hidden_size = int(getattr(text_config, "hidden_size", 0) or model.config.hidden_size)
+        vocab_size = int(getattr(text_config, "vocab_size", 0) or base_config.vocab_size)
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or base_config.hidden_size)
     token_embedding = _token_embedding(model)
     embed_scale = get_diffusion_adapter(model).embed_scale(model)
 

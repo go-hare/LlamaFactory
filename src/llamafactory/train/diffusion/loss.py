@@ -11,14 +11,31 @@ training are provided, plus ``DiffusionHistoryCache`` for inference.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
-from .adapter import _additive_mask, _token_embedding, get_diffusion_adapter
-from .objective import CanvasMeanObjective, UniformNoiseCorruption
+from .adapter import (
+    _additive_mask,
+    _is_sharded_wrapper,
+    _token_embedding,
+    _unwrap_ddp,
+    _unwrap_model,
+    get_diffusion_adapter,
+)
+from .mask import (
+    AllBlocksMaskSpec,
+    SingleBlockMaskSpec,
+    _allow_mask,
+    _build_all_blocks_mask,
+    align_seq_len,
+    uses_flex_attention,
+)
+from .objective import CanvasMeanObjective, UniformNoiseCorruption, chunked_cross_entropy_sum
 
 
 def _chunk(response: torch.Tensor, num_canvases: int, canvas_size: int, eos_id: int, pad_id: int):
@@ -36,36 +53,6 @@ def _chunk(response: torch.Tensor, num_canvases: int, canvas_size: int, eos_id: 
     mask = torch.zeros(total, dtype=torch.bool, device=response.device)
     mask[: n_valid * canvas_size] = True
     return flat, canvas_id, mask
-
-
-def _allow_mask(
-    prompt_valid: torch.Tensor,
-    canvas_valid: torch.Tensor,
-    *,
-    canvas_bidirectional: bool,
-) -> torch.Tensor:
-    """True means attend. Prompt is causal and cannot see the canvas.
-
-    Canvas queries see the real prompt. Training makes the valid canvas
-    bidirectional; causal mode keeps pads after the response hidden.
-    """
-    batch, prompt_len = prompt_valid.shape
-    canvas_len = canvas_valid.shape[1]
-    device = prompt_valid.device
-    query = torch.arange(prompt_len, device=device)[:, None]
-    key = torch.arange(prompt_len, device=device)[None, :]
-    prompt_prompt = (query >= key)[None, :, :] & prompt_valid[:, None, :]
-    prompt_canvas = torch.zeros(batch, prompt_len, canvas_len, dtype=torch.bool, device=device)
-    canvas_prompt = prompt_valid[:, None, :] & canvas_valid[:, :, None]
-    if canvas_bidirectional:
-        canvas_canvas = canvas_valid[:, None, :] & canvas_valid[:, :, None]
-    else:
-        canvas_query = torch.arange(canvas_len, device=device)[:, None]
-        canvas_key = torch.arange(canvas_len, device=device)[None, :]
-        canvas_canvas = (canvas_query >= canvas_key)[None, :, :] & canvas_valid[:, None, :]
-    top = torch.cat([prompt_prompt, prompt_canvas], dim=2)
-    bottom = torch.cat([canvas_prompt, canvas_canvas], dim=2)
-    return torch.cat([top, bottom], dim=1)[:, None, :, :]
 
 
 class SelfConditioner(nn.Module):
@@ -100,18 +87,19 @@ def _embed_distribution(token_embedding: nn.Module, logits: torch.Tensor, *, sca
 
 
 def _get_conditioner(model) -> SelfConditioner:
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
-    for holder in (model, base, getattr(base, "model", None)):
+    unwrapped = _unwrap_ddp(model)
+    base = _unwrap_model(unwrapped)
+    for holder in (unwrapped, base, getattr(base, "model", None)):
         if holder is not None and hasattr(holder, "self_conditioner"):
             cond = getattr(holder, "self_conditioner")
             if cond is not None:
                 return cond
-    text_config = getattr(model.config, "text_config", model.config)
-    hidden_size = int(getattr(text_config, "hidden_size", 0) or model.config.hidden_size)
+    text_config = getattr(base.config, "text_config", base.config)
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or base.config.hidden_size)
     intermediate_size = int(getattr(text_config, "intermediate_size", 0) or hidden_size * 4)
-    emb = _token_embedding(model).weight
+    emb = _token_embedding(unwrapped).weight
     conditioner = SelfConditioner(hidden_size, intermediate_size).to(device=emb.device, dtype=emb.dtype)
-    model.self_conditioner = conditioner
+    unwrapped.self_conditioner = conditioner
     return conditioner
 
 
@@ -121,7 +109,7 @@ def prepare_conversion_training(model):
 
 
 def _supports_logits_to_keep(model) -> bool:
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base = _unwrap_model(model)
     cached = getattr(base, "_diffusion_supports_logits_to_keep", None)
     if cached is not None:
         return bool(cached)
@@ -191,12 +179,58 @@ def _gemma_masks(
     return {"full_attention": full, "sliding_attention": _additive(allowed & band, dtype)}
 
 
+def step_self_cond_decision(step: int, *, seed: int = 42, prob: float = 0.5) -> bool:
+    """Deterministic cross-rank identical Bernoulli decision for 2-pass self-conditioning.
+
+    Matches NVIDIA NeMo ``DiffusionGemmaSFTRecipe``: every DP rank evaluates the exact
+    same step-seeded hash with zero collective communication overhead and zero deadlock risk.
+    """
+    p = float(prob)
+    if p <= 0.0:
+        return False
+    if p >= 1.0:
+        return True
+    digest = hashlib.blake2b(f"{int(seed)}:{int(step)}".encode("utf-8"), digest_size=8).digest()
+    u = int.from_bytes(digest, "little") / float(1 << 64)
+    return u < p
+
+
+def _resolve_pad_multiple(model, device: torch.device, pad_seq_len_divisible: int | None) -> int:
+    if pad_seq_len_divisible is not None:
+        return max(1, int(pad_seq_len_divisible))
+    return 128 if uses_flex_attention(model, device=device) else 1
+
+
+def _compute_encoder_ar_loss(
+    full_logits: torch.Tensor,
+    clean_tokens: torch.Tensor,
+    clean_valid: torch.Tensor,
+    *,
+    ce_chunk_size: int = 256,
+) -> tuple[torch.Tensor, int]:
+    """Official DiffusionGemma ``EncoderARLoss``: causal next-token CE on clean prefix.
+
+    Follows Google ``sft_model.EncoderARLoss`` and ``SequenceTargetShift``: requires BOTH
+    position ``i`` and target position ``i + 1`` to be valid so padded boundaries never leak.
+    """
+    clean_len = int(clean_tokens.shape[1])
+    if clean_len <= 1:
+        return full_logits.sum() * 0.0, 0
+    ar_mask = clean_valid[:, :-1] & clean_valid[:, 1:]
+    pred_logits = full_logits[:, : clean_len - 1]
+    ar_targets = clean_tokens[:, 1:clean_len]
+    ce_sum, n_valid = chunked_cross_entropy_sum(pred_logits, ar_targets, ar_mask, chunk_size=ce_chunk_size)
+    if n_valid == 0:
+        return ce_sum, 0
+    return ce_sum / float(n_valid), n_valid
+
+
 def _compute_self_conditioning_signal(
     model,
     tokens: torch.Tensor,
     canvas_start: int,
     canvas_len: int,
-    attn_masks,
+    mask_spec: SingleBlockMaskSpec | AllBlocksMaskSpec,
     position_ids: torch.Tensor,
     mm_batch,
     *,
@@ -204,34 +238,52 @@ def _compute_self_conditioning_signal(
     token_embedding: nn.Module,
     hidden_size: int,
     keep: int | None,
+    full_attn_masks=None,
+    self_cond_prob: float = 0.5,
+    use_self_cond: bool | None = None,
 ) -> torch.Tensor:
-    """Run Pass-1 without grad on ~50% of rows and return the embedded distribution signal."""
+    """Run Pass-1 without grad on ~50% of rows/steps and return the embedded distribution signal."""
     batch_size = tokens.shape[0]
     device = tokens.device
     model_dtype = token_embedding.weight.dtype
     zero_signal = torch.zeros((batch_size, canvas_len, hidden_size), device=device, dtype=model_dtype)
-    use_signal = torch.rand((batch_size, 1, 1), device=device) < 0.5
-    if not bool(use_signal.any()):
-        return zero_signal
 
+    sharded = _is_sharded_wrapper(model)
+    if use_self_cond is not None:
+        if not bool(use_self_cond):
+            return zero_signal
+        use_signal = torch.ones((batch_size, 1, 1), dtype=torch.bool, device=device)
+    elif sharded and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        # FSDP/DeepSpeed require every rank to enter or skip Pass-1 collectives in lockstep.
+        flag = torch.zeros((1,), dtype=torch.int64, device=device)
+        if dist.get_rank() == 0 and float(torch.rand((), device=device).item()) < float(self_cond_prob):
+            flag.fill_(1)
+        dist.broadcast(flag, src=0)
+        if int(flag.item()) == 0:
+            return zero_signal
+        use_signal = torch.ones((batch_size, 1, 1), dtype=torch.bool, device=device)
+    else:
+        use_signal = torch.rand((batch_size, 1, 1), device=device) < float(self_cond_prob)
+        if not bool(use_signal.any()):
+            return zero_signal
+
+    # Never unwrap FSDP/DeepSpeed wrappers during Pass-1, since parameters are sharded across ranks.
+    eval_model = model if sharded else _unwrap_ddp(model)
     active_idx = use_signal.view(-1).nonzero(as_tuple=False).flatten()
     if active_idx.numel() == batch_size:
-        sub_tokens, sub_zero, sub_masks, sub_pos = tokens, zero_signal, attn_masks, position_ids
+        sub_tokens, sub_zero, sub_pos = tokens, zero_signal, position_ids
+        sub_masks = full_attn_masks if full_attn_masks is not None else mask_spec.build_for_model(eval_model, model_dtype)
         sub_mm_kwargs = mm_batch.kwargs_for_rows(None, allow_grad=False)
     else:
         sub_tokens = tokens.index_select(0, active_idx)
         sub_zero = zero_signal.index_select(0, active_idx)
-        sub_masks = (
-            {k: v.index_select(0, active_idx) for k, v in attn_masks.items()}
-            if isinstance(attn_masks, dict)
-            else attn_masks.index_select(0, active_idx)
-        )
+        sub_masks = mask_spec.select_rows(active_idx).build_for_model(eval_model, model_dtype)
         sub_pos = adapter.select_batch_positions(position_ids, active_idx)
         sub_mm_kwargs = mm_batch.kwargs_for_rows(active_idx.tolist(), allow_grad=False)
 
     with torch.no_grad():
         first = _diffusion_forward(
-            model,
+            eval_model,
             sub_tokens,
             sub_zero,
             canvas_start,
@@ -241,7 +293,7 @@ def _compute_self_conditioning_signal(
             model_kwargs=sub_mm_kwargs,
         )
     first_logits = first.logits if keep is not None else first.logits[:, canvas_start : canvas_start + canvas_len]
-    embedded_first = _embed_distribution(token_embedding, first_logits, scale=adapter.embed_scale(model))
+    embedded_first = _embed_distribution(token_embedding, first_logits, scale=adapter.embed_scale(eval_model))
     if active_idx.numel() == batch_size:
         return embedded_first
     signal = zero_signal.clone()
@@ -261,6 +313,10 @@ def diffusion_batch_step(
     time_eps: float = 1e-4,
     diagnostics: bool = False,
     multimodal_inputs: list[dict | None] | None = None,
+    encoder_loss_weight: float = 0.0,
+    pad_seq_len_divisible: int | None = None,
+    ce_chunk_size: int = 256,
+    use_self_cond: bool | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Batched section-4 conversion step across ``B`` rows (Uniform noise + CanvasMean CE)."""
     if not prompts:
@@ -268,9 +324,10 @@ def diffusion_batch_step(
     corruption = UniformNoiseCorruption()
     objective = CanvasMeanObjective()
     device = _token_embedding(model).weight.device
-    text_config = getattr(model.config, "text_config", model.config)
-    vocab_size = int(getattr(text_config, "vocab_size", 0) or model.config.vocab_size)
-    hidden_size = int(getattr(text_config, "hidden_size", 0) or model.config.hidden_size)
+    base_config = _unwrap_model(model).config
+    text_config = getattr(base_config, "text_config", base_config)
+    vocab_size = int(getattr(text_config, "vocab_size", 0) or base_config.vocab_size)
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or base_config.hidden_size)
     window = getattr(text_config, "sliding_window", None)
     _get_conditioner(model)
     token_embedding = _token_embedding(model)
@@ -325,7 +382,10 @@ def diffusion_batch_step(
         current_corrupted.append(move[prefix_len : prefix_len + canvas_size])
         sample_times.append(t)
 
-    max_hist = max(h.numel() for h in history_seqs)
+    raw_max_hist = max(h.numel() for h in history_seqs)
+    pad_mult = _resolve_pad_multiple(model, device, pad_seq_len_divisible)
+    aligned_total = align_seq_len(raw_max_hist + canvas_size, pad_mult)
+    max_hist = aligned_total - canvas_size
     history_lengths = [h.numel() for h in history_seqs]
     decoder_tokens = torch.full((batch_size, max_hist + canvas_size), pad_id, dtype=torch.long, device=device)
     history_valid_batch = torch.zeros((batch_size, max_hist), dtype=torch.bool, device=device)
@@ -353,27 +413,31 @@ def diffusion_batch_step(
     )
     mm_batch = adapter.prepare_multimodal_batch(model, multimodal_inputs, device)
 
-    total = max_hist + canvas_size
-    allowed = torch.zeros((batch_size, 1, total, total), dtype=torch.bool, device=device)
-    hist_causal = _allow_mask(history_valid_batch, current_valid_batch[:, :0], canvas_bidirectional=False)
-    allowed[:, :, :max_hist, :max_hist] = hist_causal
-    full_canvas_allow = _allow_mask(history_valid_batch, current_valid_batch, canvas_bidirectional=True)
-    allowed[:, :, max_hist:, :] = full_canvas_allow[:, :, max_hist:, :]
-    attn_masks = _gemma_masks(allowed, model_dtype, valid=valid_batch, sliding_window=window, model=model)
+    mask_spec = SingleBlockMaskSpec(
+        history_valid=history_valid_batch,
+        canvas_valid=current_valid_batch,
+        sliding_window=window,
+        positions=position_ids,
+    )
+    attn_masks = mask_spec.build_for_model(model, model_dtype)
 
-    keep = canvas_size if _supports_logits_to_keep(model) else None
+    pass1_keep = canvas_size if _supports_logits_to_keep(model) else None
+    enc_w = float(encoder_loss_weight)
+    pass2_keep = None if enc_w > 0.0 else pass1_keep
     signal = _compute_self_conditioning_signal(
         model,
         decoder_tokens,
         max_hist,
         canvas_size,
-        attn_masks,
+        mask_spec,
         position_ids,
         mm_batch,
         adapter=adapter,
         token_embedding=token_embedding,
         hidden_size=hidden_size,
-        keep=keep,
+        keep=pass1_keep,
+        full_attn_masks=attn_masks,
+        use_self_cond=use_self_cond,
     )
 
     dec_mm_kwargs = mm_batch.kwargs_for_rows(None, allow_grad=True)
@@ -384,19 +448,21 @@ def diffusion_batch_step(
         max_hist,
         attn_masks,
         position_ids,
-        logits_to_keep=keep,
+        logits_to_keep=pass2_keep,
         model_kwargs=dec_mm_kwargs,
     )
-    current_logits = decoder.logits if keep is not None else decoder.logits[:, max_hist : max_hist + canvas_size]
+    current_logits = decoder.logits if pass2_keep is not None else decoder.logits[:, max_hist : max_hist + canvas_size]
 
     row_losses: list[torch.Tensor] = []
+    valid_tokens_total = 0
     for b in range(batch_size):
         c_valid = current_valid_batch[b]
         if not bool(c_valid.any()):
             raise RuntimeError("Diffusion decoder selected no canvas tokens.")
         if not torch.isfinite(current_logits[b][c_valid]).all():
             raise RuntimeError("Decoder logits are non-finite on the selected canvas.")
-        row_losses.append(objective.compute(current_logits[b], target_batch[b], c_valid))
+        valid_tokens_total += int(c_valid.sum().item())
+        row_losses.append(objective.compute(current_logits[b], target_batch[b], c_valid, chunk_size=ce_chunk_size))
         if diagnostics:
             meta = diagnostic_rows[b]
             ce = F.cross_entropy(current_logits[b].detach().float(), target_batch[b], reduction="none")
@@ -407,56 +473,26 @@ def diffusion_batch_step(
             meta["tail_ce_sum"] = float(ce[tail].sum())
             meta["tail_count"] = int(tail.sum())
 
-    mean_loss = torch.stack(row_losses).mean()
-    parts: dict = {"decoder_loss": float(mean_loss.detach())}
+    dec_loss = torch.stack(row_losses).mean()
+    total_loss = dec_loss
+    parts: dict = {
+        "decoder_loss": float(dec_loss.detach()),
+        "trained_blocks": batch_size,
+        "trained_tokens": valid_tokens_total,
+    }
+    if enc_w > 0.0:
+        enc_loss, enc_tokens = _compute_encoder_ar_loss(
+            decoder.logits,
+            decoder_tokens[:, :max_hist],
+            history_valid_batch,
+            ce_chunk_size=ce_chunk_size,
+        )
+        total_loss = dec_loss + enc_w * enc_loss
+        parts["encoder_loss"] = float(enc_loss.detach())
+        parts["encoder_tokens"] = enc_tokens
     if diagnostics:
         parts["rows"] = diagnostic_rows
-    return mean_loss, parts
-
-
-def _build_all_blocks_mask(
-    clean_valid: torch.Tensor,
-    noisy_valid: torch.Tensor,
-    prompt_lengths: list[int],
-    start_blocks: list[int],
-    num_sel_blocks: list[int],
-    canvas_size: int,
-) -> torch.Tensor:
-    """Build exact staircase block-diffusion attention mask ``[B, 1, C_len + N_len, C_len + N_len]``.
-
-    - Clean prefix tokens attend causally within valid clean positions and NEVER see noisy blocks.
-    - Noisy block ``m`` (corresponding to response block ``blk = start_blocks[b] + m``) attends
-      bidirectionally within its own ``canvas_size`` tokens and sees ONLY clean tokens in
-      ``[0, prompt_lengths[b] + blk * canvas_size)``.
-    """
-    batch, max_clean = clean_valid.shape
-    max_noisy = noisy_valid.shape[1]
-    device = clean_valid.device
-    total = max_clean + max_noisy
-    allowed = torch.zeros((batch, 1, total, total), dtype=torch.bool, device=device)
-
-    if max_clean > 0:
-        cq = torch.arange(max_clean, device=device)[:, None]
-        ck = torch.arange(max_clean, device=device)[None, :]
-        allowed[:, 0, :max_clean, :max_clean] = (cq >= ck)[None, :, :] & clean_valid[:, None, :]
-
-    clean_pos = torch.arange(max_clean, device=device)
-    for b in range(batch):
-        p_len = int(prompt_lengths[b])
-        s_blk = int(start_blocks[b])
-        n_blk = int(num_sel_blocks[b])
-        c_val = clean_valid[b]
-        for m in range(n_blk):
-            q_start = max_clean + m * canvas_size
-            q_end = q_start + canvas_size
-            q_valid = noisy_valid[b, m * canvas_size : (m + 1) * canvas_size]
-            prefix_limit = p_len + (s_blk + m) * canvas_size
-            if max_clean > 0 and prefix_limit > 0:
-                k_clean_ok = c_val & (clean_pos < prefix_limit)
-                allowed[b, 0, q_start:q_end, :max_clean] = q_valid[:, None] & k_clean_ok[None, :]
-            allowed[b, 0, q_start:q_end, q_start:q_end] = q_valid[:, None] & q_valid[None, :]
-
-    return allowed
+    return total_loss, parts
 
 
 def diffusion_all_blocks_step(
@@ -472,6 +508,10 @@ def diffusion_all_blocks_step(
     diagnostics: bool = False,
     max_train_blocks: int = 6,
     multimodal_inputs: list[dict | None] | None = None,
+    encoder_loss_weight: float = 0.0,
+    pad_seq_len_divisible: int | None = None,
+    ce_chunk_size: int = 256,
+    use_self_cond: bool | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Multi-block parallel section-4 conversion step (Uniform noise + CanvasMean CE).
 
@@ -483,9 +523,10 @@ def diffusion_all_blocks_step(
     corruption = UniformNoiseCorruption()
     objective = CanvasMeanObjective()
     device = _token_embedding(model).weight.device
-    text_config = getattr(model.config, "text_config", model.config)
-    vocab_size = int(getattr(text_config, "vocab_size", 0) or model.config.vocab_size)
-    hidden_size = int(getattr(text_config, "hidden_size", 0) or model.config.hidden_size)
+    base_config = _unwrap_model(model).config
+    text_config = getattr(base_config, "text_config", base_config)
+    vocab_size = int(getattr(text_config, "vocab_size", 0) or base_config.vocab_size)
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or base_config.hidden_size)
     window = getattr(text_config, "sliding_window", None)
     adapter = get_diffusion_adapter(model)
     token_embedding = _token_embedding(model)
@@ -562,9 +603,11 @@ def diffusion_all_blocks_step(
         block_times_per_row.append(row_times)
         block_body_lens_per_row.append(row_bodies)
 
-    max_clean = max(seq.numel() for seq in clean_prefix_seqs)
+    raw_max_clean = max(seq.numel() for seq in clean_prefix_seqs)
     max_noisy = max(seq.numel() for seq in noisy_seqs)
-    total = max_clean + max_noisy
+    pad_mult = _resolve_pad_multiple(model, device, pad_seq_len_divisible)
+    total = align_seq_len(raw_max_clean + max_noisy, pad_mult)
+    max_clean = total - max_noisy
 
     tokens = torch.full((batch_size, total), pad_id, dtype=torch.long, device=device)
     clean_valid_batch = torch.zeros((batch_size, max_clean), dtype=torch.bool, device=device)
@@ -595,30 +638,35 @@ def diffusion_all_blocks_step(
     )
     mm_batch = adapter.prepare_multimodal_batch(model, multimodal_inputs, device)
 
-    allowed = _build_all_blocks_mask(
-        clean_valid_batch,
-        noisy_valid_batch,
-        prompt_lengths,
-        start_blocks,
-        num_sel_blocks,
-        canvas_size,
+    mask_spec = AllBlocksMaskSpec(
+        clean_valid=clean_valid_batch,
+        noisy_valid=noisy_valid_batch,
+        prompt_lengths=torch.tensor(prompt_lengths, dtype=torch.long, device=device),
+        start_blocks=torch.tensor(start_blocks, dtype=torch.long, device=device),
+        num_sel_blocks=torch.tensor(num_sel_blocks, dtype=torch.long, device=device),
+        canvas_size=canvas_size,
+        sliding_window=window,
+        positions=position_ids,
     )
-    valid_batch = torch.cat([clean_valid_batch, noisy_valid_batch], dim=1)
-    attn_masks = _gemma_masks(allowed, model_dtype, valid=valid_batch, sliding_window=window, model=model)
+    attn_masks = mask_spec.build_for_model(model, model_dtype)
 
-    keep = max_noisy if _supports_logits_to_keep(model) else None
+    pass1_keep = max_noisy if _supports_logits_to_keep(model) else None
+    enc_w = float(encoder_loss_weight)
+    pass2_keep = None if enc_w > 0.0 else pass1_keep
     signal = _compute_self_conditioning_signal(
         model,
         tokens,
         max_clean,
         max_noisy,
-        attn_masks,
+        mask_spec,
         position_ids,
         mm_batch,
         adapter=adapter,
         token_embedding=token_embedding,
         hidden_size=hidden_size,
-        keep=keep,
+        keep=pass1_keep,
+        full_attn_masks=attn_masks,
+        use_self_cond=use_self_cond,
     )
 
     dec_mm_kwargs = mm_batch.kwargs_for_rows(None, allow_grad=True)
@@ -629,13 +677,14 @@ def diffusion_all_blocks_step(
         max_clean,
         attn_masks,
         position_ids,
-        logits_to_keep=keep,
+        logits_to_keep=pass2_keep,
         model_kwargs=dec_mm_kwargs,
     )
-    noisy_logits = decoder.logits if keep is not None else decoder.logits[:, max_clean:]
+    noisy_logits = decoder.logits if pass2_keep is not None else decoder.logits[:, max_clean:]
 
     block_ce_losses: list[torch.Tensor] = []
     total_blocks = 0
+    total_valid_tokens = 0
 
     for b in range(batch_size):
         n_sel = num_sel_blocks[b]
@@ -662,9 +711,10 @@ def diffusion_all_blocks_step(
             if not torch.isfinite(b_logits[b_valid]).all():
                 raise RuntimeError("Decoder logits are non-finite on the selected canvas.")
 
-            ce_loss = objective.compute(b_logits, b_targets, b_valid)
+            ce_loss = objective.compute(b_logits, b_targets, b_valid, chunk_size=ce_chunk_size)
             block_ce_losses.append(ce_loss)
             total_blocks += 1
+            total_valid_tokens += int(b_valid.sum().item())
 
             if diagnostics:
                 ce_vec = F.cross_entropy(b_logits.detach().float(), b_targets, reduction="none")
@@ -692,14 +742,25 @@ def diffusion_all_blocks_step(
             )
 
     mean_ce = torch.stack(block_ce_losses).mean()
+    total_loss = mean_ce
     parts: dict = {
         "decoder_loss": float(mean_ce.detach()),
         "trained_blocks": total_blocks,
-        "trained_tokens": total_blocks * canvas_size,
+        "trained_tokens": total_valid_tokens,
     }
+    if enc_w > 0.0:
+        enc_loss, enc_tokens = _compute_encoder_ar_loss(
+            decoder.logits,
+            tokens[:, :max_clean],
+            clean_valid_batch,
+            ce_chunk_size=ce_chunk_size,
+        )
+        total_loss = mean_ce + enc_w * enc_loss
+        parts["encoder_loss"] = float(enc_loss.detach())
+        parts["encoder_tokens"] = enc_tokens
     if diagnostics:
         parts["rows"] = diagnostic_rows
-    return mean_ce, parts
+    return total_loss, parts
 
 
 def diffusion_step(
@@ -740,7 +801,8 @@ def denoise_step_logits(
     canvas = canvas.view(1, -1)
     if prompt.shape[1] == 0:
         raise ValueError("Diffusion prompt is empty.")
-    text_config = getattr(model.config, "text_config", model.config)
+    base_config = _unwrap_model(model).config
+    text_config = getattr(base_config, "text_config", base_config)
     window = getattr(text_config, "sliding_window", None)
     prompt_valid = prompt != pad_id
     canvas_valid = torch.ones_like(canvas, dtype=torch.bool)
@@ -891,8 +953,9 @@ def denoise_logits(
     multimodal_input: dict | None = None,
 ) -> torch.Tensor:
     """Two-pass convenience wrapper when no prior ``sc_embeddings`` are carried."""
-    text_config = getattr(model.config, "text_config", model.config)
-    hidden_size = int(getattr(text_config, "hidden_size", 0) or model.config.hidden_size)
+    base_config = _unwrap_model(model).config
+    text_config = getattr(base_config, "text_config", base_config)
+    hidden_size = int(getattr(text_config, "hidden_size", 0) or base_config.hidden_size)
     canvas_len = canvas.numel()
     zero_sc = torch.zeros(1, canvas_len, hidden_size, device=prompt.device, dtype=_token_embedding(model).weight.dtype)
     if multimodal_input is not None and supports_history_kv_cache(model):

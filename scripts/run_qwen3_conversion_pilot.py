@@ -6,25 +6,28 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shutil
 import sys
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file
+from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from llamafactory.train.diffusion.adapter import get_diffusion_adapter, load_diffusion_backbone
+from llamafactory.train.diffusion.adapter import _unwrap_ddp, get_diffusion_adapter, load_diffusion_backbone
 from llamafactory.train.diffusion.loss import (
     DiffusionHistoryCache,
     _get_conditioner,
@@ -32,6 +35,7 @@ from llamafactory.train.diffusion.loss import (
     diffusion_all_blocks_step,
     diffusion_batch_step,
     prepare_conversion_training,
+    step_self_cond_decision,
     supports_history_kv_cache,
 )
 from llamafactory.train.diffusion.sampler import sample_canvas, sample_response
@@ -867,9 +871,18 @@ def arguments():
     )
     parser.add_argument("--training-mode", choices=["single-block", "all-blocks"], default="single-block")
     parser.add_argument("--max-train-blocks", type=int, default=6, help="Max contiguous blocks per row in all-blocks mode")
+    parser.add_argument("--encoder-loss-weight", type=float, default=0.0, help="Optional weight for official DiffusionGemma EncoderARLoss (e.g. 1.0)")
+    parser.add_argument("--pad-seq-len-divisible", type=int, default=0, help="Pad sequence length to a multiple of this value (0 = auto: 128 for FlexAttention, 1 otherwise)")
+    parser.add_argument("--ce-chunk-size", type=int, default=256, help="Token chunk size for chunked cross-entropy to cap FP32 softmax peak memory")
     parser.add_argument("--data-offset", type=int, default=0, help="Row schedule offset to skip previously trained rows")
     parser.add_argument("--init-self-conditioner", type=Path, default=None, help="Preload unwrapped SelfConditioner weights before LoRA")
     parser.add_argument("--cudnn-sdp", action="store_true", help="Prefer CUDNN SDPA over slower mem-efficient SDPA (Blackwell)")
+    parser.add_argument(
+        "--attn-implementation",
+        choices=["auto", "sdpa", "flex_attention", "eager"],
+        default="auto",
+        help="Attention backend (use flex_attention on CUDA to avoid O(L^2) dense 4D masks)",
+    )
     parser.add_argument("--vision-data", type=Path, default=None, help="Optional multimodal JSONL directory (train.jsonl/valid.jsonl) to mix with text data")
     parser.add_argument("--vision-ratio", type=float, default=0.25, help="Fraction of training rows sampled from --vision-data when provided")
     parser.add_argument("--unfreeze-vision", action="store_true", help="Train vision encoder instead of keeping it frozen")
@@ -884,31 +897,63 @@ def arguments():
     return parser.parse_args()
 
 
+def _init_distributed(is_tiny: bool) -> tuple[int, int, int, torch.device]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    use_cuda = (not is_tiny) and torch.cuda.is_available()
+    if world_size > 1:
+        backend = "nccl" if use_cuda else "gloo"
+        if use_cuda:
+            torch.cuda.set_device(local_rank)
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+        device = torch.device(f"cuda:{local_rank}" if use_cuda else "cpu")
+        return rank, world_size, local_rank, device
+    device = torch.device("cuda:0" if use_cuda else "cpu")
+    return 0, 1, 0, device
+
+
 def main():
     args = arguments()
     is_tiny = bool(args.tiny or args.tiny_vl)
+    rank, world_size, local_rank, device = _init_distributed(is_tiny)
+    is_main = rank == 0
     freeze_vision = not bool(args.unfreeze_vision)
+    try:
+        _run_main(args, is_tiny=is_tiny, rank=rank, world_size=world_size, local_rank=local_rank, device=device, is_main=is_main, freeze_vision=freeze_vision)
+    finally:
+        if world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_main(args, *, is_tiny: bool, rank: int, world_size: int, local_rank: int, device: torch.device, is_main: bool, freeze_vision: bool):
     if args.cudnn_sdp and torch.cuda.is_available():
         torch.backends.cuda.enable_cudnn_sdp(True)
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
         torch.backends.cuda.enable_math_sdp(True)
-    fresh_destination(args.out)
-    hardware = preflight(is_tiny, args.out)
-    print("PREFLIGHT", hardware, flush=True)
+    if is_main:
+        fresh_destination(args.out)
+        hardware = preflight(is_tiny, args.out)
+        print("PREFLIGHT", dict(hardware, world_size=world_size), flush=True)
+    if world_size > 1:
+        dist.barrier()
 
     random.seed(42)
     torch.manual_seed(42)
     processor = None
     if args.tiny_vl:
         model, tokenizer, splits = tiny_vl_setup()
+        model = model.to(device)
         adapter = get_diffusion_adapter(model)
     elif args.tiny:
         model, tokenizer, splits = tiny_setup()
+        model = model.to(device)
         adapter = get_diffusion_adapter(model)
     else:
         model, tokenizer, processor, adapter = load_diffusion_backbone(
-            args.model, dtype=torch.bfloat16, device="cuda", processor_name=args.processor_model
+            args.model, dtype=torch.bfloat16, device=device, processor_name=args.processor_model
         )
         splits = load_qwen3_splits(
             args.data,
@@ -924,17 +969,30 @@ def main():
                 splits["vision_train"] = v_splits["train"]
             if "valid" in v_splits:
                 splits["vision_valid"] = v_splits["valid"]
-            print("VISION_DATA_LOADED", {k: len(v) for k, v in v_splits.items()}, flush=True)
+            if is_main:
+                print("VISION_DATA_LOADED", {k: len(v) for k, v in v_splits.items()}, flush=True)
+
+    if args.attn_implementation != "auto":
+        attn_impl = args.attn_implementation
+        if attn_impl == "flex_attention" and device.type != "cuda":
+            if is_main:
+                print("ATTN_FALLBACK", {"requested": "flex_attention", "resolved": "sdpa", "reason": "no_cuda"}, flush=True)
+            attn_impl = "sdpa"
+        if hasattr(model, "set_attn_implementation"):
+            model.set_attn_implementation(attn_impl)
+            if is_main:
+                print("ATTN_IMPLEMENTATION", attn_impl, flush=True)
 
     pad_id, eos_id, stop_tokens = adapter.resolve_special_ids(tokenizer)
     prepare_conversion_training(model)
     if freeze_vision:
         frozen_vis = adapter.freeze_vision(model)
-        if frozen_vis > 0:
+        if frozen_vis > 0 and is_main:
             print("VISION_ENCODER_FROZEN", {"frozen_params": frozen_vis}, flush=True)
     if args.init_self_conditioner and not args.resume:
         _get_conditioner(model).load_state_dict(load_file(str(args.init_self_conditioner)), strict=True)
-        print("INIT_SELF_CONDITIONER_LOADED", str(args.init_self_conditioner), flush=True)
+        if is_main:
+            print("INIT_SELF_CONDITIONER_LOADED", str(args.init_self_conditioner), flush=True)
     model = apply_lora_if_requested(model, args.lora_rank, freeze_vision=freeze_vision)
     if hasattr(model, "enable_input_require_grads") and args.lora_rank > 0:
         model.enable_input_require_grads()
@@ -949,7 +1007,7 @@ def main():
     if opt_mode == "fp32-master":
         from llamafactory.train.diffusion.precision import MasterAdamW, require_master_memory
 
-        if not is_tiny:
+        if not is_tiny and is_main:
             print("MASTER_MEMORY", require_master_memory(model), flush=True)
         optimizer = MasterAdamW(trainable_params, lr=args.lr, betas=(0.95, 0.99), weight_decay=1e-4)
     elif opt_mode == "gpu-fp32-master":
@@ -973,6 +1031,7 @@ def main():
         use_kv_cache=not bool(args.no_kv_cache),
         adapter=adapter.name,
         resolved_optimizer=opt_mode,
+        world_size=world_size,
         trainable_params=sum(p.numel() for p in trainable_params),
         code_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
@@ -1008,42 +1067,62 @@ def main():
                 optimizer.load_state_dict(restored["optimizer"])
             else:
                 resume_warmup_steps = min(20, max(1, args.max_steps - step))
-                print("RESUME_FRESH_OPTIMIZER", {"step": step, "resume_warmup_steps": resume_warmup_steps}, flush=True)
+                if is_main:
+                    print("RESUME_FRESH_OPTIMIZER", {"step": step, "resume_warmup_steps": resume_warmup_steps}, flush=True)
             torch.set_rng_state(restored["cpu_rng"])
-            if restored["cuda_rng"] is not None:
+            if restored["cuda_rng"] is not None and torch.cuda.is_available():
                 torch.cuda.set_rng_state_all(restored["cuda_rng"])
             random.setstate(restored["python_rng"])
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    write_json(args.out / "settings.json", settings)
-    plan = fixed_plan(splits, settings["canvas"])
-    write_json(args.out / "eval_plan.json", plan)
-    summary = {"status": "running", "global_step": step, "max_steps": args.max_steps}
-    write_json(args.out / "summary.json", summary)
+    if world_size > 1 and not args.eval_only:
+        ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if device.type == "cuda" else {}
+        has_mixed_unfrozen_vision = (
+            (not freeze_vision)
+            and (splits.get("vision_train") is not None)
+            and (0.0 < float(args.vision_ratio) < 1.0)
+        )
+        if has_mixed_unfrozen_vision:
+            ddp_kwargs["find_unused_parameters"] = True
+        model = DDP(model, **ddp_kwargs)
 
-    print("QWEN3_PILOT_CONFIG", {k: settings[k] for k in ("model", "lora_rank", "resolved_optimizer", "trainable_params", "pad_id", "eos_id")}, flush=True)
+    plan = fixed_plan(splits, settings["canvas"])
+    summary = {"status": "running", "global_step": step, "max_steps": args.max_steps}
+    if is_main:
+        args.out.mkdir(parents=True, exist_ok=True)
+        write_json(args.out / "settings.json", settings)
+        write_json(args.out / "eval_plan.json", plan)
+        write_json(args.out / "summary.json", summary)
+        print(
+            "QWEN3_PILOT_CONFIG",
+            {k: settings[k] for k in ("model", "lora_rank", "resolved_optimizer", "world_size", "trainable_params", "pad_id", "eos_id")},
+            flush=True,
+        )
 
     if args.eval_only:
-        with preserve_rng():
-            evaluate(model, tokenizer, splits, plan, settings, args.out, step, True, pad_id=pad_id, eos_id=eos_id, stop_tokens=stop_tokens)
-        summary.update(status="eval_only_complete", global_step=step)
-        write_json(args.out / "summary.json", summary)
-        print("QWEN3_PILOT_EVAL_DONE", args.out, flush=True)
+        if is_main:
+            with preserve_rng():
+                evaluate(_unwrap_ddp(model), tokenizer, splits, plan, settings, args.out, step, True, pad_id=pad_id, eos_id=eos_id, stop_tokens=stop_tokens)
+            summary.update(status="eval_only_complete", global_step=step)
+            write_json(args.out / "summary.json", summary)
+            print("QWEN3_PILOT_EVAL_DONE", args.out, flush=True)
         return
 
     if not args.resume:
-        with preserve_rng():
-            evaluate(model, tokenizer, splits, plan, settings, args.out, 0, True, pad_id=pad_id, eos_id=eos_id, stop_tokens=stop_tokens)
+        if is_main:
+            with preserve_rng():
+                evaluate(_unwrap_ddp(model), tokenizer, splits, plan, settings, args.out, 0, True, pad_id=pad_id, eos_id=eos_id, stop_tokens=stop_tokens)
+        if world_size > 1:
+            dist.barrier()
 
     vision_train = splits.get("vision_train")
     vision_ratio = min(max(float(args.vision_ratio), 0.0), 1.0) if (vision_train and len(vision_train) > 0) else 0.0
-    device = next(model.parameters()).device
     block_counts = Counter()
     resume_start = step
     text_skip = 0
     vis_skip = 0
     max_seq_cap = int(args.max_train_seq_tokens)
-    with (args.out / "train.jsonl").open("a", encoding="utf-8") as log:
+    log_ctx = (args.out / "train.jsonl").open("a", encoding="utf-8") if is_main else nullcontext(None)
+    with log_ctx as log:
         while step < args.max_steps:
             started = time.perf_counter()
             step += 1
@@ -1065,8 +1144,8 @@ def main():
                 group["lr"] = lr
             records, loss_sum = [], 0.0
             trained_blocks_sum, trained_tokens_sum = 0, 0
-            effective_batch = max(1, args.grad_accum * args.micro_batch)
-            step_items = []
+            effective_batch = max(1, args.grad_accum * args.micro_batch * world_size)
+            all_meta = []
             canvas = settings["canvas"]
             n_vision_rows = int(round(effective_batch * vision_ratio)) if vision_ratio > 0.0 else 0
             if vision_ratio > 0.0 and n_vision_rows == 0:
@@ -1091,6 +1170,7 @@ def main():
                         n_sel = min(n_active, max(1, args.max_train_blocks))
                         est_len = int(p_len_raw + (n_active - 1) * canvas + n_sel * canvas)
                     else:
+                        n_sel = 1
                         est_len = int(p_len_raw + min(t_len_raw, canvas * 18) // 2 + canvas)
                     if max_seq_cap > 0 and est_len > max_seq_cap:
                         if use_vision_row:
@@ -1099,9 +1179,20 @@ def main():
                             text_skip += 1
                         continue
                     break
+                all_meta.append((micro, row_id, row_obj, est_len, n_sel))
+
+            global_trained_blocks = max(1, sum(m[4] for m in all_meta))
+            if world_size > 1:
+                # Sort globally by length before round-robin sharding so all ranks receive balanced workloads.
+                all_meta.sort(key=lambda m: (m[3], m[0]))
+            step_items = []
+            for rank_slot, (micro, row_id, row_obj, est_len, n_sel) in enumerate(all_meta):
+                if rank_slot % world_size != rank:
+                    continue
                 prompt, target = tensor_row(row_obj, device)
                 mm_in = row_obj.get("multimodal")
-                step_items.append((micro, row_id, prompt, target, est_len, mm_in))
+                step_items.append((micro, row_id, prompt, target, est_len, mm_in, n_sel))
+
             if args.micro_batch > 1:
                 step_items.sort(key=lambda item: item[4])
             chunks: list[list[tuple]] = []
@@ -1117,94 +1208,132 @@ def main():
             if current:
                 chunks.append(current)
 
-            for chunk in chunks:
+            pad_mult = int(args.pad_seq_len_divisible) if int(args.pad_seq_len_divisible) > 0 else None
+            step_use_sc = step_self_cond_decision(step, seed=42, prob=0.5) if world_size > 1 else None
+            encoder_loss_sum = 0.0
+
+            for chunk_idx, chunk in enumerate(chunks):
+                is_last_chunk = (chunk_idx + 1) == len(chunks)
+                sync_ctx = model.no_sync() if (world_size > 1 and not is_last_chunk and hasattr(model, "no_sync")) else nullcontext()
                 torch.manual_seed(420000 + chunk[0][0])
                 chunk_mm = [c[5] for c in chunk]
                 mm_arg = chunk_mm if any(x is not None for x in chunk_mm) else None
-                if args.training_mode == "all-blocks":
-                    loss, parts = diffusion_all_blocks_step(
-                        model,
-                        [c[2] for c in chunk],
-                        [c[3] for c in chunk],
-                        canvas_size=canvas,
-                        num_canvases=18,
-                        pad_id=pad_id,
-                        eos_id=eos_id,
-                        diagnostics=True,
-                        max_train_blocks=args.max_train_blocks,
-                        multimodal_inputs=mm_arg,
-                    )
-                    trained_blocks_sum += int(parts.get("trained_blocks", 0))
-                    trained_tokens_sum += int(parts.get("trained_tokens", 0))
-                else:
-                    loss, parts = diffusion_batch_step(
-                        model,
-                        [c[2] for c in chunk],
-                        [c[3] for c in chunk],
-                        canvas_size=canvas,
-                        num_canvases=18,
-                        pad_id=pad_id,
-                        eos_id=eos_id,
-                        diagnostics=True,
-                        multimodal_inputs=mm_arg,
-                    )
-                    trained_blocks_sum += len(chunk)
-                    trained_tokens_sum += len(chunk) * canvas
-                weight = len(chunk) / effective_batch
-                (loss * weight).backward()
-                loss_sum += float(loss.detach()) * weight
+                with sync_ctx:
+                    if args.training_mode == "all-blocks":
+                        loss, parts = diffusion_all_blocks_step(
+                            model,
+                            [c[2] for c in chunk],
+                            [c[3] for c in chunk],
+                            canvas_size=canvas,
+                            num_canvases=18,
+                            pad_id=pad_id,
+                            eos_id=eos_id,
+                            diagnostics=True,
+                            max_train_blocks=args.max_train_blocks,
+                            multimodal_inputs=mm_arg,
+                            encoder_loss_weight=args.encoder_loss_weight,
+                            pad_seq_len_divisible=pad_mult,
+                            ce_chunk_size=args.ce_chunk_size,
+                            use_self_cond=step_use_sc,
+                        )
+                    else:
+                        loss, parts = diffusion_batch_step(
+                            model,
+                            [c[2] for c in chunk],
+                            [c[3] for c in chunk],
+                            canvas_size=canvas,
+                            num_canvases=18,
+                            pad_id=pad_id,
+                            eos_id=eos_id,
+                            diagnostics=True,
+                            multimodal_inputs=mm_arg,
+                            encoder_loss_weight=args.encoder_loss_weight,
+                            pad_seq_len_divisible=pad_mult,
+                            ce_chunk_size=args.ce_chunk_size,
+                            use_self_cond=step_use_sc,
+                        )
+                    chunk_blocks = int(parts.get("trained_blocks", len(chunk)))
+                    trained_blocks_sum += chunk_blocks
+                    trained_tokens_sum += int(parts.get("trained_tokens", chunk_blocks * canvas))
+                    # Exact global block-normalized gradient under DDP (DDP divides averaged grads by world_size).
+                    grad_weight = (chunk_blocks * world_size) / global_trained_blocks
+                    log_weight = chunk_blocks / global_trained_blocks
+                    (loss * grad_weight).backward()
+                loss_sum += float(loss.detach()) * log_weight
+                if "encoder_loss" in parts:
+                    encoder_loss_sum += float(parts["encoder_loss"]) * log_weight
                 for item, diag in zip(chunk, parts["rows"]):
                     records.append(dict(row=item[1], **diag))
+
+            if world_size > 1:
+                stats = torch.tensor(
+                    [loss_sum, float(trained_blocks_sum), float(trained_tokens_sum), encoder_loss_sum],
+                    device=device,
+                )
+                dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+                loss_sum = float(stats[0].item())
+                trained_blocks_sum = int(stats[1].item())
+                trained_tokens_sum = int(stats[2].item())
+                encoder_loss_sum = float(stats[3].item())
+
             norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
             optimizer.step()
             block_counts.update(str(r["selected_block"]) for r in records)
-            record = {
-                "step": step,
-                "loss": loss_sum,
-                "trained_blocks": trained_blocks_sum,
-                "trained_tokens": trained_tokens_sum,
-                "grad": float(norm),
-                "lr": lr,
-                "seconds": time.perf_counter() - started,
-                "rows": records,
-            }
-            log.write(json.dumps(record) + "\n")
-            log.flush()
-            if step == 1 or step == resume_start + 1 or step % 10 == 0:
-                print("TRAIN", json.dumps(record), flush=True)
+            if is_main:
+                record = {
+                    "step": step,
+                    "loss": loss_sum,
+                    "trained_blocks": trained_blocks_sum,
+                    "trained_tokens": trained_tokens_sum,
+                    "grad": float(norm),
+                    "lr": lr,
+                    "seconds": time.perf_counter() - started,
+                    "rows": records,
+                }
+                if args.encoder_loss_weight > 0.0:
+                    record["encoder_loss"] = encoder_loss_sum
+                log.write(json.dumps(record) + "\n")
+                log.flush()
+                if step == 1 or step == resume_start + 1 or step % 10 == 0:
+                    print("TRAIN", json.dumps(record), flush=True)
             if step % args.eval_every == 0 or step == args.max_steps:
                 optimizer.zero_grad(set_to_none=True)
-                save_checkpoint(
-                    model,
-                    tokenizer,
-                    optimizer,
-                    args.out,
-                    {"global_step": step, "settings": settings, "sampled_block_counts": dict(block_counts)},
-                    keep=args.keep_checkpoints,
-                    save_optimizer=not bool(args.no_save_optimizer),
-                    hf_repo=args.hf_repo,
-                    processor=processor,
-                )
-                with preserve_rng():
-                    evaluate(
-                        model,
+                if is_main:
+                    raw_model = _unwrap_ddp(model)
+                    save_checkpoint(
+                        raw_model,
                         tokenizer,
-                        splits,
-                        plan,
-                        settings,
+                        optimizer,
                         args.out,
-                        step,
-                        step % args.generation_every == 0 or step == args.max_steps,
-                        pad_id=pad_id,
-                        eos_id=eos_id,
-                        stop_tokens=stop_tokens,
+                        {"global_step": step, "settings": settings, "sampled_block_counts": dict(block_counts)},
+                        keep=args.keep_checkpoints,
+                        save_optimizer=not bool(args.no_save_optimizer),
+                        hf_repo=args.hf_repo,
+                        processor=processor,
                     )
-                summary.update(global_step=step, sampled_block_counts=dict(block_counts))
-                write_json(args.out / "summary.json", summary)
+                    with preserve_rng():
+                        evaluate(
+                            raw_model,
+                            tokenizer,
+                            splits,
+                            plan,
+                            settings,
+                            args.out,
+                            step,
+                            step % args.generation_every == 0 or step == args.max_steps,
+                            pad_id=pad_id,
+                            eos_id=eos_id,
+                            stop_tokens=stop_tokens,
+                        )
+                    summary.update(global_step=step, sampled_block_counts=dict(block_counts))
+                    write_json(args.out / "summary.json", summary)
+                if world_size > 1:
+                    dist.barrier()
 
-    summary.update(status="budget_complete_no_full_training", global_step=step)
-    write_json(args.out / "summary.json", summary)
-    print("QWEN3_PILOT_DONE", args.out, flush=True)
+    if is_main:
+        summary.update(status="budget_complete_no_full_training", global_step=step)
+        write_json(args.out / "summary.json", summary)
+        print("QWEN3_PILOT_DONE", args.out, flush=True)
 
 
 if __name__ == "__main__":

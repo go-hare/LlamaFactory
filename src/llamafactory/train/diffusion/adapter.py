@@ -29,8 +29,42 @@ class _EmptyMultimodalBatch:
         return {}
 
 
+def _is_sharded_wrapper(model) -> bool:
+    """Return True when ``model`` is wrapped by FSDP or DeepSpeed (sharded parameters)."""
+    cur = model
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__
+        mod_name = type(cur).__module__ or ""
+        if (
+            "FullyShardedDataParallel" in cls_name
+            or "FSDP" in cls_name
+            or "DeepSpeedEngine" in cls_name
+            or mod_name.startswith("torch.distributed.fsdp")
+            or mod_name.startswith("deepspeed.")
+        ):
+            return True
+        nxt = getattr(cur, "module", None)
+        cur = nxt if isinstance(nxt, nn.Module) else None
+    return False
+
+
+def _unwrap_ddp(model):
+    """Unwrap DistributedDataParallel / FSDP wrappers without stripping PEFT adapters."""
+    while hasattr(model, "module") and isinstance(getattr(model, "module"), nn.Module):
+        model = model.module
+    return model
+
+
+def _unwrap_model(model):
+    """Unwrap DDP/FSDP and PEFT wrappers to reach the underlying HF PreTrainedModel."""
+    model = _unwrap_ddp(model)
+    return model.get_base_model() if hasattr(model, "get_base_model") else model
+
+
 def _token_embedding(model) -> nn.Module:
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base = _unwrap_model(model)
     language = getattr(getattr(base, "model", None), "language_model", None)
     if language is not None and hasattr(language, "embed_tokens"):
         return language.embed_tokens
@@ -57,6 +91,14 @@ class DiffusionModelAdapter(Protocol):
         """Multiplier applied to token embeddings (sqrt(d) for Gemma, 1.0 for standard LMs)."""
         ...
 
+    def expects_dict_mask(self) -> bool:
+        """Whether the model's forward accepts a ``{"full_attention": mask}`` dict."""
+        ...
+
+    def uses_sliding_attention(self) -> bool:
+        """Whether the model also requires a ``"sliding_attention"`` mask entry."""
+        ...
+
     def prepare_training(self, model) -> None:
         """Unlock model-specific buffers/parameters before optimizer creation."""
         ...
@@ -68,6 +110,7 @@ class DiffusionModelAdapter(Protocol):
         *,
         valid: torch.Tensor | None = None,
         sliding_window: int | None = None,
+        positions: torch.Tensor | None = None,
     ) -> Any:
         """Convert boolean [B, 1, Q, K] allow-mask into the model's expected attention_mask."""
         ...
@@ -160,6 +203,12 @@ class StandardCausalAdapter:
         del model
         return 1.0
 
+    def expects_dict_mask(self) -> bool:
+        return self.dict_mask
+
+    def uses_sliding_attention(self) -> bool:
+        return False
+
     def prepare_training(self, model) -> None:
         del model
 
@@ -170,8 +219,9 @@ class StandardCausalAdapter:
         *,
         valid: torch.Tensor | None = None,
         sliding_window: int | None = None,
+        positions: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor] | torch.Tensor:
-        del valid, sliding_window
+        del valid, sliding_window, positions
         mask = _additive_mask(allowed, dtype)
         # Qwen3/Gemma hybrid models take a layer-type dict; Llama/MiniCPM5 take a raw 4D tensor
         # which transformers' _preprocess_mask_arguments passes straight through unchanged.
@@ -213,7 +263,8 @@ class StandardCausalAdapter:
         return int(pad_id), int(eos_id), stop_tokens or (int(eos_id),)
 
     def supports_history_kv_cache(self, model) -> bool:
-        text_config = getattr(model.config, "text_config", model.config)
+        base = _unwrap_model(model)
+        text_config = getattr(base.config, "text_config", base.config)
         if getattr(text_config, "sliding_window", None) is not None:
             return False
         layer_types = getattr(text_config, "layer_types", None)
@@ -295,12 +346,19 @@ class Gemma4Adapter:
     name = "gemma4"
 
     def embed_scale(self, model) -> float:
-        text_config = getattr(model.config, "text_config", model.config)
+        base = _unwrap_model(model)
+        text_config = getattr(base.config, "text_config", base.config)
         hidden = int(getattr(text_config, "hidden_size", 0) or _token_embedding(model).weight.shape[-1])
         return float(hidden) ** 0.5
 
+    def expects_dict_mask(self) -> bool:
+        return True
+
+    def uses_sliding_attention(self) -> bool:
+        return True
+
     def prepare_training(self, model) -> None:
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         inner = getattr(base, "model", None)
         text = getattr(inner, "language_model", inner)
         for layer in text.layers:
@@ -314,12 +372,16 @@ class Gemma4Adapter:
         *,
         valid: torch.Tensor | None = None,
         sliding_window: int | None = None,
+        positions: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         full = _additive_mask(allowed, dtype)
-        if sliding_window is None or valid is None:
+        if sliding_window is None or (positions is None and valid is None):
             return {"full_attention": full, "sliding_attention": full}
-        positions = (valid.long().cumsum(dim=-1) - 1).clamp(min=0)
-        distance = (positions[:, :, None] - positions[:, None, :]).abs()
+        if positions is not None:
+            pos = positions[0] if positions.ndim >= 3 else positions
+        else:
+            pos = (valid.long().cumsum(dim=-1) - 1).clamp(min=0)
+        distance = (pos[:, :, None] - pos[:, None, :]).abs()
         band = distance < sliding_window
         while band.ndim < allowed.ndim:
             band = band[:, None]
@@ -327,7 +389,7 @@ class Gemma4Adapter:
 
     @contextmanager
     def forward_context(self, model, tokens: torch.Tensor, signal: torch.Tensor, canvas_start: int, conditioner: nn.Module):
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         inner = getattr(base, "model", None)
         text = getattr(inner, "language_model", inner)
         embedding = _token_embedding(model)
@@ -503,7 +565,7 @@ class _Qwen3VLMultimodalBatch:
         if not multimodal_inputs:
             return
 
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         visual = getattr(getattr(base, "model", None), "visual", None) or getattr(base, "visual", None)
         if visual is not None:
             self.vit_trainable = any(p.requires_grad for p in visual.parameters())
@@ -604,7 +666,7 @@ class Qwen3VLAdapter(StandardCausalAdapter):
             return base_position_ids
         if not any(mm is not None and mm.get("image_grid_thw") is not None for mm in multimodal_inputs):
             return base_position_ids
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         inner = getattr(base, "model", None)
         if inner is None or not hasattr(inner, "get_rope_index"):
             return base_position_ids
@@ -657,7 +719,7 @@ class Qwen3VLAdapter(StandardCausalAdapter):
         text_pos = local_pos + next_text_pos
         valid_count = int(valid_2d.sum().item())
 
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         inner = getattr(base, "model", None)
         mm_kwargs: dict[str, Any] = {}
         if (
@@ -725,7 +787,7 @@ class Qwen3VLAdapter(StandardCausalAdapter):
 
     @contextmanager
     def forward_context(self, model, tokens: torch.Tensor, signal: torch.Tensor, canvas_start: int, conditioner: nn.Module):
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        base = _unwrap_model(model)
         inner = getattr(base, "model", None)
         embedding = _token_embedding(model)
         padding_idx = embedding.padding_idx
@@ -787,7 +849,7 @@ class Qwen3VLAdapter(StandardCausalAdapter):
 
 def freeze_vision_encoder(model) -> int:
     """Freeze vision tower parameters (if present) and put it in eval mode. Returns frozen param count."""
-    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base = _unwrap_model(model)
     visual = getattr(getattr(base, "model", None), "visual", None) or getattr(base, "visual", None)
     if visual is None:
         return 0
@@ -820,7 +882,8 @@ def register_diffusion_adapter(model_type: str, adapter: DiffusionModelAdapter) 
 
 def get_diffusion_adapter(model) -> DiffusionModelAdapter:
     """Resolve the ``DiffusionModelAdapter`` for ``model`` without hardcoding logic in loss.py."""
-    config = getattr(model, "config", model)
+    unwrapped = _unwrap_model(model)
+    config = getattr(unwrapped, "config", unwrapped)
     text_config = getattr(config, "text_config", config)
     model_type = str(getattr(text_config, "model_type", "") or getattr(config, "model_type", "")).lower()
     if model_type in _ADAPTER_REGISTRY:

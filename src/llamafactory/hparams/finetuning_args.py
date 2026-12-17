@@ -616,6 +616,46 @@ class FinetuningArguments(
         default=True,
         metadata={"help": "Use CPU FP32 master weights and moments (MasterAdamW) when diffusion parameters are BF16."},
     )
+    diffusion_training_mode: Literal["single-block", "all-blocks"] = field(
+        default="single-block",
+        metadata={"help": "Diffusion training layout: single-block or staircase all-blocks parallel training."},
+    )
+    diffusion_canvas_size: int = field(
+        default=256,
+        metadata={"help": "Token length of each diffusion canvas block."},
+    )
+    diffusion_num_canvases: int = field(
+        default=18,
+        metadata={"help": "Maximum number of canvas blocks per response."},
+    )
+    diffusion_max_train_blocks: int = field(
+        default=6,
+        metadata={"help": "Maximum contiguous noisy blocks trained per row in all-blocks mode."},
+    )
+    diffusion_freeze_vision: bool = field(
+        default=True,
+        metadata={"help": "Freeze vision encoder weights during multimodal diffusion training."},
+    )
+    diffusion_attn_implementation: str | None = field(
+        default=None,
+        metadata={"help": "Optional attention backend override for diffusion (e.g. flex_attention, sdpa, eager)."},
+    )
+    diffusion_encoder_loss_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Optional weight for official DiffusionGemma EncoderARLoss (causal next-token CE on clean prefix)."
+        },
+    )
+    diffusion_pad_seq_len_divisible: int | None = field(
+        default=None,
+        metadata={
+            "help": "Pad diffusion sequence length to a multiple of this value (defaults to 128 under FlexAttention)."
+        },
+    )
+    diffusion_ce_chunk_size: int = field(
+        default=256,
+        metadata={"help": "Token chunk size for chunked cross-entropy to cap FP32 softmax peak memory."},
+    )
     plot_loss: bool = field(
         default=False,
         metadata={"help": "Whether or not to save the training loss curves."},
