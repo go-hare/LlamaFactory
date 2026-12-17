@@ -1,10 +1,10 @@
-"""Tests for the official Hackable Diffusion DiscreteDDIMStep sampler in rl.py."""
+"""Tests for the official Hackable Diffusion DiscreteDDIMStep sampler in sampler.py."""
 
 import pytest
 import torch
 from test_diffusion_ple import tiny_model
 
-from llamafactory.train.diffusion.rl import _ddim_step, sample_canvas, sample_response
+from llamafactory.train.diffusion.sampler import _ddim_step, sample_canvas, sample_response
 
 
 def test_ddim_final_step_has_zero_noise_and_commits_clean_tokens():
@@ -53,16 +53,16 @@ def test_ddim_sample_canvas_and_response_propagate_self_conditioning():
     prompt = torch.tensor([2, 3, 4])
     seen_sc = []
     from unittest.mock import patch
-    import llamafactory.train.diffusion.rl as rl_mod
+    import llamafactory.train.diffusion.sampler as sampler_mod
 
-    orig_denoise = rl_mod.denoise_step_logits
+    orig_denoise = sampler_mod.denoise_step_logits
 
     def spy_denoise(model, p, c, *, sc_embeddings, pad_id):
         seen_sc.append(sc_embeddings.detach().clone())
         return orig_denoise(model, p, c, sc_embeddings=sc_embeddings, pad_id=pad_id)
 
     torch.manual_seed(99)
-    with torch.no_grad(), patch.object(rl_mod, "denoise_step_logits", side_effect=spy_denoise):
+    with torch.no_grad(), patch.object(sampler_mod, "denoise_step_logits", side_effect=spy_denoise):
         canvas, ent = sample_canvas(
             model,
             prompt,

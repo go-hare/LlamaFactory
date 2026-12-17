@@ -34,7 +34,7 @@ from llamafactory.train.diffusion.loss import (
     prepare_conversion_training,
     supports_history_kv_cache,
 )
-from llamafactory.train.diffusion.rl import sample_canvas, sample_response
+from llamafactory.train.diffusion.sampler import sample_canvas, sample_response
 
 
 class ByteTokenizer:

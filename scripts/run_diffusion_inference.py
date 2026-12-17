@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from llamafactory.train.diffusion.adapter import load_diffusion_backbone
 from llamafactory.train.diffusion.loss import _get_conditioner, prepare_conversion_training
-from llamafactory.train.diffusion.rl import sample_response
+from llamafactory.train.diffusion.sampler import sample_response
 
 
 def parse_args():

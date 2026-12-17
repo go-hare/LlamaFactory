@@ -24,7 +24,7 @@ from llamafactory.train.diffusion.loss import (
     prepare_conversion_training,
     supports_history_kv_cache,
 )
-from llamafactory.train.diffusion.rl import sample_canvas, sample_response
+from llamafactory.train.diffusion.sampler import sample_canvas, sample_response
 
 
 IMG_TOK = 60
@@ -286,15 +286,15 @@ def test_history_kv_cache_exact_parity_across_steps_and_blocks(kind):
 def test_entropy_temperature_scaling():
     model = tiny_qwen3_vl("eager")
     seen_temps = []
-    from llamafactory.train.diffusion import rl as rl_mod
+    from llamafactory.train.diffusion import sampler as sampler_mod
 
-    orig_commit = rl_mod._commit
+    orig_commit = sampler_mod._commit
 
     def spy_commit(*args, **kwargs):
         seen_temps.append(kwargs["temperature"])
         return orig_commit(*args, **kwargs)
 
-    with torch.no_grad(), patch.object(rl_mod, "_commit", side_effect=spy_commit):
+    with torch.no_grad(), patch.object(sampler_mod, "_commit", side_effect=spy_commit):
         sample_canvas(model, torch.tensor([2, 3]), steps=2, canvas_size=4, vocab_size=64, sampler="entropy", temperature=0.35, early_stop=False)
     assert seen_temps[0] == pytest.approx(0.4)
 

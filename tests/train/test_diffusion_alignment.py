@@ -4,7 +4,7 @@ import pytest
 import torch
 from test_diffusion_ple import tiny_model
 from llamafactory.train.diffusion.loss import SelfConditioner, _diffusion_forward, _gemma_masks, prepare_conversion_training
-from llamafactory.train.diffusion.rl import sample_canvas
+from llamafactory.train.diffusion.sampler import sample_canvas
 
 
 def test_noise_special_ids_are_not_replaced_and_cleanup():
@@ -156,8 +156,8 @@ def test_early_stop_retains_sampled_tokens():
     logits=torch.full((1,4,64),-100.)
     logits.scatter_(2,initial[...,None],100.)
     sampled=(initial+1)%64
-    with patch('llamafactory.train.diffusion.rl.denoise_step_logits',return_value=logits), \
-         patch('llamafactory.train.diffusion.rl._commit',return_value=(sampled,logits,torch.zeros(1,4))):
+    with patch('llamafactory.train.diffusion.sampler.denoise_step_logits',return_value=logits), \
+         patch('llamafactory.train.diffusion.sampler._commit',return_value=(sampled,logits,torch.zeros(1,4))):
         torch.manual_seed(42)
         actual,_=sample_canvas(model,torch.tensor([2,3]),steps=4,canvas_size=4,vocab_size=64)
     torch.testing.assert_close(actual,sampled)
