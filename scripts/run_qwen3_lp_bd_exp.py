@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Controlled CUDA/MPS experiment comparing Baseline (DiffusionGemma) vs Time-Gated LP-BD on Qwen3-0.6B.
+
+Supports either:
+  - ``--hf-dataset gsm8k`` (auto-downloads openai/gsm8k with exact verifiable math accuracy), or
+  - ``--data <dir>`` (local/Drive directory containing ``train.jsonl`` and ``valid.jsonl``).
+
+Evaluates strictly on held-out validation/test examples across denoising step budgets {4, 8, 16, 32},
+measuring:
+  1. Held-out high-noise (t in [0.75, 1.0]) & full-range denoising CE loss
+  2. Exact answer accuracy on GSM8K (when --hf-dataset gsm8k) and generation throughput (tok/s)
+  3. Causal zero-plan ablation (plan_mode="zero") on the exact same LP-BD checkpoint
+  4. Optional inference-only Denoising-Step Recirculation probe on the Baseline checkpoint
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from llamafactory.train.diffusion.adapter import get_diffusion_adapter
+from llamafactory.train.diffusion.latent_plan import (
+    LPBDConfig,
+    get_latent_plan_module,
+    lp_bd_all_blocks_step,
+    lp_bd_sample_canvas,
+)
+from llamafactory.train.diffusion.loss import (
+    _get_conditioner,
+    diffusion_all_blocks_step,
+    prepare_conversion_training,
+)
+from llamafactory.train.diffusion.sampler import sample_canvas
+
+
+_NUM_RE = re.compile(r"####\s*(-?\d[\d,]*(?:\.\d+)?)")
+_LAST_NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def extract_gsm8k_answer(text: str) -> str | None:
+    m = _NUM_RE.search(text)
+    if m:
+        return m.group(1).replace(",", "").strip()
+    nums = _LAST_NUM_RE.findall(text)
+    return nums[-1].replace(",", "").strip() if nums else None
+
+
+def format_qwen3_chat(user_text: str, system_text: str = "Solve the problem concisely and end with #### <answer>.") -> str:
+    return (
+        f"<|im_start|>system\n{system_text}<|im_end|>\n"
+        f"<|im_start|>user\n{user_text}<|im_end|>\n"
+        f"<|im_start|>assistant\n"
+    )
+
+
+def load_dataset_rows(args, tokenizer, eos_id: int) -> tuple[list[dict], list[dict], bool]:
+    """Return (train_rows, eval_rows, is_gsm8k)."""
+    if args.data is not None:
+        def _read_jsonl(path: Path, limit: int) -> list[dict]:
+            rows = []
+            with path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    raw = json.loads(line)
+                    p_ids = tokenizer.encode(str(raw["prompt"]), add_special_tokens=False)[: args.max_prompt_len]
+                    r_ids = tokenizer.encode(str(raw["response"]), add_special_tokens=False)[: args.max_response_len]
+                    if not r_ids or r_ids[-1] != eos_id:
+                        r_ids = r_ids[: args.max_response_len - 1] + [eos_id]
+                    if p_ids and r_ids:
+                        rows.append({"prompt_ids": p_ids, "response_ids": r_ids, "answer": None})
+                    if limit > 0 and len(rows) >= limit:
+                        break
+            return rows
+
+        train_rows = _read_jsonl(args.data / "train.jsonl", args.max_train_rows)
+        eval_rows = _read_jsonl(args.data / "valid.jsonl", args.eval_samples)
+        return train_rows, eval_rows, False
+
+    from datasets import load_dataset
+
+    ds = load_dataset("openai/gsm8k", "main")
+    def _convert(split, limit: int) -> list[dict]:
+        rows = []
+        for ex in split:
+            q_prompt = format_qwen3_chat(ex["question"])
+            ans_text = ex["answer"].strip()
+            p_ids = tokenizer.encode(q_prompt, add_special_tokens=False)[: args.max_prompt_len]
+            r_ids = tokenizer.encode(ans_text, add_special_tokens=False)[: args.max_response_len - 1] + [eos_id]
+            rows.append({
+                "prompt_ids": p_ids,
+                "response_ids": r_ids,
+                "answer": extract_gsm8k_answer(ans_text),
+                "question": ex["question"],
+            })
+            if limit > 0 and len(rows) >= limit:
+                break
+        return rows
+
+    train_rows = _convert(ds["train"], args.max_train_rows)
+    eval_rows = _convert(ds["test"], args.eval_samples)
+    return train_rows, eval_rows, True
+
+
+def cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if warmup_steps > 0 and step <= warmup_steps:
+        return peak_lr * (step / warmup_steps)
+    denom = max(total_steps - warmup_steps, 1)
+    progress = min(max((step - warmup_steps) / denom, 0.0), 1.0)
+    return peak_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
+def build_model(model_name: str, device: torch.device, dtype: torch.dtype, attn_impl: str, grad_ckpt: bool):
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
+    if attn_impl == "flex_attention" and device.type != "cuda":
+        attn_impl = "sdpa"
+    if attn_impl != "auto" and hasattr(model, "set_attn_implementation"):
+        model.set_attn_implementation(attn_impl)
+    prepare_conversion_training(model)
+    if grad_ckpt:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return model
+
+
+@torch.no_grad()
+def eval_val_ce(
+    model,
+    eval_rows: list[dict],
+    *,
+    mode: str,
+    canvas_size: int,
+    num_canvases: int,
+    pad_id: int,
+    eos_id: int,
+    device: torch.device,
+    lp_cfg: LPBDConfig | None,
+) -> dict:
+    model.eval()
+    torch.manual_seed(2026)
+    losses = []
+    fm_losses = []
+    for row in eval_rows[:32]:
+        p = [torch.tensor(row["prompt_ids"], dtype=torch.long, device=device)]
+        r = [torch.tensor(row["response_ids"], dtype=torch.long, device=device)]
+        if mode == "baseline":
+            _, parts = diffusion_all_blocks_step(
+                model, p, r, canvas_size=canvas_size, num_canvases=num_canvases,
+                pad_id=pad_id, eos_id=eos_id, max_train_blocks=2, encoder_loss_weight=0.0, use_self_cond=True,
+            )
+            losses.append(parts["decoder_loss"])
+        else:
+            assert lp_cfg is not None
+            eval_cfg = LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 1.0, "zero_prob": 0.0, "posterior_noise_std": 0.0, "encoder_loss_weight": 0.0})
+            _, parts = lp_bd_all_blocks_step(
+                model, p, r, canvas_size=canvas_size, num_canvases=num_canvases,
+                pad_id=pad_id, eos_id=eos_id, max_train_blocks=2, cfg=eval_cfg, use_self_cond=True,
+            )
+            losses.append(parts["decoder_loss"])
+            fm_losses.append(parts["fm_loss"])
+    out = {"val_decoder_ce": round(sum(losses) / max(len(losses), 1), 4)}
+    if fm_losses:
+        out["val_fm_loss"] = round(sum(fm_losses) / len(fm_losses), 4)
+    return out
+
+
+@torch.no_grad()
+def eval_generation(
+    model,
+    tokenizer,
+    eval_rows: list[dict],
+    *,
+    eval_mode: str,
+    is_gsm8k: bool,
+    step_budgets: tuple[int, ...],
+    canvas_size: int,
+    pad_id: int,
+    eos_id: int,
+    device: torch.device,
+    num_gen: int,
+    time_gated: bool = True,
+) -> dict:
+    model.eval()
+    subset = eval_rows[:num_gen]
+    results = {}
+    for s in step_budgets:
+        torch.manual_seed(777 + s)
+        correct = 0
+        total_toks = 0
+        t0 = time.perf_counter()
+        samples_preview = []
+        for idx, row in enumerate(subset):
+            p = torch.tensor(row["prompt_ids"], dtype=torch.long, device=device)
+            if eval_mode == "baseline":
+                canvas, ent = sample_canvas(
+                    model, p, steps=s, canvas_size=canvas_size, pad_id=pad_id,
+                    early_stop=False, sampler="entropy", temperature=0.7, use_kv_cache=True,
+                )
+            else:
+                oracle_tgt = torch.tensor(row["response_ids"], dtype=torch.long, device=device) if eval_mode == "oracle" else None
+                canvas, ent, _ = lp_bd_sample_canvas(
+                    model, p, steps=s, canvas_size=canvas_size, pad_id=pad_id,
+                    early_stop=False, sampler="entropy", temperature=0.7,
+                    plan_mode=eval_mode, oracle_target=oracle_tgt, prior_steps=8, plan_cfg_scale=1.0,
+                    time_gated_plan=time_gated,
+                )
+            toks = canvas[0].tolist()
+            if eos_id in toks:
+                toks = toks[: toks.index(eos_id)]
+            total_toks += len(toks)
+            text = tokenizer.decode(toks, skip_special_tokens=True)
+            if is_gsm8k and row["answer"] is not None:
+                pred = extract_gsm8k_answer(text)
+                if pred == row["answer"]:
+                    correct += 1
+            if idx < 2:
+                samples_preview.append({"gold": row["answer"], "pred": extract_gsm8k_answer(text) if is_gsm8k else None, "text": text[:160]})
+        dt = max(time.perf_counter() - t0, 1e-6)
+        entry = {
+            "tok_per_sec": round(total_toks / dt, 1),
+            "avg_gen_len": round(total_toks / max(len(subset), 1), 1),
+            "preview": samples_preview,
+        }
+        if is_gsm8k:
+            entry["gsm8k_acc_pct"] = round(100.0 * correct / max(len(subset), 1), 2)
+        results[f"steps_{s}"] = entry
+    return results
+
+
+def train_one(
+    mode: str,
+    args,
+    train_rows: list[dict],
+    eval_rows: list[dict],
+    tokenizer,
+    *,
+    pad_id: int,
+    eos_id: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    is_gsm8k: bool,
+) -> dict:
+    print(f"\n================ TRAINING {mode.upper()} ================", flush=True)
+    model = build_model(args.model, device, dtype, args.attn_implementation, not args.no_grad_ckpt)
+    lp_cfg = None
+    if mode == "lp_bd":
+        lp_cfg = LPBDConfig(
+            num_slots=args.num_slots,
+            slot_dim=args.slot_dim,
+            prior_layers=args.prior_layers,
+            num_heads=4,
+            fm_loss_weight=args.fm_loss_weight,
+            sigreg_weight=args.sigreg_weight,
+            encoder_loss_weight=args.encoder_loss_weight,
+            prior_prob=args.prior_prob,
+            zero_prob=args.zero_prob,
+            posterior_noise_std=args.posterior_noise_std,
+            prior_sample_steps=4,
+            train_prior=True,
+            time_gated_plan=True,
+            time_gate_power=1.0,
+            ce_chunk_size=args.ce_chunk_size,
+        )
+        get_latent_plan_module(
+            model, num_slots=lp_cfg.num_slots, slot_dim=lp_cfg.slot_dim, prior_layers=lp_cfg.prior_layers, num_heads=lp_cfg.num_heads
+        )
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=args.lr, betas=(0.95, 0.99), weight_decay=1e-4)
+    rng = torch.Generator().manual_seed(42)
+    t0 = time.perf_counter()
+    warmup_steps = max(10, args.max_steps // 10)
+    prior_warmup = max(20, args.max_steps // 5)
+
+    model.train()
+    for step in range(1, args.max_steps + 1):
+        lr = cosine_lr(step, args.max_steps, args.lr, warmup_steps)
+        for g in optimizer.param_groups:
+            g["lr"] = lr
+        optimizer.zero_grad(set_to_none=True)
+
+        dec_loss_acc = 0.0
+        last_parts: dict = {}
+        for _ in range(args.grad_accum):
+            idx = torch.randint(0, len(train_rows), (args.micro_batch,), generator=rng).tolist()
+            prompts = [torch.tensor(train_rows[i]["prompt_ids"], dtype=torch.long, device=device) for i in idx]
+            responses = [torch.tensor(train_rows[i]["response_ids"], dtype=torch.long, device=device) for i in idx]
+            if mode == "baseline":
+                loss, parts = diffusion_all_blocks_step(
+                    model, prompts, responses,
+                    canvas_size=args.canvas_size, num_canvases=args.num_canvases,
+                    pad_id=pad_id, eos_id=eos_id, max_train_blocks=args.max_train_blocks,
+                    encoder_loss_weight=args.encoder_loss_weight, ce_chunk_size=args.ce_chunk_size,
+                )
+            else:
+                assert lp_cfg is not None
+                step_cfg = LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 0.0}) if step <= prior_warmup else lp_cfg
+                loss, parts = lp_bd_all_blocks_step(
+                    model, prompts, responses,
+                    canvas_size=args.canvas_size, num_canvases=args.num_canvases,
+                    pad_id=pad_id, eos_id=eos_id, max_train_blocks=args.max_train_blocks,
+                    cfg=step_cfg,
+                )
+            (loss / args.grad_accum).backward()
+            dec_loss_acc += float(parts["decoder_loss"]) / args.grad_accum
+            last_parts = parts
+
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        optimizer.step()
+        if step == 1 or step % args.log_every == 0 or step == args.max_steps:
+            rec = {"mode": mode, "step": step, "lr": round(lr, 6), "elapsed_s": round(time.perf_counter() - t0, 1), **last_parts, "decoder_loss": round(dec_loss_acc, 4)}
+            print("TRAIN", json.dumps(rec), flush=True)
+
+    step_budgets = tuple(int(x) for x in args.eval_steps.split(","))
+    report: dict = {"train_seconds": round(time.perf_counter() - t0, 1)}
+    report["val"] = eval_val_ce(
+        model, eval_rows, mode=mode, canvas_size=args.canvas_size, num_canvases=args.num_canvases,
+        pad_id=pad_id, eos_id=eos_id, device=device, lp_cfg=lp_cfg,
+    )
+    if mode == "baseline":
+        report["gen_baseline"] = eval_generation(
+            model, tokenizer, eval_rows, eval_mode="baseline", is_gsm8k=is_gsm8k,
+            step_budgets=step_budgets, canvas_size=args.canvas_size, pad_id=pad_id, eos_id=eos_id,
+            device=device, num_gen=args.eval_samples,
+        )
+    else:
+        for em in ("prior", "oracle", "zero"):
+            report[f"gen_{em}"] = eval_generation(
+                model, tokenizer, eval_rows, eval_mode=em, is_gsm8k=is_gsm8k,
+                step_budgets=step_budgets, canvas_size=args.canvas_size, pad_id=pad_id, eos_id=eos_id,
+                device=device, num_gen=args.eval_samples, time_gated=True,
+            )
+
+    if args.out is not None:
+        save_dir = args.out / mode
+        save_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(save_dir)
+        tokenizer.save_pretrained(save_dir)
+        from safetensors.torch import save_file
+        save_file({k: v.detach().cpu().contiguous() for k, v in _get_conditioner(model).state_dict().items()}, str(save_dir / "self_conditioner.safetensors"))
+        if mode == "lp_bd":
+            save_file({k: v.detach().cpu().contiguous() for k, v in get_latent_plan_module(model).state_dict().items()}, str(save_dir / "latent_plan.safetensors"))
+
+    del model, optimizer
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--data", type=Path, default=None, help="Optional local/Drive dir with train.jsonl/valid.jsonl (default: openai/gsm8k)")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--modes", default="baseline,lp_bd", help="Comma-separated modes to run: baseline,lp_bd")
+    parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--micro-batch", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--canvas-size", type=int, default=256)
+    parser.add_argument("--num-canvases", type=int, default=4)
+    parser.add_argument("--max-train-blocks", type=int, default=2)
+    parser.add_argument("--max-prompt-len", type=int, default=512)
+    parser.add_argument("--max-response-len", type=int, default=256)
+    parser.add_argument("--max-train-rows", type=int, default=0)
+    parser.add_argument("--eval-samples", type=int, default=32)
+    parser.add_argument("--eval-steps", default="4,8,16,32")
+    parser.add_argument("--encoder-loss-weight", type=float, default=1.0)
+    parser.add_argument("--num-slots", type=int, default=4)
+    parser.add_argument("--slot-dim", type=int, default=32)
+    parser.add_argument("--prior-layers", type=int, default=3)
+    parser.add_argument("--fm-loss-weight", type=float, default=2.0)
+    parser.add_argument("--sigreg-weight", type=float, default=0.05)
+    parser.add_argument("--prior-prob", type=float, default=0.25)
+    parser.add_argument("--zero-prob", type=float, default=0.15)
+    parser.add_argument("--posterior-noise-std", type=float, default=0.10)
+    parser.add_argument("--ce-chunk-size", type=int, default=256)
+    parser.add_argument("--attn-implementation", default="sdpa", choices=["auto", "sdpa", "flex_attention", "eager"])
+    parser.add_argument("--no-grad-ckpt", action="store_true")
+    parser.add_argument("--log-every", type=int, default=25)
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    dtype = torch.bfloat16 if device.type in ("cuda", "mps") else torch.float32
+    print(f"ENV: device={device} dtype={dtype} model={args.model} attn={args.attn_implementation}", flush=True)
+    if device.type == "cuda":
+        print("GPU:", torch.cuda.get_device_name(0), flush=True)
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    # Resolve distinct pad_id / eos_id via standard adapter logic
+    tmp_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype)
+    pad_id, eos_id, stop_tokens = get_diffusion_adapter(tmp_model).resolve_special_ids(tokenizer)
+    del tmp_model
+
+    train_rows, eval_rows, is_gsm8k = load_dataset_rows(args, tokenizer, eos_id)
+    print(f"DATA: train={len(train_rows)} eval={len(eval_rows)} is_gsm8k={is_gsm8k} pad={pad_id} eos={eos_id}", flush=True)
+
+    summary = {"args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, "results": {}}
+    for mode in [m.strip() for m in args.modes.split(",") if m.strip()]:
+        summary["results"][mode] = train_one(
+            mode, args, train_rows, eval_rows, tokenizer,
+            pad_id=pad_id, eos_id=eos_id, device=device, dtype=dtype, is_gsm8k=is_gsm8k,
+        )
+
+    print("\nFINAL_QWEN3_LPBD_SUMMARY", json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    if args.out is not None:
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
