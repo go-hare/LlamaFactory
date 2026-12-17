@@ -121,16 +121,48 @@ def cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_steps: int, mi
     return peak_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
-def build_model(model_name: str, device: torch.device, dtype: torch.dtype, attn_impl: str, grad_ckpt: bool):
-    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
+def build_model(
+    model_name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    attn_impl: str,
+    grad_ckpt: bool,
+    init_from: Path | None = None,
+):
+    load_source = str(init_from) if init_from is not None else model_name
+    model = AutoModelForCausalLM.from_pretrained(load_source, dtype=dtype).to(device)
     if attn_impl == "flex_attention" and device.type != "cuda":
         attn_impl = "sdpa"
     if attn_impl != "auto" and hasattr(model, "set_attn_implementation"):
         model.set_attn_implementation(attn_impl)
     prepare_conversion_training(model)
+    if init_from is not None:
+        sc_path = init_from / "self_conditioner.safetensors"
+        if sc_path.exists():
+            from safetensors.torch import load_file
+            _get_conditioner(model).load_state_dict(load_file(str(sc_path), device=str(device)))
+            print(f"LOADED self_conditioner from {sc_path}", flush=True)
     if grad_ckpt:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     return model
+
+
+def build_optimizer_param_groups(model, *, base_lr: float, plan_lr_mult: float) -> tuple[list[dict], list[torch.nn.Parameter]]:
+    """Split trainable parameters into backbone (+self_conditioner) and latent_plan LR groups."""
+    base_params: list[torch.nn.Parameter] = []
+    plan_params: list[torch.nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith("latent_plan.") or ".latent_plan." in name:
+            plan_params.append(p)
+        else:
+            base_params.append(p)
+    groups = [{"params": base_params, "lr": base_lr, "lr_mult": 1.0}]
+    if plan_params:
+        groups.append({"params": plan_params, "lr": base_lr * float(plan_lr_mult), "lr_mult": float(plan_lr_mult)})
+    all_params = base_params + plan_params
+    return groups, all_params
 
 
 @torch.no_grad()
@@ -147,30 +179,48 @@ def eval_val_ce(
     lp_cfg: LPBDConfig | None,
 ) -> dict:
     model.eval()
-    torch.manual_seed(2026)
-    losses = []
-    fm_losses = []
-    for row in eval_rows[:32]:
-        p = [torch.tensor(row["prompt_ids"], dtype=torch.long, device=device)]
-        r = [torch.tensor(row["response_ids"], dtype=torch.long, device=device)]
-        if mode == "baseline":
+    if mode == "baseline":
+        torch.manual_seed(2026)
+        losses = []
+        for row in eval_rows[:32]:
+            p = [torch.tensor(row["prompt_ids"], dtype=torch.long, device=device)]
+            r = [torch.tensor(row["response_ids"], dtype=torch.long, device=device)]
             _, parts = diffusion_all_blocks_step(
                 model, p, r, canvas_size=canvas_size, num_canvases=num_canvases,
                 pad_id=pad_id, eos_id=eos_id, max_train_blocks=2, encoder_loss_weight=0.0, use_self_cond=True,
             )
             losses.append(parts["decoder_loss"])
-        else:
-            assert lp_cfg is not None
-            eval_cfg = LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 1.0, "zero_prob": 0.0, "posterior_noise_std": 0.0, "encoder_loss_weight": 0.0})
+        return {"val_decoder_ce": round(sum(losses) / max(len(losses), 1), 4)}
+
+    assert lp_cfg is not None
+    regimes = {
+        "prior": LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 1.0, "zero_prob": 0.0, "posterior_noise_std": 0.0, "encoder_loss_weight": 0.0}),
+        "oracle": LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 0.0, "zero_prob": 0.0, "posterior_noise_std": 0.0, "encoder_loss_weight": 0.0}),
+        "zero": LPBDConfig(**{**lp_cfg.__dict__, "prior_prob": 0.0, "zero_prob": 1.0, "posterior_noise_std": 0.0, "encoder_loss_weight": 0.0}),
+    }
+    out: dict = {}
+    for name, eval_cfg in regimes.items():
+        torch.manual_seed(2026)
+        losses = []
+        fm_losses = []
+        delta_ratios = []
+        for row in eval_rows[:32]:
+            p = [torch.tensor(row["prompt_ids"], dtype=torch.long, device=device)]
+            r = [torch.tensor(row["response_ids"], dtype=torch.long, device=device)]
             _, parts = lp_bd_all_blocks_step(
                 model, p, r, canvas_size=canvas_size, num_canvases=num_canvases,
                 pad_id=pad_id, eos_id=eos_id, max_train_blocks=2, cfg=eval_cfg, use_self_cond=True,
             )
             losses.append(parts["decoder_loss"])
             fm_losses.append(parts["fm_loss"])
-    out = {"val_decoder_ce": round(sum(losses) / max(len(losses), 1), 4)}
-    if fm_losses:
-        out["val_fm_loss"] = round(sum(fm_losses) / len(fm_losses), 4)
+            delta_ratios.append(parts["plan_delta_ratio"])
+        out[f"val_{name}_ce"] = round(sum(losses) / max(len(losses), 1), 4)
+        if name == "prior":
+            out["val_decoder_ce"] = out["val_prior_ce"]
+            out["val_fm_loss"] = round(sum(fm_losses) / max(len(fm_losses), 1), 4)
+            out["val_plan_delta_ratio"] = round(sum(delta_ratios) / max(len(delta_ratios), 1), 5)
+    out["val_prior_gain_vs_zero"] = round(out["val_zero_ce"] - out["val_prior_ce"], 4)
+    out["val_oracle_gain_vs_zero"] = round(out["val_zero_ce"] - out["val_oracle_ce"], 4)
     return out
 
 
@@ -212,7 +262,7 @@ def eval_generation(
                     model, p, steps=s, canvas_size=canvas_size, pad_id=pad_id,
                     early_stop=False, sampler="entropy", temperature=0.7,
                     plan_mode=eval_mode, oracle_target=oracle_tgt, prior_steps=8, plan_cfg_scale=1.0,
-                    time_gated_plan=time_gated,
+                    time_gated_plan=time_gated, use_kv_cache=True,
                 )
             toks = canvas[0].tolist()
             if eos_id in toks:
@@ -251,7 +301,7 @@ def train_one(
     is_gsm8k: bool,
 ) -> dict:
     print(f"\n================ TRAINING {mode.upper()} ================", flush=True)
-    model = build_model(args.model, device, dtype, args.attn_implementation, not args.no_grad_ckpt)
+    model = build_model(args.model, device, dtype, args.attn_implementation, not args.no_grad_ckpt, init_from=args.init_from)
     lp_cfg = None
     if mode == "lp_bd":
         lp_cfg = LPBDConfig(
@@ -271,12 +321,16 @@ def train_one(
             time_gate_power=1.0,
             ce_chunk_size=args.ce_chunk_size,
         )
-        get_latent_plan_module(
+        lp_mod = get_latent_plan_module(
             model, num_slots=lp_cfg.num_slots, slot_dim=lp_cfg.slot_dim, prior_layers=lp_cfg.prior_layers, num_heads=lp_cfg.num_heads
         )
+        if args.init_from is not None and (args.init_from / "latent_plan.safetensors").exists():
+            from safetensors.torch import load_file
+            lp_mod.load_state_dict(load_file(str(args.init_from / "latent_plan.safetensors"), device=str(device)))
+            print(f"LOADED latent_plan from {args.init_from / 'latent_plan.safetensors'}", flush=True)
 
-    params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params, lr=args.lr, betas=(0.95, 0.99), weight_decay=1e-4)
+    param_groups, params = build_optimizer_param_groups(model, base_lr=args.lr, plan_lr_mult=args.plan_lr_mult)
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.95, 0.99), weight_decay=1e-4)
     rng = torch.Generator().manual_seed(42)
     t0 = time.perf_counter()
     warmup_steps = max(10, args.max_steps // 10)
@@ -286,7 +340,7 @@ def train_one(
     for step in range(1, args.max_steps + 1):
         lr = cosine_lr(step, args.max_steps, args.lr, warmup_steps)
         for g in optimizer.param_groups:
-            g["lr"] = lr
+            g["lr"] = lr * float(g.get("lr_mult", 1.0))
         optimizer.zero_grad(set_to_none=True)
 
         dec_loss_acc = 0.0
@@ -318,7 +372,15 @@ def train_one(
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         optimizer.step()
         if step == 1 or step % args.log_every == 0 or step == args.max_steps:
-            rec = {"mode": mode, "step": step, "lr": round(lr, 6), "elapsed_s": round(time.perf_counter() - t0, 1), **last_parts, "decoder_loss": round(dec_loss_acc, 4)}
+            rec = {
+                "mode": mode,
+                "step": step,
+                "lr": round(lr, 6),
+                "plan_lr": round(lr * args.plan_lr_mult, 6) if mode == "lp_bd" else None,
+                "elapsed_s": round(time.perf_counter() - t0, 1),
+                **last_parts,
+                "decoder_loss": round(dec_loss_acc, 4),
+            }
             print("TRAIN", json.dumps(rec), flush=True)
 
     step_budgets = tuple(int(x) for x in args.eval_steps.split(","))
@@ -360,6 +422,7 @@ def train_one(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--init-from", type=Path, default=None, help="Optional converted diffusion checkpoint dir to fork from")
     parser.add_argument("--data", type=Path, default=None, help="Optional local/Drive dir with train.jsonl/valid.jsonl (default: openai/gsm8k)")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--modes", default="baseline,lp_bd", help="Comma-separated modes to run: baseline,lp_bd")
@@ -367,6 +430,7 @@ def main():
     parser.add_argument("--micro-batch", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--plan-lr-mult", type=float, default=10.0, help="LR multiplier for newly attached latent_plan.* modules")
     parser.add_argument("--canvas-size", type=int, default=256)
     parser.add_argument("--num-canvases", type=int, default=4)
     parser.add_argument("--max-train-blocks", type=int, default=2)
@@ -396,9 +460,10 @@ def main():
     if device.type == "cuda":
         print("GPU:", torch.cuda.get_device_name(0), flush=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    tok_src = str(args.init_from) if (args.init_from is not None and (args.init_from / "tokenizer_config.json").exists()) else args.model
+    tokenizer = AutoTokenizer.from_pretrained(tok_src)
     # Resolve distinct pad_id / eos_id via standard adapter logic
-    tmp_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype)
+    tmp_model = AutoModelForCausalLM.from_pretrained(str(args.init_from) if args.init_from is not None else args.model, dtype=dtype)
     pad_id, eos_id, stop_tokens = get_diffusion_adapter(tmp_model).resolve_special_ids(tokenizer)
     del tmp_model
 

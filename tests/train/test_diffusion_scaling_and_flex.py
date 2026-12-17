@@ -407,6 +407,78 @@ def test_chunked_ce_parity_encoder_ar_loss_and_seq_len_padding_invariance():
     assert all(torch.isfinite(p.grad).all() for p in g4.parameters() if p.grad is not None)
 
 
+def test_all_blocks_encoder_ar_full_response_coverage_with_zero_leakage():
+    """Verify EncoderARLoss covers the final clean response block with strictly zero decoder leakage."""
+    from llamafactory.train.diffusion.adapter import _PrecomputedImageFeatures
+    from llamafactory.train.diffusion.latent_plan import LPBDConfig, lp_bd_all_blocks_step
+
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+    )
+    cfg._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(cfg).eval()
+    prepare_conversion_training(model)
+
+    prompts = [torch.tensor([2, 3, 4, 5])]
+    responses = [torch.tensor([10, 11, 12, 1])]
+
+    with torch.no_grad():
+        torch.manual_seed(99)
+        _, parts_enc = diffusion_all_blocks_step(
+            model,
+            prompts,
+            responses,
+            canvas_size=4,
+            num_canvases=2,
+            pad_id=0,
+            eos_id=1,
+            max_train_blocks=2,
+            encoder_loss_weight=1.0,
+            use_self_cond=True,
+        )
+        torch.manual_seed(99)
+        _, parts_no_enc = diffusion_all_blocks_step(
+            model,
+            prompts,
+            responses,
+            canvas_size=4,
+            num_canvases=2,
+            pad_id=0,
+            eos_id=1,
+            max_train_blocks=2,
+            encoder_loss_weight=0.0,
+            use_self_cond=True,
+        )
+        torch.manual_seed(99)
+        _, parts_lpbd = lp_bd_all_blocks_step(
+            model,
+            prompts,
+            responses,
+            canvas_size=4,
+            num_canvases=2,
+            pad_id=0,
+            eos_id=1,
+            max_train_blocks=2,
+            cfg=LPBDConfig(num_slots=2, slot_dim=8, prior_layers=1, num_heads=2, encoder_loss_weight=1.0),
+            use_self_cond=True,
+        )
+
+    # 4 prompt + 4 response tokens -> 7 causal AR transitions (identical to LP-BD).
+    assert parts_enc["encoder_tokens"] == 7
+    assert parts_enc["encoder_tokens"] == parts_lpbd["encoder_tokens"]
+    # Zero leakage: including the final clean block in clean_prefix must not alter noisy decoder loss.
+    assert abs(parts_enc["decoder_loss"] - parts_no_enc["decoder_loss"]) < 1e-5
+    # Transformers 5.24+ compatibility: fallback precomputed image container exposes .to_tuple().
+    feats = _PrecomputedImageFeatures(pooler_output=(torch.zeros(2, 4),), deepstack_features=[(torch.zeros(2, 4),)])
+    assert len(feats.to_tuple()) == 2 and feats["pooler_output"] is feats.pooler_output
+
+
 def test_workflow_multimodal_truncation_guard_eos_boundary_and_optimizer_selection(tmp_path: Path):
     from types import SimpleNamespace
     from PIL import Image

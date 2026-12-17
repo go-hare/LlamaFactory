@@ -28,11 +28,13 @@ from torch import nn
 
 from .adapter import _token_embedding, _unwrap_ddp, _unwrap_model, get_diffusion_adapter
 from .loss import (
+    DiffusionHistoryCache,
     _chunk,
     _embed_distribution,
     _get_conditioner,
     _supports_logits_to_keep,
     _compute_encoder_ar_loss,
+    supports_history_kv_cache,
 )
 from .mask import AllBlocksMaskSpec, SingleBlockMaskSpec, _allow_mask, align_seq_len, uses_flex_attention
 from .objective import CanvasMeanObjective, UniformNoiseCorruption
@@ -152,6 +154,8 @@ class PlanConditioner(nn.Module):
         self.out_proj = nn.Linear(slot_dim, hidden_size, bias=False)
         # Exact zero init guarantees step-0 output is bit-identical to the pre-trained backbone.
         nn.init.zeros_(self.out_proj.weight)
+        self.last_delta_rms: float = 0.0
+        self.last_base_rms: float = 0.0
 
     def forward(
         self,
@@ -179,6 +183,9 @@ class PlanConditioner(nn.Module):
                 delta = delta * g
             else:
                 delta = delta * float(gate)
+        with torch.no_grad():
+            self.last_delta_rms = float(delta.detach().float().pow(2).mean().sqrt().item())
+            self.last_base_rms = float(canvas_embeddings.detach().float().pow(2).mean().sqrt().item())
         return canvas_embeddings + delta
 
 
@@ -771,6 +778,8 @@ def lp_bd_all_blocks_step(
         "fm_loss": float(l_fm.detach()),
         "sigreg_loss": float(l_sigreg.detach()),
         "z_post_std": float(z_post_cat.detach().float().std()),
+        "plan_delta_rms": float(lp_mod.conditioner.last_delta_rms),
+        "plan_delta_ratio": float(lp_mod.conditioner.last_delta_rms / max(lp_mod.conditioner.last_base_rms, 1e-6)),
         "trained_blocks": n_blk,
         "trained_tokens": n_blk * canvas_size,
     }
@@ -805,6 +814,8 @@ def lp_bd_sample_canvas(
     explicit_plan: torch.Tensor | None = None,
     time_gated_plan: bool = True,
     time_gate_power: float = 1.0,
+    history_cache: DiffusionHistoryCache | None = None,
+    use_kv_cache: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample one canvas conditioned on a continuous latent plan ``z_b``.
 
@@ -832,6 +843,16 @@ def lp_bd_sample_canvas(
     prompt_valid = prompt_2d != pad_id
     history_len = int(prompt_2d.shape[1])
 
+    active_cache = history_cache
+    prefill_hidden: torch.Tensor | None = None
+    if active_cache is None and use_kv_cache and supports_history_kv_cache(model):
+        active_cache = DiffusionHistoryCache(model, pad_id=pad_id)
+        captured_prefill: dict = {}
+        with _capture_final_hidden(model, captured_prefill) as hooked:
+            active_cache.prefill(prompt_2d[0])
+        if hooked and "hidden" in captured_prefill and captured_prefill["hidden"].shape[1] == history_len:
+            prefill_hidden = captured_prefill["hidden"]
+
     if plan_mode == "explicit":
         if explicit_plan is None:
             raise ValueError("explicit_plan must be provided when plan_mode='explicit'.")
@@ -855,7 +876,10 @@ def lp_bd_sample_canvas(
         z_post = lp_mod.posterior(clean_h[:, history_len : history_len + canvas_size], torch.ones_like(tgt, dtype=torch.bool))
         z_plan = z_post.unsqueeze(1).to(dtype=model_dtype)
     else:
-        clean_h, _ = _causal_clean_forward(model, prompt_2d, prompt_valid, need_logits=False)
+        if prefill_hidden is not None:
+            clean_h = prefill_hidden
+        else:
+            clean_h, _ = _causal_clean_forward(model, prompt_2d, prompt_valid, need_logits=False)
         ctx = extract_prefix_context(clean_h[0], prompt_valid[0], history_len).unsqueeze(0)
         z_hat = lp_mod.prior.sample(ctx, steps=prior_steps, cfg_scale=plan_cfg_scale)
         z_plan = z_hat.unsqueeze(1).to(dtype=model_dtype)
@@ -867,18 +891,23 @@ def lp_bd_sample_canvas(
     temp_scale = max(float(temperature), 1e-4) / 0.7
     embed_scale = adapter.embed_scale(model)
 
-    canvas_valid = torch.ones((1, canvas_size), dtype=torch.bool, device=prompt.device)
-    valid = torch.cat([prompt_valid, canvas_valid], dim=1)
-    pos = (valid.long().cumsum(dim=-1) - 1).clamp(min=0)
-    mask_spec = SingleBlockMaskSpec(
-        history_valid=prompt_valid,
-        canvas_valid=canvas_valid,
-        sliding_window=window,
-        positions=pos,
-    )
-    attn_mask = mask_spec.build_for_model(model, model_dtype)
-    keep = canvas_size if _supports_logits_to_keep(model) else None
-    extra = {"logits_to_keep": int(keep)} if keep is not None else {}
+    attn_mask = None
+    pos = None
+    keep = None
+    extra: dict = {}
+    if active_cache is None:
+        canvas_valid = torch.ones((1, canvas_size), dtype=torch.bool, device=prompt.device)
+        valid = torch.cat([prompt_valid, canvas_valid], dim=1)
+        pos = (valid.long().cumsum(dim=-1) - 1).clamp(min=0)
+        mask_spec = SingleBlockMaskSpec(
+            history_valid=prompt_valid,
+            canvas_valid=canvas_valid,
+            sliding_window=window,
+            positions=pos,
+        )
+        attn_mask = mask_spec.build_for_model(model, model_dtype)
+        keep = canvas_size if _supports_logits_to_keep(model) else None
+        extra = {"logits_to_keep": int(keep)} if keep is not None else {}
 
     for step in range(steps):
         is_final_step = (step + 1) >= steps
@@ -887,10 +916,13 @@ def lp_bd_sample_canvas(
             noise_prop = max(0.0, 1.0 - float(step) / float(max(steps, 1)))
             step_gates = torch.full((1, 1), noise_prop ** float(time_gate_power), device=prompt.device, dtype=model_dtype)
         wrapped = _PlanWrappedConditioner(self_cond, lp_mod.conditioner, z_plan, canvas_size, time_gates=step_gates)
-        tokens = torch.cat([prompt_2d, canvas], dim=1)
-        with adapter.forward_context(model, tokens, sc_embeddings, history_len, wrapped):
-            out = model(input_ids=tokens, attention_mask=attn_mask, position_ids=pos, use_cache=False, **extra)
-        logits = out.logits if keep is not None else out.logits[:, history_len : history_len + canvas_size]
+        if active_cache is not None:
+            logits = active_cache.denoise_step_logits(canvas[0], sc_embeddings=sc_embeddings, conditioner=wrapped)
+        else:
+            tokens = torch.cat([prompt_2d, canvas], dim=1)
+            with adapter.forward_context(model, tokens, sc_embeddings, history_len, wrapped):
+                out = model(input_ids=tokens, attention_mask=attn_mask, position_ids=pos, use_cache=False, **extra)
+            logits = out.logits if keep is not None else out.logits[:, history_len : history_len + canvas_size]
         if sampler == "entropy":
             next_canvas, shaped_logits, token_entropy = _commit(
                 logits,

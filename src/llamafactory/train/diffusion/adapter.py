@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import inspect
-from types import MethodType, SimpleNamespace
+from types import MethodType
 from typing import Any, Protocol
 
 import torch
@@ -551,6 +551,22 @@ def _derive_qwen3_vl_token_types(tokens_1d: torch.Tensor, base_config, mm_entry:
     return mm_type
 
 
+class _PrecomputedImageFeatures:
+    """Minimal ModelOutput-compatible container for precomputed Qwen3-VL image features."""
+
+    def __init__(self, pooler_output, deepstack_features):
+        self.pooler_output = pooler_output
+        self.deepstack_features = deepstack_features
+
+    def to_tuple(self):
+        return (self.pooler_output, self.deepstack_features)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return getattr(self, key)
+        return self.to_tuple()[key]
+
+
 class _Qwen3VLMultimodalBatch:
     """Precomputes frozen Qwen3-VL vision + DeepStack features once per batch and slices per row subset."""
 
@@ -619,7 +635,13 @@ class _Qwen3VLMultimodalBatch:
                 tuple(layer_feats[i] for i in img_indices)
                 for layer_feats in self.precomputed_image_out.deepstack_features
             ]
-            return {"mm_encoder_outputs": {"image": SimpleNamespace(pooler_output=pooler, deepstack_features=deepstack)}}
+            out_cls = type(self.precomputed_image_out)
+            if hasattr(out_cls, "to_tuple"):
+                try:
+                    return {"mm_encoder_outputs": {"image": out_cls(pooler_output=pooler, deepstack_features=deepstack)}}
+                except TypeError:
+                    pass
+            return {"mm_encoder_outputs": {"image": _PrecomputedImageFeatures(pooler_output=pooler, deepstack_features=deepstack)}}
         pv_parts = [self.per_row_pv[b] for b in indices if self.per_row_pv[b] is not None]
         grid_parts = [self.per_row_grid[b] for b in indices if self.per_row_grid[b] is not None]
         return {"pixel_values": torch.cat(pv_parts, dim=0), "image_grid_thw": torch.cat(grid_parts, dim=0)}

@@ -160,3 +160,55 @@ def test_lp_bd_training_step_gradients_and_sampling_modes():
                 prior_steps=2,
             )
             assert canvas.shape == (1, 4) and torch.isfinite(ent) and z_used.shape == (1, 1, 4, 16)
+
+
+def test_lp_bd_plan_delta_ratio_kv_cache_parity_and_lr_groups():
+    import importlib.util
+    from pathlib import Path
+
+    torch.manual_seed(31)
+    model = _tiny_qwen3("cpu").eval()
+    lp_mod = get_latent_plan_module(model, num_slots=4, slot_dim=16, prior_layers=2, num_heads=4)
+    prompts = [torch.tensor([2, 3, 4, 5])]
+    responses = [torch.tensor([10, 11, 12, 1])]
+    lp_cfg = LPBDConfig(num_slots=4, slot_dim=16, prior_layers=2, num_heads=4, zero_prob=0.0, prior_prob=0.0)
+
+    # Step 0 zero-init PlanConditioner has exact 0.0 delta ratio.
+    with torch.no_grad():
+        _, parts0 = lp_bd_all_blocks_step(
+            model, prompts, responses, canvas_size=4, num_canvases=2, pad_id=0, eos_id=1, cfg=lp_cfg, use_self_cond=False
+        )
+    assert parts0["plan_delta_ratio"] == 0.0
+
+    # Once out_proj is non-zero, plan_delta_ratio > 0 and KV-cache sampling matches uncached sampling.
+    with torch.no_grad():
+        lp_mod.conditioner.out_proj.weight.fill_(0.05)
+        _, parts1 = lp_bd_all_blocks_step(
+            model, prompts, responses, canvas_size=4, num_canvases=2, pad_id=0, eos_id=1, cfg=lp_cfg, use_self_cond=False
+        )
+    assert parts1["plan_delta_ratio"] > 0.0
+
+    for mode in ("prior", "zero"):
+        torch.manual_seed(1234)
+        c_full, e_full, z_full = lp_bd_sample_canvas(
+            model, prompts[0], steps=3, canvas_size=4, pad_id=0, plan_mode=mode, prior_steps=2, use_kv_cache=False
+        )
+        torch.manual_seed(1234)
+        c_kv, e_kv, z_kv = lp_bd_sample_canvas(
+            model, prompts[0], steps=3, canvas_size=4, pad_id=0, plan_mode=mode, prior_steps=2, use_kv_cache=True
+        )
+        torch.testing.assert_close(z_kv, z_full, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(e_kv, e_full, atol=1e-4, rtol=1e-4)
+        assert torch.equal(c_kv, c_full)
+
+    # Verify separate 10x LR parameter group builder in experiment runner.
+    script_path = Path(__file__).resolve().parents[2] / "scripts/run_qwen3_lp_bd_exp.py"
+    spec = importlib.util.spec_from_file_location("run_qwen3_lp_bd_exp", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    groups, all_params = mod.build_optimizer_param_groups(model, base_lr=1e-4, plan_lr_mult=10.0)
+    assert len(groups) == 2
+    assert groups[0]["lr"] == 1e-4 and groups[1]["lr"] == 1e-3
+    assert len(groups[0]["params"]) + len(groups[1]["params"]) == len(all_params)
+    assert len(all_params) == sum(1 for p in model.parameters() if p.requires_grad)

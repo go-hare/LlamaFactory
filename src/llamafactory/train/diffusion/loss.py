@@ -533,6 +533,7 @@ def diffusion_all_blocks_step(
     model_dtype = token_embedding.weight.dtype
 
     batch_size = len(prompts)
+    enc_w = float(encoder_loss_weight)
     first_indices = torch.arange(num_canvases, device=device) * canvas_size
 
     clean_prefix_seqs: list[torch.Tensor] = []
@@ -564,7 +565,7 @@ def diffusion_all_blocks_step(
             start_blk = 0
             n_sel = num_valid_blocks
 
-        prefix_blocks = start_blk + n_sel - 1
+        prefix_blocks = (start_blk + n_sel) if enc_w > 0.0 else (start_blk + n_sel - 1)
         prefix_len = prefix_blocks * canvas_size
         p_len = int(p.numel())
 
@@ -651,7 +652,6 @@ def diffusion_all_blocks_step(
     attn_masks = mask_spec.build_for_model(model, model_dtype)
 
     pass1_keep = max_noisy if _supports_logits_to_keep(model) else None
-    enc_w = float(encoder_loss_weight)
     pass2_keep = None if enc_w > 0.0 else pass1_keep
     signal = _compute_self_conditioning_signal(
         model,
@@ -910,7 +910,13 @@ class DiffusionHistoryCache:
         )
         self.history_valid = hist_valid
 
-    def denoise_step_logits(self, canvas: torch.Tensor, *, sc_embeddings: torch.Tensor) -> torch.Tensor:
+    def denoise_step_logits(
+        self,
+        canvas: torch.Tensor,
+        *,
+        sc_embeddings: torch.Tensor,
+        conditioner: nn.Module | None = None,
+    ) -> torch.Tensor:
         """Denoise one bidirectional canvas against the cached history without mutating the cache."""
         if self.history_valid is None:
             raise RuntimeError("DiffusionHistoryCache must be prefilled before denoise_step_logits.")
@@ -923,13 +929,13 @@ class DiffusionHistoryCache:
         allowed[:, :, :, :past_len] = self.history_valid[:, None, None, :]
 
         model_dtype = _token_embedding(self.model).weight.dtype
-        conditioner = _get_conditioner(self.model)
+        active_conditioner = _get_conditioner(self.model) if conditioner is None else conditioner
         attn_mask = self.adapter.build_attention_mask(allowed, model_dtype)
         pos = self.adapter.build_cache_canvas_positions(canvas_len, device, self._pos_state)
 
         signal = sc_embeddings.to(device=device, dtype=model_dtype)
         try:
-            with self.adapter.forward_context(self.model, canvas_2d, signal, 0, conditioner):
+            with self.adapter.forward_context(self.model, canvas_2d, signal, 0, active_conditioner):
                 out = self.model(
                     input_ids=canvas_2d,
                     attention_mask=attn_mask,
