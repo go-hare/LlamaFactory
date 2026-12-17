@@ -24,8 +24,7 @@ from llamafactory.train.diffusion.loss import (
     prepare_conversion_training,
     supports_history_kv_cache,
 )
-from llamafactory.train.diffusion.objective import CanvasMeanObjective, TailCappedObjective, resolve_objective
-from llamafactory.train.diffusion.rl import _apply_local_repetition_penalty, _commit, sample_canvas, sample_response
+from llamafactory.train.diffusion.rl import sample_canvas, sample_response
 
 
 IMG_TOK = 60
@@ -284,22 +283,7 @@ def test_history_kv_cache_exact_parity_across_steps_and_blocks(kind):
         assert torch.equal(out_cached, out_uncached)
 
 
-def test_entropy_local_repetition_penalty_and_temperature_scaling():
-    logits = torch.zeros(1, 6, 16)
-    logits[:, :, 5] = 4.0  # repeated comma-like token
-    logits[:, :, 1] = 4.0  # exempt stop token
-    canvas_comma = torch.tensor([[5, 5, 5, 5, 5, 5]], dtype=torch.long)
-    penalized = _apply_local_repetition_penalty(logits, canvas_comma, penalty=2.0, exempt_tokens=(1,))
-    # Non-stop repeated token logit 4.0 -> 2.0 at every position with >=2 matching neighbors.
-    assert float(penalized[0, 2, 5]) == pytest.approx(2.0)
-    assert float(penalized[0, 2, 1]) == pytest.approx(4.0)
-
-    # Exempt stop-token tail is never penalized.
-    canvas_eos = torch.tensor([[1, 1, 1, 1, 1, 1]], dtype=torch.long)
-    penalized_eos = _apply_local_repetition_penalty(logits, canvas_eos, penalty=2.0, exempt_tokens=(1,))
-    torch.testing.assert_close(penalized_eos, logits)
-
-    # Temperature argument scales entropy schedule without breaking default temperature=0.7.
+def test_entropy_temperature_scaling():
     model = tiny_qwen3_vl("eager")
     seen_temps = []
     from llamafactory.train.diffusion import rl as rl_mod
@@ -315,89 +299,6 @@ def test_entropy_local_repetition_penalty_and_temperature_scaling():
     assert seen_temps[0] == pytest.approx(0.4)
 
 
-def test_tail_capped_objective_balances_short_vqa_without_amplifying_short_tails():
-    obj_cap = resolve_objective("tail-capped")
-    assert isinstance(obj_cap, TailCappedObjective)
-    obj_mean = CanvasMeanObjective()
-
-    # Case 1: Long text block (240 body, 16 tail) -> 0.25*240/16 = 3.75 >= 1.0 -> IDENTICAL to canvas-mean!
-    torch.manual_seed(0)
-    logits = torch.randn(256, 32)
-    targets = torch.randint(0, 32, (256,))
-    valid = torch.ones(256, dtype=torch.bool)
-    corrupted = torch.ones(256, dtype=torch.bool)
-    loss_cap = obj_cap.compute(logits, targets, valid, corrupted, body_tokens=240, time=0.5)
-    loss_mean = obj_mean.compute(logits, targets, valid, corrupted, body_tokens=240, time=0.5)
-    torch.testing.assert_close(loss_cap, loss_mean, atol=1e-6, rtol=1e-6)
-
-    # Case 2: Short vision VQA block (32 body, 224 easy EOS tail) -> body keeps 80% total weight, not 12.5%!
-    logits_v = torch.zeros(256, 32)
-    targets_v = torch.ones(256, dtype=torch.long)
-    # Tail positions predict target with near-zero CE; body positions have uniform CE = log(32) ~= 3.4657.
-    logits_v[32:, 1] = 30.0
-    loss_v_cap = obj_cap.compute(logits_v, targets_v, valid, corrupted, body_tokens=32, time=0.5)
-    loss_v_mean = obj_mean.compute(logits_v, targets_v, valid, corrupted, body_tokens=32, time=0.5)
-    body_ce = float(torch.log(torch.tensor(32.0)))
-    assert float(loss_v_mean) == pytest.approx(body_ce * (32.0 / 256.0), rel=1e-3)
-    # Tail total weight capped to 0.25 * 32 = 8 -> body share = 32 / (32 + 8) = 0.80!
-    assert float(loss_v_cap) == pytest.approx(body_ce * 0.80, rel=1e-3)
-
-
-def test_entropy_defer_adjacent_duplicates_breaks_stutter_and_keeps_true_reduplication():
-    vocab_size = 64
-    logits = torch.full((1, 4, vocab_size), -20.0)
-    logits[0, 0, 5] = 20.0
-    logits[0, 1, 5] = 20.0
-    logits[0, 2, 3] = 20.0
-    logits[0, 3, 1] = 20.0
-
-    # Step 1: pos 0 newly changes (9 -> 5) and pos 1 simultaneously predicts 5 -> pos 1 is deferred!
-    torch.manual_seed(7)
-    canvas_noise = torch.tensor([[9, 8, 7, 6]], dtype=torch.long)
-    out1, _, _ = _commit(
-        logits,
-        canvas_noise,
-        temperature=0.5,
-        entropy_bound=0.1,
-        vocab_size=vocab_size,
-        is_final_step=False,
-        defer_adjacent_duplicates=True,
-        exempt_tokens=(1,),
-    )
-    assert int(out1[0, 0]) == 5
-    assert int(out1[0, 2]) == 3
-    assert int(out1[0, 3]) == 1
-    assert int(out1[0, 1]) != 5  # deferred to random noise on this step!
-
-    # Step 2: pos 0 is ALREADY settled as 5 -> if model still predicts [5, 5] (true reduplication), pos 1 commits!
-    out2, _, _ = _commit(
-        logits,
-        out1,
-        temperature=0.5,
-        entropy_bound=0.1,
-        vocab_size=vocab_size,
-        is_final_step=False,
-        defer_adjacent_duplicates=True,
-        exempt_tokens=(1,),
-    )
-    assert out2[0].tolist() == [5, 5, 3, 1]
-
-    # Exempt EOS tail [1, 1, 1, 1] is never deferred even on step 1.
-    eos_logits = torch.full((1, 4, vocab_size), -20.0)
-    eos_logits[:, :, 1] = 20.0
-    out_eos, _, _ = _commit(
-        eos_logits,
-        canvas_noise,
-        temperature=0.5,
-        entropy_bound=0.1,
-        vocab_size=vocab_size,
-        is_final_step=False,
-        defer_adjacent_duplicates=True,
-        exempt_tokens=(1,),
-    )
-    assert out_eos[0].tolist() == [1, 1, 1, 1]
-
-
 def test_qwen3_vl_pilot_cli_tiny_vl_all_blocks_and_resume(tmp_path):
     out = tmp_path / "qwen3_vl_full"
     cmd = [
@@ -406,17 +307,12 @@ def test_qwen3_vl_pilot_cli_tiny_vl_all_blocks_and_resume(tmp_path):
         "--tiny-vl",
         "--training-mode",
         "all-blocks",
-        "--loss-mode",
-        "tail-capped",
         "--lora-rank",
         "0",
         "--optimizer-mode",
         "gpu-fp32-master",
         "--sampler",
         "entropy",
-        "--repetition-penalty",
-        "1.15",
-        "--defer-adjacent-dup",
         "--eval-canvas",
         "8",
         "--vision-ratio",
@@ -444,14 +340,12 @@ def test_qwen3_vl_pilot_cli_tiny_vl_all_blocks_and_resume(tmp_path):
     assert (out / "checkpoint-2/COMPLETE").read_text() == "2"
     assert (out / "eval-0002.json").is_file()
 
-    # Resume from checkpoint-1 and verify tied Qwen3-VL full-param resume works cleanly!
     resumed = tmp_path / "qwen3_vl_resumed"
     cmd_res = cmd[: cmd.index("--out") + 1] + [str(resumed)] + cmd[cmd.index("--out") + 2 :] + ["--resume", str(out / "checkpoint-1")]
     res2 = subprocess.run(cmd_res, capture_output=True, text=True, timeout=180)
     assert res2.returncode == 0, res2.stdout + res2.stderr
     assert (resumed / "checkpoint-2/COMPLETE").read_text() == "2"
 
-    # Also verify lightweight --no-save-optimizer save & fresh-optimizer resume!
     light = tmp_path / "qwen3_vl_light"
     cmd_light = cmd[: cmd.index("--out") + 1] + [str(light)] + cmd[cmd.index("--out") + 2 :] + ["--no-save-optimizer"]
     res3 = subprocess.run(cmd_light, capture_output=True, text=True, timeout=180)
@@ -464,128 +358,3 @@ def test_qwen3_vl_pilot_cli_tiny_vl_all_blocks_and_resume(tmp_path):
     assert res4.returncode == 0, res4.stdout + res4.stderr
     assert "RESUME_FRESH_OPTIMIZER" in res4.stdout
     assert (light_res / "checkpoint-2/COMPLETE").read_text() == "2"
-
-
-def test_qwen3_vl_multimodal_ar_teacher_kl_and_stage15_resume(tmp_path):
-    """Verify multimodal AR-teacher top-K forward KL on mixed batches and Stage-1.5 CLI resume."""
-    student = tiny_qwen3_vl("eager", freeze_vision=True).train()
-    teacher = tiny_qwen3_vl("eager", freeze_vision=True).eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
-
-    p_img, mm = make_mm_prompt(17)
-    p_txt = torch.tensor([5, 6, 7, 8, 9, 10], dtype=torch.long)
-    r_img = torch.tensor([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 1], dtype=torch.long)
-    r_txt = torch.tensor([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 1], dtype=torch.long)
-
-    torch.manual_seed(0)
-    loss, parts = diffusion_all_blocks_step(
-        student,
-        [p_img, p_txt],
-        [r_img, r_txt],
-        canvas_size=8,
-        num_canvases=4,
-        pad_id=0,
-        eos_id=1,
-        loss_mode="tail-capped",
-        max_train_blocks=2,
-        ar_teacher=teacher,
-        kl_weight=0.5,
-        kl_topk=16,
-        kl_temp=1.0,
-        multimodal_inputs=[mm, None],
-    )
-    assert torch.isfinite(loss)
-    assert parts["kl_loss"] >= 0.0
-    loss.backward()
-    assert all(p.grad is None for p in student.model.visual.parameters())
-    assert all(p.grad is None for p in teacher.parameters())
-    assert any(p.grad is not None and torch.count_nonzero(p.grad) > 0 for p in student.model.language_model.parameters())
-
-    # End-to-end Stage-1.5 CLI check: Stage-1 checkpoint -> resume with --ar-teacher + --kl-weight 0.5 + --sampler dynamic!
-    s1_out = tmp_path / "stage1_base"
-    cmd1 = [
-        sys.executable,
-        str(SCRIPTS / "run_qwen3_conversion_pilot.py"),
-        "--tiny-vl",
-        "--lora-rank",
-        "0",
-        "--optimizer-mode",
-        "gpu-adamw",
-        "--training-mode",
-        "all-blocks",
-        "--loss-mode",
-        "tail-capped",
-        "--sampler",
-        "entropy",
-        "--no-save-optimizer",
-        "--out",
-        str(s1_out),
-        "--max-steps",
-        "1",
-        "--eval-every",
-        "1",
-        "--generation-every",
-        "1",
-        "--micro-batch",
-        "2",
-        "--grad-accum",
-        "1",
-        "--sample-steps",
-        "2",
-        "--generation-canvases",
-        "1",
-    ]
-    r1 = subprocess.run(cmd1, capture_output=True, text=True, timeout=180)
-    assert r1.returncode == 0, r1.stdout + r1.stderr
-
-    s15_out = tmp_path / "stage15_ar_kl"
-    cmd15 = [
-        sys.executable,
-        str(SCRIPTS / "run_qwen3_conversion_pilot.py"),
-        "--tiny-vl",
-        "--lora-rank",
-        "0",
-        "--optimizer-mode",
-        "gpu-adamw",
-        "--training-mode",
-        "all-blocks",
-        "--loss-mode",
-        "tail-capped",
-        "--ar-teacher",
-        "tiny",
-        "--kl-weight",
-        "0.5",
-        "--kl-topk",
-        "16",
-        "--sampler",
-        "dynamic",
-        "--confidence-threshold",
-        "0.70",
-        "--vision-ratio",
-        "0.5",
-        "--no-save-optimizer",
-        "--resume",
-        str(s1_out / "checkpoint-1"),
-        "--out",
-        str(s15_out),
-        "--max-steps",
-        "2",
-        "--eval-every",
-        "1",
-        "--generation-every",
-        "1",
-        "--micro-batch",
-        "2",
-        "--grad-accum",
-        "1",
-        "--sample-steps",
-        "4",
-        "--generation-canvases",
-        "1",
-    ]
-    r2 = subprocess.run(cmd15, capture_output=True, text=True, timeout=180)
-    assert r2.returncode == 0, r2.stdout + r2.stderr
-    assert "AR_TEACHER_LOADED" in r2.stdout
-    assert "RESUME_FRESH_OPTIMIZER" in r2.stdout
-    assert (s15_out / "checkpoint-2/COMPLETE").read_text() == "2"

@@ -62,19 +62,3 @@ def test_actual_official_fp32_execution_and_training_are_reported(shared, backen
             for key in ("parameter_difference", "exp_avg_difference", "exp_avg_sq_difference"):
                 assert np.isfinite(item[key]["max_abs"])
     assert any(value != 1.0 for value in report["updates"][0]["official_layer_scales"].values())
-
-
-def test_bf16_primitive_diagnostics_are_finite_and_do_not_patch_runtime():
-    source = os.environ.get("GEMMA_OFFICIAL_SRC")
-    if not source:
-        pytest.skip("Requires the separate JAX environment and pinned official source")
-    pytest.importorskip("jax")
-    from diagnose_diffusion_bf16 import diagnose
-    from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
-
-    original = Gemma4RMSNorm.forward
-    report = diagnose(frameworks(Path(source)))
-    assert Gemma4RMSNorm.forward is original
-    assert report["production_math_changed"] is False
-    assert report["probes"]["rms_norm"]["max_abs"] > 0
-    assert all(item["actual_finite"] and item["official_finite"] for item in report["probes"].values())

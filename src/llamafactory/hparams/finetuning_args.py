@@ -612,18 +612,6 @@ class FinetuningArguments(
         default=None,
         metadata={"help": "Number of steps to stop training if the `metric_for_best_model` does not improve."},
     )
-    rl_steps: int = field(
-        default=0,
-        metadata={"help": "Diffusion SD-RL steps after SFT. 0 keeps SFT only."},
-    )
-    rl_teacher_steps: int = field(
-        default=8,
-        metadata={"help": "Max denoising steps for the online teacher trajectory."},
-    )
-    rl_student_steps: int = field(
-        default=2,
-        metadata={"help": "Denoising steps the student is trained to match the teacher in."},
-    )
     diffusion_master_weights: bool = field(
         default=True,
         metadata={"help": "Use CPU FP32 master weights and moments (MasterAdamW) when diffusion parameters are BF16."},

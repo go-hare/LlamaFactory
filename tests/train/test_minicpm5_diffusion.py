@@ -15,8 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from llamafactory.train.diffusion.adapter import StandardCausalAdapter, get_diffusion_adapter
 from llamafactory.train.diffusion.loss import _get_conditioner, diffusion_all_blocks_step, prepare_conversion_training
 from llamafactory.train.diffusion.precision import GpuMasterAdamW
-from run_qwen3_conversion_pilot import LazyQwen3Split, resolve_special_ids
-from run_single_sample_controls import load_model_weights, save_checkpoint
+from run_qwen3_conversion_pilot import LazyQwen3Split, load_model_weights, resolve_special_ids, save_checkpoint
 
 
 class _FakeMiniCPM5Tokenizer:

@@ -26,14 +26,11 @@ def parse_args():
     parser.add_argument("--prompt", type=str, default="Explain in 3 concise bullet points how block-diffusion language models work.")
     parser.add_argument("--image", type=str, default=None, help="Optional image path for multimodal VLM inference")
     parser.add_argument("--max-image-side", type=int, default=768)
-    parser.add_argument("--sampler", choices=["contiguous", "dynamic", "frontier", "entropy"], default="contiguous")
-    parser.add_argument("--canvas-size", type=int, default=64)
+    parser.add_argument("--sampler", choices=["entropy", "ddim"], default="entropy")
+    parser.add_argument("--canvas-size", type=int, default=256)
     parser.add_argument("--max-blocks", type=int, default=10)
-    parser.add_argument("--steps", type=int, default=64, help="Max denoising steps per block (contiguous/dynamic early-exit automatically)")
-    parser.add_argument("--tau", type=float, default=0.50, help="Raw T=1.0 confidence threshold for parallel decoding")
-    parser.add_argument("--window", type=int, default=32, help="Lookahead window for dynamic parallel decoding")
-    parser.add_argument("--temperature", type=float, default=0.5)
-    parser.add_argument("--repetition-penalty", type=float, default=1.15)
+    parser.add_argument("--steps", type=int, default=64, help="Max denoising steps per block")
+    parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--benchmark-ar", action="store_true", help="Also run standard AR model.generate() baseline for speedup comparison")
     return parser.parse_args()
@@ -90,8 +87,6 @@ def main():
             temperature=args.temperature,
             multimodal_input=mm_in,
             use_kv_cache=True,
-            confidence_threshold=args.tau,
-            tokenizer=tok,
         )
     if device == "cuda":
         torch.cuda.synchronize()
@@ -111,18 +106,13 @@ def main():
             temperature=args.temperature,
             multimodal_input=mm_in,
             use_kv_cache=True,
-            repetition_penalty=args.repetition_penalty,
-            defer_adjacent_duplicates=True,
-            confidence_threshold=args.tau,
-            frontier_window=args.window,
-            tokenizer=tok,
         )
     if device == "cuda":
         torch.cuda.synchronize()
     dt = max(time.perf_counter() - t0, 1e-6)
     n_tok = int(out_ids.numel())
     text = tok.decode(out_ids.tolist(), skip_special_tokens=False)
-    print(f"=== DIFFUSION ({args.sampler}, canvas={args.canvas_size}, tau={args.tau}) ===")
+    print(f"=== DIFFUSION ({args.sampler}, canvas={args.canvas_size}) ===")
     print(f"tokens={n_tok}  seconds={dt:.2f}s  speed={n_tok / dt:.1f} tok/s")
     print(text)
 

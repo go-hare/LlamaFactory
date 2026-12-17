@@ -1,4 +1,4 @@
-"""Mathematical parity, zero-leakage, and AR-teacher KL distillation tests for all-blocks training."""
+"""Mathematical parity, zero-leakage, and end-to-end tests for pure staircase all-blocks training."""
 
 from __future__ import annotations
 
@@ -7,16 +7,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from llamafactory.train.diffusion.loss import (
     _build_all_blocks_mask,
-    _compute_ar_teacher_topk,
     _diffusion_forward,
     _gemma_masks,
-    _topk_forward_kl,
     denoise_step_logits,
     diffusion_all_blocks_step,
     prepare_conversion_training,
@@ -46,7 +43,6 @@ def test_all_blocks_matches_single_block_forwards_exactly():
     C = 8
     pad_id = 0
 
-    # Two ragged rows: row 0 has prompt len 5 and 3 blocks; row 1 has prompt len 9 and 2 blocks.
     p0 = torch.tensor([11, 12, 13, 14, 15], dtype=torch.long)
     clean0 = torch.tensor(list(range(20, 20 + 3 * C)), dtype=torch.long)
     noisy0 = torch.tensor(list(range(60, 60 + 3 * C)), dtype=torch.long)
@@ -55,7 +51,6 @@ def test_all_blocks_matches_single_block_forwards_exactly():
     clean1 = torch.tensor(list(range(40, 40 + 2 * C)), dtype=torch.long)
     noisy1 = torch.tensor(list(range(90, 90 + 2 * C)), dtype=torch.long)
 
-    # Clean prefixes drop the last block of each row: row 0 keeps 2 blocks, row 1 keeps 1 block.
     pref0 = torch.cat([p0, clean0[: 2 * C]])
     pref1 = torch.cat([p1, clean1[: 1 * C]])
     max_clean = max(pref0.numel(), pref1.numel())
@@ -90,7 +85,6 @@ def test_all_blocks_matches_single_block_forwards_exactly():
     with torch.no_grad():
         batched = _diffusion_forward(model, tokens, zero_sc, max_clean, masks, pos_ids, logits_to_keep=max_noisy).logits
 
-        # Compare every block of both rows against standalone single-block denoise_step_logits.
         zero_one = torch.zeros((1, C, 32), dtype=torch.float32)
         for b, (p, clean, noisy, n_blk) in enumerate(((p0, clean0, noisy0, 3), (p1, clean1, noisy1, 2))):
             for k in range(n_blk):
@@ -108,7 +102,6 @@ def test_all_blocks_zero_future_and_current_clean_leakage():
     p = torch.tensor([5, 6, 7, 8], dtype=torch.long)
     clean_a = torch.tensor(list(range(10, 10 + 2 * C)), dtype=torch.long)
     clean_b = clean_a.clone()
-    # Mutate clean block 1 (indices C..2C-1): noisy block 0 and noisy block 1 MUST NOT see it!
     clean_b[C:] = 99
     noisy = torch.tensor(list(range(50, 50 + 3 * C)), dtype=torch.long)
 
@@ -127,40 +120,14 @@ def test_all_blocks_zero_future_and_current_clean_leakage():
 
     out_a = _run(clean_a)
     out_b = _run(clean_b)
-    # Noisy block 0 (0:C) and noisy block 1 (C:2C) cannot see clean block 1 -> exact 0.0 diff!
     assert (out_a[: 2 * C] - out_b[: 2 * C]).abs().max().item() == 0.0
-    # Noisy block 2 (2C:3C) DOES see clean block 1 -> must differ!
     assert (out_a[2 * C :] - out_b[2 * C :]).abs().max().item() > 1e-3
 
 
-def test_topk_kl_properties_and_ar_teacher_body_only_masking():
-    """Top-K forward KL is >= 0, zero at exact match, and ignores eos-padded tail tokens."""
-    torch.manual_seed(0)
-    t_logits = torch.randn(10, 64)
-    top_vals, top_idx = torch.topk(t_logits, k=16, dim=-1)
-    top_p = torch.softmax(top_vals, dim=-1)
-
-    # Non-negativity on random student logits.
-    s_logits = torch.randn(10, 64)
-    kl_rand = _topk_forward_kl(s_logits, top_p, top_idx, kl_temp=1.0)
-    assert (kl_rand >= -1e-6).all()
-    assert kl_rand.mean().item() > 0.1
-
-    # Exact match on top-K support with -inf elsewhere -> 0.0 KL.
-    exact = torch.full((10, 64), -1e9)
-    exact.scatter_(-1, top_idx, top_vals)
-    kl_exact = _topk_forward_kl(exact, top_p, top_idx, kl_temp=1.0)
-    assert kl_exact.abs().max().item() < 1e-5
-
-    # Full step with frozen AR teacher: gradients flow to student only, teacher stays untouched.
-    student = _tiny_qwen3(seed=11)
-    teacher = _tiny_qwen3(seed=22)
-    for param in teacher.parameters():
-        param.requires_grad_(False)
-    student.train()
-
+def test_all_blocks_step_backward_and_cli_tiny_smoke(tmp_path: Path):
+    """End-to-end pure all-blocks training step and CLI smoke test without distillation."""
+    student = _tiny_qwen3(seed=11).train()
     prompts = [torch.tensor([10, 11, 12, 13]), torch.tensor([14, 15, 16, 17, 18])]
-    # Row 0 has 10 body tokens (6 tail EOS pads in block 0); row 1 spans 2 blocks (20 body tokens).
     responses = [torch.tensor([20, 21, 22, 23, 24, 25, 26, 27, 28, 1]), torch.tensor(list(range(30, 49)) + [1])]
 
     torch.manual_seed(123)
@@ -174,25 +141,13 @@ def test_topk_kl_properties_and_ar_teacher_body_only_masking():
         eos_id=1,
         diagnostics=True,
         max_train_blocks=4,
-        ar_teacher=teacher,
-        kl_weight=0.5,
-        kl_topk=32,
-        kl_temp=1.0,
     )
     assert torch.isfinite(loss)
-    assert parts["trained_blocks"] == 3  # 1 block for row 0 + 2 blocks for row 1
+    assert parts["trained_blocks"] == 3
     assert parts["trained_tokens"] == 48
-    assert parts["kl_loss"] > 0.0
-    assert parts["ce_loss"] > 0.0
-    assert abs(parts["decoder_loss"] - (parts["ce_loss"] + 0.5 * parts["kl_loss"])) < 1e-4
-
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in student.parameters())
-    assert all(p.grad is None for p in teacher.parameters())
 
-
-def test_all_blocks_cli_tiny_smoke(tmp_path: Path):
-    """End-to-end smoke test of run_qwen3_conversion_pilot.py with all-blocks + AR teacher KL."""
     out_dir = tmp_path / "all_blocks_run"
     root = Path(__file__).resolve().parents[2]
     cmd = [
@@ -205,12 +160,6 @@ def test_all_blocks_cli_tiny_smoke(tmp_path: Path):
         "all-blocks",
         "--max-train-blocks",
         "4",
-        "--ar-teacher",
-        "tiny",
-        "--kl-weight",
-        "0.5",
-        "--kl-topk",
-        "32",
         "--data-offset",
         "1",
         "--lora-rank",
@@ -232,7 +181,6 @@ def test_all_blocks_cli_tiny_smoke(tmp_path: Path):
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    assert "AR_TEACHER_LOADED" in res.stdout
     assert "QWEN3_PILOT_DONE" in res.stdout
     assert (out_dir / "checkpoint-2" / "COMPLETE").is_file()
 
@@ -240,5 +188,4 @@ def test_all_blocks_cli_tiny_smoke(tmp_path: Path):
     assert len(train_lines) == 2
     for rec in train_lines:
         assert rec["trained_blocks"] >= 2
-        assert rec["kl_loss"] > 0.0
-        assert rec["ce_loss"] > 0.0
+        assert rec["loss"] > 0.0

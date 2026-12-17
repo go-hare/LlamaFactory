@@ -8,9 +8,11 @@ import json
 import math
 import random
 import re
+import shutil
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -21,8 +23,6 @@ from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from run_single_sample_controls import fresh_destination, load_model_weights, preflight, save_checkpoint, write_json
-from validate_diffusion_conversion import ByteTokenizer, preserve_rng
 
 from llamafactory.train.diffusion.adapter import get_diffusion_adapter, load_diffusion_backbone
 from llamafactory.train.diffusion.loss import (
@@ -35,6 +35,181 @@ from llamafactory.train.diffusion.loss import (
     supports_history_kv_cache,
 )
 from llamafactory.train.diffusion.rl import sample_canvas, sample_response
+
+
+class ByteTokenizer:
+    bos_token = "<bos>"
+    pad_token_id = 0
+
+    def encode(self, s, **kwargs):
+        del kwargs
+        return [x + 3 for x in s.encode()]
+
+    def decode(self, ids, **kwargs):
+        del kwargs
+        return bytes(x - 3 for x in ids if 3 <= x < 259).decode(errors="replace")
+
+
+@contextmanager
+def preserve_rng():
+    cpu = torch.get_rng_state()
+    cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    py = random.getstate()
+    try:
+        yield
+    finally:
+        torch.set_rng_state(cpu)
+        if cuda is not None:
+            torch.cuda.set_rng_state_all(cuda)
+        random.setstate(py)
+
+
+def write_json(path: Path, data) -> None:
+    temporary = path.with_suffix(path.suffix + ".writing")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def fresh_destination(out: Path) -> None:
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise RuntimeError(
+            "Output already exists. Choose a fresh empty --out, including for --resume; nothing overwritten"
+        )
+
+
+def preflight(tiny: bool = False, out: Path | None = None) -> dict:
+    if tiny:
+        return {"mode": "tiny_cpu", "checks": "execution only"}
+    if not torch.cuda.is_available():
+        raise RuntimeError("No CUDA GPU. No model download or training started.")
+    free, total = torch.cuda.mem_get_info()
+    info = {"gpu": torch.cuda.get_device_name(), "total_gib": total / 1024**3, "free_gib": free / 1024**3}
+    if info["total_gib"] < 75 or info["free_gib"] < 45:
+        raise RuntimeError(f"Requires an idle 80GB-class GPU. Found {info}. No training started.")
+    import psutil
+
+    cpu_free = psutil.virtual_memory().available / 1024**3
+    local_free = shutil.disk_usage(Path.cwd()).free / 1024**3
+    destination = Path(out) if out is not None else Path.cwd()
+    while not destination.exists():
+        destination = destination.parent
+    output_free = shutil.disk_usage(destination).free / 1024**3
+    info.update(cpu_free_gib=cpu_free, local_disk_free_gib=local_free, output_disk_free_gib=output_free)
+    if cpu_free < 32 or local_free < 40 or output_free < 100:
+        raise RuntimeError(
+            f"Requires >=32 GiB free host RAM, >=40 GiB local disk and >=100 GiB checkpoint disk. Found {info}."
+        )
+    return info
+
+
+def load_model_weights(model, checkpoint: Path) -> None:
+    from safetensors import safe_open
+
+    index = checkpoint / "model.safetensors.index.json"
+    mapping = json.loads(index.read_text())["weight_map"] if index.exists() else None
+    names = sorted(set(mapping.values())) if mapping is not None else ["model.safetensors"]
+    expected = model.state_dict()
+    observed = {}
+    for name in names:
+        if Path(name).name != name:
+            raise RuntimeError(f"Invalid checkpoint shard filename: {name}")
+        with safe_open(str(checkpoint / name), framework="pt", device="cpu") as shard:
+            for key in shard.keys():
+                if key in observed:
+                    raise RuntimeError(f"Duplicate checkpoint key: {key}")
+                observed[key] = name
+                if key in expected and tuple(shard.get_slice(key).get_shape()) != tuple(expected[key].shape):
+                    raise RuntimeError(f"Invalid checkpoint weight shape: {key}")
+    if mapping is not None and observed != mapping:
+        raise RuntimeError("Checkpoint shard contents disagree with weight index")
+    missing = set(expected) - set(observed)
+    unexpected = set(observed) - set(expected)
+    allowed = set()
+    if model.lm_head.weight is model.get_input_embeddings().weight:
+        tied = {
+            name for name, param in model.named_parameters(remove_duplicate=False) if param is model.lm_head.weight
+        }
+        if tied - missing:
+            allowed = tied
+    if missing - allowed or unexpected:
+        raise RuntimeError(f"Invalid checkpoint weights: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+    with torch.no_grad():
+        for name in names:
+            with safe_open(str(checkpoint / name), framework="pt", device="cpu") as shard:
+                for key in shard.keys():
+                    expected[key].copy_(shard.get_tensor(key))
+
+
+def save_checkpoint(
+    model,
+    tokenizer,
+    optimizer,
+    out: Path,
+    state: dict,
+    *,
+    keep: int = 2,
+    save_optimizer: bool = True,
+    max_shard_size: str = "2GB",
+    hf_repo: str | None = None,
+    processor=None,
+) -> None:
+    from safetensors.torch import save_file
+
+    if keep < 1:
+        raise ValueError("keep must be >= 1")
+    step = state["global_step"]
+    staging = out / f".checkpoint-{step}.writing"
+    target = out / f"checkpoint-{step}"
+    if staging.exists() or target.exists():
+        raise FileExistsError(f"Checkpoint destination already exists: {target}. Nothing overwritten.")
+    staging.mkdir()
+    try:
+        model.save_pretrained(staging, max_shard_size=max_shard_size)
+    except TypeError:
+        model.save_pretrained(staging)
+    if processor is not None and hasattr(processor, "save_pretrained"):
+        processor.save_pretrained(staging)
+    elif hasattr(tokenizer, "save_pretrained"):
+        tokenizer.save_pretrained(staging)
+    save_file(
+        {k: v.detach().cpu().contiguous() for k, v in _get_conditioner(model).state_dict().items()},
+        str(staging / "self_conditioner.safetensors"),
+    )
+    state = dict(
+        state,
+        optimizer=optimizer.state_dict() if save_optimizer else None,
+        cpu_rng=torch.get_rng_state(),
+        cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        python_rng=random.getstate(),
+    )
+    torch.save(state, staging / "diagnostic_state.pt")
+    (staging / "COMPLETE").write_text(str(step))
+    staging.rename(target)
+    write_json(out / "latest_checkpoint.json", {"path": str(target)})
+    print("CHECKPOINT_COMPLETE", target, flush=True)
+    if hf_repo:
+        try:
+            from huggingface_hub import HfApi
+
+            api = HfApi()
+            api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+            api.upload_folder(
+                folder_path=str(target),
+                repo_id=hf_repo,
+                repo_type="model",
+                path_in_repo=target.name,
+                ignore_patterns=["README.md"],
+                commit_message=f"Checkpoint step {step}",
+            )
+            print("HF_CHECKPOINT_UPLOADED", f"{hf_repo}/{target.name}", flush=True)
+        except Exception as exc:
+            print("HF_CHECKPOINT_UPLOAD_FAILED", f"{hf_repo}/{target.name}", repr(exc), flush=True)
+    checkpoints = sorted(
+        [p for p in out.glob("checkpoint-*") if (p / "COMPLETE").is_file()],
+        key=lambda p: int(p.name.split("-")[-1]),
+    )
+    for previous in checkpoints[:-keep]:
+        shutil.rmtree(previous)
 
 
 _TURN_RE = re.compile(r"<\|turn>(system|user|model)\n(.*?)<turn\|>", re.DOTALL)
@@ -84,19 +259,6 @@ def resolve_special_ids(tokenizer) -> tuple[int, int, tuple[int, ...]]:
     if not stop_tokens:
         stop_tokens = (eos_id,)
     return int(pad_id), int(eos_id), stop_tokens
-
-
-def resolve_mask_id(tokenizer, vocab_size: int, *, pad_id: int, eos_id: int) -> int:
-    """Resolve a dedicated absorbing [MASK] token id without colliding with pad/eos."""
-    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
-    for tok in ("<|mask|>", "<mask>", "[MASK]", "<|fim_middle|>"):
-        tid = vocab.get(tok)
-        if isinstance(tid, int) and tid not in (pad_id, eos_id):
-            return tid
-    candidate = vocab_size - 1
-    while candidate in (pad_id, eos_id) and candidate > 0:
-        candidate -= 1
-    return candidate
 
 
 class LazyQwen3Split:
@@ -360,10 +522,6 @@ def sample_pilot_response(
     stop_set = set(stop_tokens)
     vocab_size = int(getattr(getattr(model.config, "text_config", model.config), "vocab_size", 0) or model.config.vocab_size)
     use_kv = bool(settings.get("use_kv_cache", True)) and supports_history_kv_cache(model)
-    rep_pen = float(settings.get("repetition_penalty", 1.0))
-    defer_dup = bool(settings.get("defer_adjacent_dup", False))
-    conf_tau = float(settings.get("confidence_threshold", 0.70))
-    f_win = int(settings.get("frontier_window", 32))
     gen_canvas = int(settings.get("eval_canvas") or 0) or int(settings["canvas"])
     history_cache = None
     if use_kv:
@@ -381,18 +539,9 @@ def sample_pilot_response(
                 canvas_size=gen_canvas,
                 pad_id=pad_id,
                 vocab_size=vocab_size,
-                sampler=settings.get("sampler", "ddim"),
+                sampler=settings.get("sampler", "entropy"),
                 temperature=settings.get("sample_temperature", 0.7),
-                protect_stop_tokens=stop_tokens if settings.get("protect_stop_time", 0.75) > 0 else (),
-                protect_stop_time=settings.get("protect_stop_time", 0.75),
-                mask_id=settings.get("mask_id"),
-                remask_eta=settings.get("remask_eta", 0.08),
                 history_cache=history_cache,
-                repetition_penalty=rep_pen,
-                exempt_tokens=stop_tokens,
-                defer_adjacent_duplicates=defer_dup,
-                confidence_threshold=conf_tau,
-                frontier_window=f_win,
             )
             row = canvas[0]
             hit_idx = next((idx for idx, tid in enumerate(row.tolist()) if tid in stop_set), None)
@@ -407,16 +556,9 @@ def sample_pilot_response(
                 pad_id=pad_id,
                 stop_tokens=stop_tokens,
                 vocab_size=vocab_size,
-                sampler=settings.get("sampler", "ddim"),
+                sampler=settings.get("sampler", "entropy"),
                 temperature=settings.get("sample_temperature", 0.7),
-                protect_stop_time=settings.get("protect_stop_time", 0.75),
-                mask_id=settings.get("mask_id"),
-                remask_eta=settings.get("remask_eta", 0.08),
                 multimodal_input=multimodal_input,
-                repetition_penalty=rep_pen,
-                defer_adjacent_duplicates=defer_dup,
-                confidence_threshold=conf_tau,
-                frontier_window=f_win,
             )
         chunks.append(chunk)
         tot_tok = sum(len(c) for c in chunks)
@@ -463,10 +605,7 @@ def evaluate(model, tokenizer, splits, plan, settings, out, step, generate, *, p
             for noise in (0.1, 0.5, 1.0):
                 torch.manual_seed(90000 + item["row"] * 100 + item["block"] * 10 + int(noise * 10))
                 changed = torch.rand(canvas, device=device) < noise
-                if settings.get("corruption_mode") == "mask":
-                    corrupt_fill = torch.full((canvas,), int(settings["mask_id"]), dtype=torch.long, device=device)
-                else:
-                    corrupt_fill = torch.randint(0, vocab, (canvas,), device=device)
+                corrupt_fill = torch.randint(0, vocab, (canvas,), device=device)
                 noisy = torch.where(changed, corrupt_fill, clean)
                 logits = denoise_logits(model, history, noisy, pad_id=pad_id, multimodal_input=mm_in)[0]
                 ce = F.cross_entropy(logits.float(), clean, reduction="none")
@@ -713,23 +852,9 @@ def arguments():
     parser.add_argument("--generation-canvases", type=int, default=18)
     parser.add_argument("--generation-seconds", type=int, default=120)
     parser.add_argument("--sample-steps", type=int, default=64)
-    parser.add_argument("--sampler", choices=["ddim", "mask", "remdm", "rcd", "entropy", "frontier", "dynamic"], default="ddim")
-    parser.add_argument("--confidence-threshold", type=float, default=0.70, help="Raw T=1.0 confidence threshold for dynamic sampler")
-    parser.add_argument("--frontier-window", type=int, default=32, help="Lookahead window for dynamic sampler")
-    parser.add_argument("--residual-mode", choices=["standard", "rcd"], default="standard")
-    parser.add_argument("--remask-eta", type=float, default=0.08)
+    parser.add_argument("--sampler", choices=["entropy", "ddim"], default="entropy")
     parser.add_argument("--eval-only", action="store_true")
-    parser.add_argument("--corruption-mode", choices=["uniform", "mask"], default="uniform")
-    parser.add_argument(
-        "--loss-mode",
-        choices=["canvas-mean", "tail-capped", "corrupted-only", "corrupted-only-weighted", "body-tail-balanced"],
-        default="canvas-mean",
-    )
-    parser.add_argument("--time-min", type=float, default=None)
-    parser.add_argument("--time-max", type=float, default=None)
-    parser.add_argument("--mask-id", type=int, default=None)
     parser.add_argument("--sample-temperature", type=float, default=0.7)
-    parser.add_argument("--protect-stop-time", type=float, default=0.75)
     parser.add_argument("--lora-rank", type=int, default=64, help="0 for full-parameter training; >0 for all-linear LoRA")
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--lr-scheduler", choices=["cosine", "constant"], default="cosine")
@@ -742,10 +867,6 @@ def arguments():
     )
     parser.add_argument("--training-mode", choices=["single-block", "all-blocks"], default="single-block")
     parser.add_argument("--max-train-blocks", type=int, default=6, help="Max contiguous blocks per row in all-blocks mode")
-    parser.add_argument("--ar-teacher", type=str, default=None, help="Frozen AR teacher model for top-K soft-logit KL distillation")
-    parser.add_argument("--kl-weight", type=float, default=0.0, help="Weight on AR teacher forward KL loss (body tokens only)")
-    parser.add_argument("--kl-topk", type=int, default=64, help="Top-K vocabulary entries kept from AR teacher distribution")
-    parser.add_argument("--kl-temp", type=float, default=1.0, help="Temperature for AR teacher KL distillation")
     parser.add_argument("--data-offset", type=int, default=0, help="Row schedule offset to skip previously trained rows")
     parser.add_argument("--init-self-conditioner", type=Path, default=None, help="Preload unwrapped SelfConditioner weights before LoRA")
     parser.add_argument("--cudnn-sdp", action="store_true", help="Prefer CUDNN SDPA over slower mem-efficient SDPA (Blackwell)")
@@ -753,8 +874,6 @@ def arguments():
     parser.add_argument("--vision-ratio", type=float, default=0.25, help="Fraction of training rows sampled from --vision-data when provided")
     parser.add_argument("--unfreeze-vision", action="store_true", help="Train vision encoder instead of keeping it frozen")
     parser.add_argument("--no-kv-cache", action="store_true", help="Disable History KV Cache during generation evaluation")
-    parser.add_argument("--repetition-penalty", type=float, default=1.0, help="Local neighbor repetition penalty during sampling (>1.0 dampens comma runs)")
-    parser.add_argument("--defer-adjacent-dup", action="store_true", help="Defer same-step adjacent duplicate commits by 1 step to eliminate parallel stuttering")
     parser.add_argument("--eval-canvas", type=int, default=0, help="Optional smaller canvas size during generation eval (e.g. 64 or 128; 0 = training canvas)")
     parser.add_argument("--no-save-optimizer", action="store_true", help="Omit optimizer state from checkpoints (~9GB vs ~55GB; prevents Google Drive FUSE upload stalls)")
     parser.add_argument("--hf-repo", type=str, default=None, help="Optional private HF model repo to synchronously upload each checkpoint (e.g. user/qwen3-vl-4b-diff)")
@@ -774,8 +893,6 @@ def main():
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cuda.enable_mem_efficient_sdp(False)
         torch.backends.cuda.enable_math_sdp(True)
-    if args.ar_teacher and args.kl_weight > 0.0 and args.training_mode != "all-blocks":
-        raise ValueError("--ar-teacher with --kl-weight > 0 requires --training-mode all-blocks")
     fresh_destination(args.out)
     hardware = preflight(is_tiny, args.out)
     print("PREFLIGHT", hardware, flush=True)
@@ -809,28 +926,7 @@ def main():
                 splits["vision_valid"] = v_splits["valid"]
             print("VISION_DATA_LOADED", {k: len(v) for k, v in v_splits.items()}, flush=True)
 
-    ar_teacher = None
-    if args.ar_teacher and args.kl_weight > 0.0 and not args.eval_only:
-        if args.tiny_vl:
-            ar_teacher, _, _ = tiny_vl_setup()
-            ar_teacher = ar_teacher.to(next(model.parameters()).device).eval()
-        elif args.tiny:
-            ar_teacher, _, _ = tiny_setup()
-            ar_teacher = ar_teacher.to(next(model.parameters()).device).eval()
-        else:
-            ar_teacher, _, _, _ = load_diffusion_backbone(args.ar_teacher, dtype=torch.bfloat16, device="cuda")
-            ar_teacher = ar_teacher.eval()
-        for param in ar_teacher.parameters():
-            param.requires_grad_(False)
-        print("AR_TEACHER_LOADED", {"model": args.ar_teacher, "kl_weight": args.kl_weight, "kl_topk": args.kl_topk, "kl_temp": args.kl_temp}, flush=True)
-
     pad_id, eos_id, stop_tokens = adapter.resolve_special_ids(tokenizer)
-    vocab_size = int(getattr(getattr(model.config, "text_config", model.config), "vocab_size", 0) or model.config.vocab_size)
-    mask_id = (
-        int(args.mask_id)
-        if args.mask_id is not None
-        else resolve_mask_id(tokenizer, vocab_size, pad_id=pad_id, eos_id=eos_id)
-    )
     prepare_conversion_training(model)
     if freeze_vision:
         frozen_vis = adapter.freeze_vision(model)
@@ -873,7 +969,6 @@ def main():
         capacity=18,
         pad_id=pad_id,
         eos_id=eos_id,
-        mask_id=mask_id,
         stop_tokens=list(stop_tokens),
         use_kv_cache=not bool(args.no_kv_cache),
         adapter=adapter.name,
@@ -890,8 +985,8 @@ def main():
         if not (args.resume / "COMPLETE").is_file():
             raise RuntimeError("Incomplete checkpoint")
         restored = torch.load(args.resume / "diagnostic_state.pt", map_location="cpu", weights_only=False)
-        if args.eval_only or args.residual_mode == "rcd":
-            compat_keys = ("model", "lora_rank", "pad_id", "eos_id", "mask_id", "corruption_mode")
+        if args.eval_only:
+            compat_keys = ("model", "lora_rank", "pad_id", "eos_id")
             if any(restored["settings"].get(k) != settings.get(k) for k in compat_keys):
                 raise RuntimeError("Checkpoint model/tokenizer settings differ; cannot load")
         elif restored["settings"] != settings:
@@ -969,7 +1064,6 @@ def main():
             for group in optimizer.param_groups:
                 group["lr"] = lr
             records, loss_sum = [], 0.0
-            ce_loss_sum, kl_loss_sum = 0.0, 0.0
             trained_blocks_sum, trained_tokens_sum = 0, 0
             effective_batch = max(1, args.grad_accum * args.micro_batch)
             step_items = []
@@ -1036,18 +1130,8 @@ def main():
                         num_canvases=18,
                         pad_id=pad_id,
                         eos_id=eos_id,
-                        time_min=args.time_min,
-                        time_max=args.time_max,
                         diagnostics=True,
-                        loss_mode=args.loss_mode,
-                        corruption_mode=args.corruption_mode,
-                        mask_id=mask_id,
                         max_train_blocks=args.max_train_blocks,
-                        ar_teacher=ar_teacher,
-                        kl_weight=args.kl_weight,
-                        kl_topk=args.kl_topk,
-                        kl_temp=args.kl_temp,
-                        residual_mode=args.residual_mode,
                         multimodal_inputs=mm_arg,
                     )
                     trained_blocks_sum += int(parts.get("trained_blocks", 0))
@@ -1061,13 +1145,7 @@ def main():
                         num_canvases=18,
                         pad_id=pad_id,
                         eos_id=eos_id,
-                        time_min=args.time_min,
-                        time_max=args.time_max,
                         diagnostics=True,
-                        loss_mode=args.loss_mode,
-                        corruption_mode=args.corruption_mode,
-                        mask_id=mask_id,
-                        residual_mode=args.residual_mode,
                         multimodal_inputs=mm_arg,
                     )
                     trained_blocks_sum += len(chunk)
@@ -1075,8 +1153,6 @@ def main():
                 weight = len(chunk) / effective_batch
                 (loss * weight).backward()
                 loss_sum += float(loss.detach()) * weight
-                ce_loss_sum += float(parts.get("ce_loss", float(loss.detach()))) * weight
-                kl_loss_sum += float(parts.get("kl_loss", 0.0)) * weight
                 for item, diag in zip(chunk, parts["rows"]):
                     records.append(dict(row=item[1], **diag))
             norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
@@ -1085,8 +1161,6 @@ def main():
             record = {
                 "step": step,
                 "loss": loss_sum,
-                "ce_loss": ce_loss_sum,
-                "kl_loss": kl_loss_sum,
                 "trained_blocks": trained_blocks_sum,
                 "trained_tokens": trained_tokens_sum,
                 "grad": float(norm),

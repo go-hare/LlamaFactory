@@ -15,7 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import run_qwen3_conversion_pilot as qpilot
 
-from llamafactory.train.diffusion.adapter import Gemma4Adapter, StandardCausalAdapter, get_diffusion_adapter
+from llamafactory.train.diffusion.adapter import StandardCausalAdapter, get_diffusion_adapter
 from llamafactory.train.diffusion.loss import (
     _embed_distribution,
     _get_conditioner,
@@ -24,12 +24,6 @@ from llamafactory.train.diffusion.loss import (
     diffusion_batch_step,
     prepare_conversion_training,
 )
-from llamafactory.train.diffusion.objective import (
-    MaskTokenCorruption,
-    resolve_corruption,
-    resolve_objective,
-)
-from llamafactory.train.diffusion.rl import _ddim_step
 
 
 def tiny_qwen3(attn: str = "eager") -> Qwen3ForCausalLM:
@@ -87,50 +81,6 @@ def test_qwen3_diffusion_backward_updates_self_conditioner():
     assert torch.isfinite(loss)
     cond = _get_conditioner(model)
     assert any(p.grad is not None and torch.count_nonzero(p.grad) > 0 for p in cond.parameters())
-
-
-def test_pluggable_mask_corruption_and_corrupted_only_objective():
-    model = tiny_qwen3().train()
-    mask_id = 63
-    loss, _ = diffusion_batch_step(
-        model,
-        [torch.tensor([2, 3, 4])],
-        [torch.tensor([10, 11, 12, 13, 14])],
-        canvas_size=4,
-        num_canvases=2,
-        pad_id=0,
-        eos_id=1,
-        loss_mode="corrupted-only",
-        corruption_mode="mask",
-        mask_id=mask_id,
-    )
-    loss.backward()
-    assert torch.isfinite(loss)
-    assert isinstance(resolve_corruption("mask", mask_id=mask_id), MaskTokenCorruption)
-    assert resolve_objective("corrupted-only").name == "corrupted-only"
-
-
-def test_ddim_high_noise_stop_protection():
-    vocab_size = 64
-    canvas = torch.full((1, 512), 1, dtype=torch.long)
-    logits = torch.full((1, 512, vocab_size), -1e4)
-    logits[:, :, 1] = 1e4  # confident stop token at high noise
-    torch.manual_seed(0)
-    unprotected, _, _ = _ddim_step(
-        logits, canvas, time_now=0.9, time_next=0.85, temperature=0.7, vocab_size=vocab_size
-    )
-    torch.manual_seed(0)
-    protected, _, _ = _ddim_step(
-        logits,
-        canvas,
-        time_now=0.9,
-        time_next=0.85,
-        temperature=0.7,
-        vocab_size=vocab_size,
-        protect_stop_tokens=(1,),
-        protect_stop_time=0.75,
-    )
-    assert (protected == 1).float().mean() < (unprotected == 1).float().mean() - 0.15
 
 
 def test_gemma_to_qwen3_text_conversion():
@@ -219,8 +169,6 @@ def test_qwen3_micro_batch_and_logits_to_keep_end_to_end(tmp_path):
         "2",
         "--grad-accum",
         "2",
-        "--loss-mode",
-        "body-tail-balanced",
         "--lr-scheduler",
         "cosine",
         "--sample-steps",

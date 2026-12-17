@@ -18,12 +18,11 @@ logger = get_logger(__name__)
 
 
 class DiffusionJsonl(Dataset):
-    def __init__(self, path: str, tokenizer, prompt_len: int, response_len: int, *, prompt_only: bool = False):
+    def __init__(self, path: str, tokenizer, prompt_len: int, response_len: int):
         self.path = Path(path)
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
         self.response_len = response_len
-        self.prompt_only = prompt_only
         self.offsets: list[int] = []
         with self.path.open("rb") as handle:
             while True:
@@ -43,20 +42,14 @@ class DiffusionJsonl(Dataset):
             raw_line = handle.readline().decode("utf-8")
         row = json.loads(raw_line)
         prompt = self.tokenizer.encode(row["prompt"], add_special_tokens=False)[: self.prompt_len]
-        response = (
-            []
-            if self.prompt_only
-            else self.tokenizer.encode(row.get("response") or "", add_special_tokens=False)[: self.response_len]
-        )
+        response = self.tokenizer.encode(row.get("response") or "", add_special_tokens=False)[: self.response_len]
         if not prompt:
             prompt = [self.tokenizer.bos_token_id or 2]
-        if not response and not self.prompt_only:
+        if not response:
             response = [self.tokenizer.eos_token_id or 1]
-        answer = str(row.get("answer") or "")
         return {
             "prompt": torch.tensor(prompt, dtype=torch.long),
             "response": torch.tensor(response, dtype=torch.long),
-            "answer": answer,
         }
 
 
@@ -269,7 +262,6 @@ def run_diffusion(model_args, data_args, training_args, finetuning_args, generat
         data_collator=lambda features: {
             "prompt": [row["prompt"] for row in features],
             "response": [row["response"] for row in features],
-            "answer": [row["answer"] for row in features],
         },
         processing_class=tokenizer,
         canvas_size=canvas_size,
@@ -281,48 +273,3 @@ def run_diffusion(model_args, data_args, training_args, finetuning_args, generat
     if training_args.do_train:
         trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
         trainer.save_model()
-        _run_sd_rl(model, tokenizer, data_args, training_args, finetuning_args, trainer)
-
-
-def _run_sd_rl(model, tokenizer, data_args, training_args, finetuning_args, trainer) -> None:
-    """Continue from the SFT weights with the sampler-distillation stage.
-
-    ``rl_steps`` of 0 leaves the run as SFT only. Rows come from ``rl.jsonl``
-    when that file exists, otherwise from the SFT split. A row may omit
-    ``response``; ``answer`` is the string a correct canvas must contain.
-    """
-    steps = int(getattr(finetuning_args, "rl_steps", 0) or 0)
-    if steps <= 0:
-        return
-    from .rl import sd_rl_step
-
-    root = Path(data_args.dataset_dir)
-    rl_path = root / "rl.jsonl"
-    source = rl_path if rl_path.exists() else Path(_split_path(data_args, _dataset_name(data_args.dataset, "train")))
-    prompt_len = int(getattr(data_args, "cutoff_len", 1024))
-    rows = DiffusionJsonl(str(source), tokenizer, prompt_len, 0, prompt_only=True)
-    if len(rows) == 0:
-        raise RuntimeError(f"SD-RL found no prompts in {source}.")
-    logger.info_rank0(f"SD-RL steps={steps} prompts={len(rows)} from {source.name}")
-    optimizer = trainer.create_optimizer()
-    model.train()
-    for step in range(steps):
-        row = rows[step % len(rows)]
-        loss, parts = sd_rl_step(
-            model,
-            row["prompt"].to(next(model.parameters()).device),
-            answer=row["answer"],
-            tokenizer=tokenizer,
-            canvas_size=trainer.canvas_size,
-            pad_id=tokenizer.pad_token_id or 0,
-            teacher_steps=int(getattr(finetuning_args, "rl_teacher_steps", 8)),
-            student_steps=int(getattr(finetuning_args, "rl_student_steps", 2)),
-        )
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-        if step % 10 == 0:
-            logger.info_rank0(
-                f"SD-RL {step} loss {float(loss.detach()):.4f} reward {parts['reward']:.0f} entropy {parts['entropy']:.3f}"
-            )
-    trainer.save_model()
